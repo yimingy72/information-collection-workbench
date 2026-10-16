@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator
 from uuid import UUID
-from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -32,8 +31,12 @@ from app.models import (
     HistoryItem,
     IcpDomainRunListResponse,
     IcpRow,
-    ProxyPoolRequest,
+    IcpRetryRequest,
+    IcpCompaniesResponse,
     ManualProxyRequest,
+    ManualProxyDeleteRequest,
+    ManualProxyImportRequest,
+    ManualProxyImportResponse,
     ManualProxyTestResponse,
     ManualProxyView,
     InvestmentRow,
@@ -46,10 +49,6 @@ from app.models import (
     RunDetail,
     RunListResponse,
     RunSummary,
-    ServerlessProxyDeployResponse,
-    ServerlessProxyEnableResponse,
-    ServerlessProxyRequest,
-    ServerlessProxyTestResponse,
     SettingsResponse,
     SubdomainApiSettingsRequest,
     SubdomainApiSettingsView,
@@ -66,20 +65,12 @@ from app.qr_login import cancel_qr, poll_qr, start_qr
 from app.repository import Repository, create_pool
 from app.runtime import SESSION_PROVIDERS, cookie_active
 from app.session_refresh import refresh_provider_sessions
-from app.serverless_proxy import (
-    ServerlessProxyError,
-    configure_gateway,
-    configure_gateway_for_active_route,
-    manual_proxy_url,
-    pool_nodes,
-    remove_pool_node,
-    run_cloud_operation,
-    managed_cloud_target,
-    serverless_proxy_view,
-    upsert_pool_node,
-    test_serverless_proxy,
-    validate_saved_config,
+from app.proxy_pool import (
+    ProxyPoolError, manual_proxy_url, parse_proxy_batch, parse_proxy_url, redact_proxy_error, require_proxy_urls,
+    ICP_PROBE_URL,
+    probe_icp_proxy,
 )
+from app.icp_budget import IcpProxyCooling, IcpSharedRateLimited, SharedIcpLimiter, icp_http_request
 from app.settings import settings
 from app.subdomains import normalize_domains, registrable_domain
 
@@ -140,11 +131,13 @@ def _manual_proxy_view(row: dict) -> ManualProxyView:
         port=int(row.get("port") or 0),
         username=str(row.get("username") or ""),
         has_password=bool(str(row.get("password") or "")),
+        egress_ip=str(row["egress_ip"]) if row.get("egress_ip") else None,
+        egress_checked_at=row.get("egress_checked_at"),
         enabled=bool(row.get("enabled")),
         status=str(row.get("status") or "configured"),
         latency_ms=int(row["latency_ms"]) if row.get("latency_ms") is not None else None,
         failure_count=int(row.get("failure_count") or 0),
-        last_error=str(row.get("last_error") or ""),
+        last_error=redact_proxy_error(ValueError(str(row.get("last_error") or ""))) if row.get("last_error") else "",
         last_tested_at=row.get("last_tested_at"),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -152,30 +145,21 @@ def _manual_proxy_view(row: dict) -> ManualProxyView:
 
 
 def _parse_manual_proxy(value: str) -> dict[str, object]:
-    raw = str(value or "").strip()
-    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        raise HTTPException(400, "代理地址必须是 HTTP(S)://[用户名:密码@]主机:端口")
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise HTTPException(400, "代理地址不能包含路径、查询参数或片段")
     try:
-        port = parsed.port
+        return parse_proxy_url(value)
     except ValueError as exc:
-        raise HTTPException(400, "代理端口无效") from exc
-    if not port:
-        raise HTTPException(400, "代理地址必须包含端口")
-    return {
-        "scheme": parsed.scheme.lower(),
-        "host": parsed.hostname,
-        "port": port,
-        "username": unquote(parsed.username or ""),
-        "password": unquote(parsed.password or ""),
-    }
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _manual_proxy_error(exc: Exception) -> str:
-    text = " ".join(str(exc).split())
-    return text[:500] or type(exc).__name__
+    return redact_proxy_error(exc)
+
+
+def _require_query_proxies(config: dict) -> None:
+    try:
+        require_proxy_urls(config)
+    except ProxyPoolError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def settings_view(config: dict) -> SettingsResponse:
@@ -192,15 +176,11 @@ def settings_view(config: dict) -> SettingsResponse:
                 updated_at=row.get("updated_at"),
             )
         )
-    pool = str(config.get("proxy_pool") or "cloud").strip().lower()
-    if pool not in {"cloud", "manual", "direct"}:
-        pool = "cloud"
     api = config.get("subdomain_api") or {}
     return SettingsResponse(
         sessions=sessions,
-        serverless_proxy=serverless_proxy_view(config),
         manual_proxies=[_manual_proxy_view(row) for row in config.get("manual_proxies") or []],
-        proxy_pool=pool,  # type: ignore[arg-type]
+        proxy_pool="manual",
         subdomain_api=SubdomainApiSettingsView(
             fofa_email=str(api.get("fofa_email") or ""),
             has_fofa_key=bool(str(api.get("fofa_key") or "").strip()),
@@ -261,6 +241,7 @@ def run_summary(row: asyncpg.Record) -> RunSummary:
         progress=row["progress"], total=row["total"],
         icp_cache_hits=(row["icp_cache_hits"] if "icp_cache_hits" in row.keys() else 0),
         icp_live_queries=(row["icp_live_queries"] if "icp_live_queries" in row.keys() else 0),
+        icp_retry_of=row.get('icp_retry_of'),
         error=row["error"],
         created_at=row["created_at"], started_at=row["started_at"], finished_at=row["finished_at"],
     )
@@ -381,10 +362,6 @@ async def lifespan(_: FastAPI):
     except Exception:  # noqa: BLE001 - SSE retains a polling fallback
         logger.exception("PostgreSQL 事件监听启动失败，SSE 将回退为短轮询")
         event_hub = None
-    try:
-        await configure_gateway_for_active_route(await repo.get_runtime_config())
-    except ServerlessProxyError:
-        logger.exception("SeaMoon 网关启动同步失败，将在查询时重试")
     refresh_task = asyncio.create_task(_session_refresh_loop())
     try:
         yield
@@ -430,6 +407,7 @@ async def health() -> dict[str, str]:
 
 @app.post("/api/v1/collection-runs", response_model=RunSummary, status_code=201)
 async def create_run(request: CollectionRequest) -> RunSummary:
+    _require_query_proxies(await current_repo().get_runtime_config())
     created = await current_repo().create_run(json.loads(request.model_dump_json()))
     row = await current_repo().get_run(created)
     return run_summary(row)
@@ -439,10 +417,7 @@ async def create_run(request: CollectionRequest) -> RunSummary:
 async def run_query(request: CollectionRequest) -> QueryResponse:
     store = current_repo()
     config = await refresh_provider_sessions(store)
-    try:
-        await configure_gateway_for_active_route(config)
-    except ServerlessProxyError as exc:
-        raise HTTPException(502, str(exc)) from exc
+    _require_query_proxies(config)
     login_errors = login_required_errors(request.providers, config)
     providers = build_providers(request.providers, config)
     if not providers:
@@ -519,7 +494,8 @@ async def query_view(run_id: UUID, extra_errors: list[str] | None = None) -> Que
         if part and part not in errors:
             errors.append(part)
     if row["error"]:
-        for part in str(row["error"]).split("；"):
+        # Per-company ICP outcomes have their own complete, paginated list.
+        for part in str(row["error"]).split("ICP备案",1)[0].strip('；').split("；"):
             if part and part not in errors:
                 errors.append(part)
     return QueryResponse(
@@ -536,6 +512,31 @@ async def query_view(run_id: UUID, extra_errors: list[str] | None = None) -> Que
 @app.get("/api/v1/queries/{run_id}", response_model=QueryResponse)
 async def get_query(run_id: UUID) -> QueryResponse:
     return await query_view(run_id)
+
+
+@app.get('/api/v1/collection-runs/{run_id}/icp-companies',response_model=IcpCompaniesResponse)
+async def list_icp_companies(
+    run_id: UUID, view: str = Query('missing',pattern='^(all|missing|pending|empty)$'),
+    limit: int = Query(50,ge=1,le=200), offset: int = Query(0,ge=0),
+) -> IcpCompaniesResponse:
+    store = current_repo()
+    if await store.get_run(run_id) is None:
+        raise HTTPException(404,'任务不存在')
+    return IcpCompaniesResponse(**await store.icp_companies(run_id,view,limit,offset))
+
+
+@app.post('/api/v1/collection-runs/{run_id}/retry-icp',response_model=RunSummary,status_code=201)
+async def retry_icp(run_id: UUID, request: IcpRetryRequest) -> RunSummary:
+    store = current_repo()
+    _require_query_proxies(await store.get_runtime_config())
+    if await store.get_run(run_id) is None:
+        raise HTTPException(404,'任务不存在')
+    await store.icp_companies(run_id,'all',1,0)
+    try:
+        child_id = await store.create_icp_retry(run_id,request.company_names)
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+    return run_summary(await store.get_run(child_id))
 
 
 @app.get("/api/v1/history", response_model=HistoryListResponse)
@@ -740,6 +741,7 @@ async def stream_collection_results(
 @app.post("/api/v1/subdomain-runs", response_model=SubdomainRunSummary, status_code=201)
 async def create_subdomain_run(request: SubdomainRunRequest) -> SubdomainRunSummary:
     store = current_repo()
+    _require_query_proxies(await store.get_runtime_config())
     values = list(request.domains)
     if not values and request.source_run_ids:
         # API callers may submit only an ICP run id. Ignore malformed legacy
@@ -947,8 +949,24 @@ async def update_manual_proxy(proxy_id: UUID, request: ManualProxyRequest) -> Ma
         raise HTTPException(409, "相同代理已经存在") from exc
     if updated is None:
         raise HTTPException(404, "代理不存在")
-    await configure_gateway_for_active_route(await current_repo().get_runtime_config())
     return _manual_proxy_view(dict(updated))
+
+
+@app.post("/api/v1/settings/manual-proxies/batch-import", response_model=ManualProxyImportResponse)
+async def import_manual_proxies(request: ManualProxyImportRequest) -> ManualProxyImportResponse:
+    try:
+        values, errors = parse_proxy_batch(request.content)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    added = await current_repo().import_manual_proxies(values, request.enabled)
+    return ManualProxyImportResponse(
+        added=added, duplicates=len(values)-added, invalid=len(errors), errors=errors,
+    )
+
+
+@app.post("/api/v1/settings/manual-proxies/batch-delete")
+async def delete_manual_proxies(request: ManualProxyDeleteRequest) -> dict[str, int]:
+    return {"deleted": await current_repo().delete_manual_proxies(list(dict.fromkeys(request.ids)))}
 
 
 @app.post("/api/v1/settings/manual-proxies/{proxy_id}/toggle", response_model=ManualProxyView)
@@ -968,7 +986,6 @@ async def toggle_manual_proxy(proxy_id: UUID) -> ManualProxyView:
     )
     if updated is None:
         raise HTTPException(404, "代理不存在")
-    await configure_gateway_for_active_route(await store.get_runtime_config())
     return _manual_proxy_view(dict(updated))
 
 
@@ -990,272 +1007,65 @@ async def test_manual_proxy(proxy_id: UUID) -> ManualProxyTestResponse:
     proxy = manual_proxy_url(values)
     if not proxy:
         raise HTTPException(400, "代理配置不完整")
-    await store.set_manual_proxy_result(proxy_id, status="testing", latency_ms=None, error="")
-    started = asyncio.get_running_loop().time()
+    limiter = SharedIcpLimiter(store.pool)
     try:
-        timeout = httpx.Timeout(10.0, connect=5.0, read=10.0, write=10.0, pool=5.0)
-        async with asyncio.timeout(10):
-            async with httpx.AsyncClient(proxy=proxy, timeout=timeout, trust_env=False, follow_redirects=True) as client:
-                response = await client.get("https://www.baidu.com/robots.txt")
-                response.raise_for_status()
-        elapsed = max(0, round((asyncio.get_running_loop().time() - started) * 1000))
-        await store.set_manual_proxy_result(proxy_id, status="ready", latency_ms=elapsed, error="", enabled=True)
-        return ManualProxyTestResponse(proxy_id=proxy_id, latency_ms=elapsed, target="https://www.baidu.com/robots.txt")
+        await limiter.check_global()
+    except IcpSharedRateLimited as exc:
+        raise HTTPException(429, str(exc)) from exc
+    except IcpProxyCooling as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(503, "共享限流不可用，暂不能检测代理") from exc
+    testing = await store.set_manual_proxy_result(proxy_id, status="testing", latency_ms=None, error="")
+    if testing is None:
+        raise HTTPException(404, "代理不存在")
+    revision = testing["updated_at"]
+    limited_by_probe = False
+
+    async def probe() -> int:
+        nonlocal limited_by_probe
+        async with icp_http_request("GET", ICP_PROBE_URL):
+            try:
+                return await probe_icp_proxy(proxy)
+            except IcpSharedRateLimited as exc:
+                limited_by_probe = True
+                await limiter.cooldown(None, exc.delay)
+                raise
+
+    try:
+        elapsed = await limiter.run(f"proxy:{proxy_id}", probe)
+        saved = await store.set_manual_proxy_result(
+            proxy_id, status="ready", latency_ms=elapsed, error="", enabled=True,
+            expected_updated_at=revision,
+        )
+        if saved is None:
+            raise HTTPException(409, "检测期间代理配置已变更，请重新检测")
+        return ManualProxyTestResponse(
+            proxy_id=proxy_id, latency_ms=elapsed, target=ICP_PROBE_URL,
+        )
+    except IcpProxyCooling as exc:
+        await store.set_manual_proxy_result(
+            proxy_id, status=str(values["status"]), enabled=bool(values["enabled"]),
+            latency_ms=values.get("latency_ms"), error=str(exc), expected_updated_at=revision,
+        )
+        raise HTTPException(409, str(exc)) from exc
+    except IcpSharedRateLimited as exc:
+        await limiter.cooldown(None, exc.delay)
+        await store.set_manual_proxy_result(
+            proxy_id, status="error" if limited_by_probe else str(values["status"]),
+            error="工信部接口限流，请等待共享冷却结束", enabled=False if limited_by_probe else bool(values["enabled"]),
+            expected_updated_at=revision,
+        )
+        raise HTTPException(429, str(exc)) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
         detail = _manual_proxy_error(exc)
-        await store.set_manual_proxy_result(proxy_id, status="error", latency_ms=None, error=detail, enabled=False)
+        await store.set_manual_proxy_result(
+            proxy_id, status="error", latency_ms=None, error=detail, enabled=False,
+            expected_updated_at=revision,
+        )
         raise HTTPException(502, f"代理测试失败：{detail}") from exc
-
-
-async def _serverless_proxy_payload(
-    store: Repository,
-    request: ServerlessProxyRequest,
-) -> dict:
-    payload = request.model_dump()
-    provider, region, function_name = managed_cloud_target(
-        payload.get("provider"), payload.get("region"), payload.get("function_name")
-    )
-    payload["provider"] = provider
-    payload["region"] = region
-    payload["function_name"] = function_name
-    current = (await store.get_runtime_config()).get("serverless_proxy") or {}
-    if current.get("provider") != payload["provider"] and payload.get("access_key_secret") is None:
-        payload["access_key_secret"] = ""
-    return payload
-
-
-@app.put("/api/v1/settings/proxy-pool", response_model=SettingsResponse)
-async def save_proxy_pool(request: ProxyPoolRequest) -> SettingsResponse:
-    store = current_repo()
-    await store.set_proxy_pool(request.proxy_pool)
-    config = await store.get_runtime_config()
-    try:
-        await configure_gateway_for_active_route(config)
-    except ServerlessProxyError as exc:
-        await store.set_serverless_proxy_status("error", str(exc))
-        raise HTTPException(502, str(exc)) from exc
-    return settings_view(await store.get_runtime_config())
-
-
-@app.put("/api/v1/settings/serverless-proxy", response_model=SettingsResponse)
-async def save_serverless_proxy(request: ServerlessProxyRequest) -> SettingsResponse:
-    store = current_repo()
-    current = (await store.get_runtime_config()).get("serverless_proxy") or {}
-    payload = await _serverless_proxy_payload(store, request)
-    same_deployment = all(
-        current.get(key) == payload.get(key)
-        for key in ("provider", "region", "function_name")
-    )
-    # Saving credentials/options must not unexpectedly switch traffic. If the
-    # deployment identity changes, clear the old endpoint and require a new
-    # one-click deployment before the proxy can be used again.
-    payload["enabled"] = bool(current.get("enabled")) if same_deployment else False
-    if not same_deployment:
-        payload["endpoint"] = ""
-    try:
-        validate_saved_config(payload)
-    except ServerlessProxyError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    await store.update_serverless_proxy(payload)
-    config = await store.get_runtime_config()
-    try:
-        await configure_gateway_for_active_route(config)
-    except ServerlessProxyError as exc:
-        await store.set_serverless_proxy_status("error", str(exc))
-        raise HTTPException(502, str(exc)) from exc
-    return settings_view(await store.get_runtime_config())
-
-
-@app.post("/api/v1/settings/serverless-proxy/deploy", response_model=ServerlessProxyDeployResponse)
-async def deploy_serverless_proxy(request: ServerlessProxyRequest) -> ServerlessProxyDeployResponse:
-    store = current_repo()
-    await store.update_serverless_proxy(await _serverless_proxy_payload(store, request))
-    config = await store.get_runtime_config()
-    row = config["serverless_proxy"]
-    previous_enabled = bool(row.get("enabled"))
-    node_id = str(request.node_id or f"{request.provider}:{request.region}:{request.function_name}")
-    await store.set_serverless_proxy_status("deploying", enabled=False)
-    try:
-        result = await run_cloud_operation("deploy", row)
-        endpoint = str(result.get("endpoint") or "").strip()
-        if not endpoint:
-            raise ServerlessProxyError("云平台未返回函数地址")
-        node = {
-            "id": node_id,
-            "enabled": True,
-            "provider": row["provider"],
-            "endpoint": endpoint,
-            "region": row["region"],
-            "function_name": row["function_name"],
-            "image_uri": row.get("image_uri") or "",
-            "access_key_id": row.get("access_key_id") or "",
-            "access_key_secret": row.get("access_key_secret") or "",
-            "insecure_skip_verify": bool(row.get("insecure_skip_verify")),
-            "deployment_id": str(result.get("deployment_id") or ""),
-            "status": "deployed",
-            "last_error": "",
-            "latency_ms": None,
-            "failure_count": 0,
-        }
-        nodes = upsert_pool_node(row, node)
-        deployment_payload = {
-            **row,
-            **node,
-            "enabled": True,
-            "endpoint": endpoint,
-            "deployment_id": node["deployment_id"],
-            "status": "deployed",
-            "nodes": nodes,
-        }
-        await store.update_serverless_proxy(deployment_payload)
-        config = await store.get_runtime_config()
-        await configure_gateway(config, force_enabled=False)
-
-        # Verify the newly deployed node in isolation, then put the complete
-        # pool back into the gateway. This prevents a broken old node from
-        # masking a healthy newly deployed node during deployment verification.
-        test_result = await test_serverless_proxy({**deployment_payload, "nodes": [node], "enabled": True})
-        ready_nodes = [
-            {**item, "status": "ready", "enabled": True, "last_error": "", "failure_count": 0}
-            if item.get("id") == node_id else item
-            for item in nodes
-        ]
-        await store.update_serverless_proxy({**deployment_payload, "status": "ready", "nodes": ready_nodes})
-        await store.set_serverless_proxy_status("ready", enabled=True)
-        config = await store.get_runtime_config()
-        await configure_gateway(config, force_enabled=True)
-    except ServerlessProxyError as exc:
-        # Keep already healthy nodes serving traffic. The failed node remains
-        # visible as disabled/error so auto-scaling can retry it or choose the
-        # next region, instead of leaving the whole pool in an unusable state.
-        current_config = await store.get_runtime_config()
-        current_row = current_config["serverless_proxy"]
-        marked_nodes = [
-            {**item, "enabled": False, "status": "error", "last_error": str(exc)}
-            if item.get("id") == node_id else item
-            for item in pool_nodes(current_row)
-        ]
-        healthy = next(
-            (item for item in marked_nodes
-             if item.get("enabled") and item.get("status") == "ready" and item.get("endpoint")),
-            None,
-        )
-        await store.update_serverless_proxy({
-            **current_row,
-            "enabled": bool(healthy),
-            "endpoint": healthy.get("endpoint") if healthy else str(current_row.get("endpoint") or ""),
-            "nodes": marked_nodes,
-        })
-        await store.set_serverless_proxy_status(
-            "ready" if healthy else "error", "" if healthy else str(exc), enabled=bool(healthy)
-        )
-        await configure_gateway(await store.get_runtime_config(), force_enabled=bool(healthy))
-        raise HTTPException(502, f"云函数部署或验证失败：{exc}") from exc
-
-    return ServerlessProxyDeployResponse(
-        settings=settings_view(await store.get_runtime_config()),
-        test=test_result,
-    )
-
-
-@app.post(
-    "/api/v1/settings/serverless-proxy/enable",
-    response_model=ServerlessProxyEnableResponse,
-)
-async def enable_serverless_proxy() -> ServerlessProxyEnableResponse:
-    store = current_repo()
-    config = await store.get_runtime_config()
-    row = config["serverless_proxy"]
-    if not str(row.get("endpoint") or "").strip() and not any(node.get("endpoint") for node in pool_nodes(row)):
-        raise HTTPException(400, "请先一键部署云函数")
-    await store.set_serverless_proxy_status("testing", enabled=False)
-    try:
-        test_result = await test_serverless_proxy(await store.get_runtime_config())
-        await store.set_serverless_proxy_status("ready", enabled=True)
-        config = await store.get_runtime_config()
-        await configure_gateway(config)
-        return ServerlessProxyEnableResponse(
-            settings=settings_view(config),
-            test=test_result,
-        )
-    except ServerlessProxyError as exc:
-        await store.set_serverless_proxy_status("error", str(exc), enabled=False)
-        config = await store.get_runtime_config()
-        await configure_gateway(config)
-        raise HTTPException(502, str(exc)) from exc
-
-
-@app.post("/api/v1/settings/serverless-proxy/disable", response_model=SettingsResponse)
-async def disable_serverless_proxy() -> SettingsResponse:
-    store = current_repo()
-    config = await store.get_runtime_config()
-    row = config["serverless_proxy"]
-    status = "deployed" if row.get("deployment_id") else "configured"
-    await store.set_serverless_proxy_status(status, enabled=False)
-    config = await store.get_runtime_config()
-    await configure_gateway(config)
-    return settings_view(config)
-
-
-@app.post(
-    "/api/v1/settings/serverless-proxy/test",
-    response_model=ServerlessProxyTestResponse,
-)
-async def test_serverless_proxy_route() -> ServerlessProxyTestResponse:
-    store = current_repo()
-    config = await store.get_runtime_config()
-    await store.set_serverless_proxy_status("testing")
-    try:
-        result = await test_serverless_proxy(config)
-        await store.set_serverless_proxy_status("ready")
-        return result
-    except ServerlessProxyError as exc:
-        await store.set_serverless_proxy_status("error", str(exc))
-        raise HTTPException(502, str(exc)) from exc
-
-
-async def _delete_serverless_node(store: Repository, node_id: str) -> SettingsResponse:
-    config = await store.get_runtime_config()
-    row = config["serverless_proxy"]
-    target = next((item for item in pool_nodes(row) if item.get("id") == node_id), None)
-    if target is None:
-        raise HTTPException(404, "云函数节点不存在")
-    if target.get("provider") == "custom" or not target.get("deployment_id"):
-        raise HTTPException(400, "当前节点不是由平台部署的云函数")
-    try:
-        await run_cloud_operation("destroy", target)
-    except ServerlessProxyError as exc:
-        await store.set_serverless_proxy_status("error", str(exc))
-        raise HTTPException(502, str(exc)) from exc
-    _, remaining = remove_pool_node(row, node_id)
-    primary = next((item for item in remaining if item.get("endpoint")), None)
-    payload = {**row, "nodes": remaining}
-    if primary:
-        payload.update(primary)
-        payload["enabled"] = bool(row.get("enabled"))
-        payload["status"] = "ready" if primary.get("status") == "ready" else "configured"
-    else:
-        payload.update({"enabled": False, "endpoint": "", "deployment_id": "", "status": "not_configured", "last_error": ""})
-    await store.update_serverless_proxy(payload)
-    config = await store.get_runtime_config()
-    await configure_gateway(config)
-    return settings_view(config)
-
-
-@app.delete("/api/v1/settings/serverless-proxy/nodes/{node_id}", response_model=SettingsResponse)
-async def delete_serverless_proxy_node(node_id: str) -> SettingsResponse:
-    return await _delete_serverless_node(current_repo(), node_id)
-
-
-@app.delete("/api/v1/settings/serverless-proxy/deployment", response_model=SettingsResponse)
-async def delete_serverless_proxy_deployment() -> SettingsResponse:
-    store = current_repo()
-    row = (await store.get_runtime_config())["serverless_proxy"]
-    target = next((item for item in pool_nodes(row) if item.get("id") == f"{row.get('provider')}:{row.get('region')}:{row.get('function_name')}"), None)
-    target = target or next((item for item in pool_nodes(row) if item.get("deployment_id")), None)
-    if target is None:
-        raise HTTPException(400, "当前配置不是由平台部署的云函数")
-    return await _delete_serverless_node(store, str(target["id"]))
 
 
 @app.put("/api/v1/settings/subdomain-api", response_model=SettingsResponse)
@@ -1338,6 +1148,8 @@ if _frontend.exists():
 
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str):
+        if path.startswith("api/"):
+            raise HTTPException(404, "接口不存在")
         requested = (_frontend / path).resolve()
         if path and requested.is_file() and _frontend.resolve() in requested.parents:
             return FileResponse(requested)

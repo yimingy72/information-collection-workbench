@@ -5,6 +5,8 @@ from typing import Any
 
 import httpx
 
+from app.proxy_pool import ProxyPoolTransport
+
 SESSION_PROVIDERS = ("aiqicha", "kuaicha", "riskbird")
 
 
@@ -56,7 +58,7 @@ def make_client(
     cookie: str = "",
     base_url: str | None = None,
     follow_redirects: bool = True,
-    proxy: str = "",
+    proxy: str | list[str] = "",
 ) -> httpx.AsyncClient:
     request_headers = dict(headers)
     merged = merge_cookie(cookie)
@@ -70,7 +72,9 @@ def make_client(
     }
     if base_url:
         kwargs["base_url"] = base_url
-    if proxy:
+    if isinstance(proxy, list):
+        kwargs["transport"] = ProxyPoolTransport(proxy)
+    elif proxy:
         kwargs["proxy"] = proxy
     return httpx.AsyncClient(**kwargs)
 

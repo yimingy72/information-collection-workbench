@@ -9,6 +9,8 @@ backend/app/__pycache__/
 backend/tests/__pycache__/
 .venv/
 .env
+.env.*
+!.env.example
 
 # Local system and editor/tool state
 .DS_Store
@@ -25,6 +27,12 @@ htmlcov/
 *.pid
 *.sqlite
 *.sqlite3
+*.dump
+/backups/
+/diagnostics/
+/.frontend-release/
+/source-*.tgz
+/frontend-final-*.tgz
 
 # Python bytecode (all packages and scripts)
 __pycache__/

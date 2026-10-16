@@ -9,7 +9,6 @@ import {
   getQuery,
   getRun,
   getSettings,
-  saveProxyPool,
   listRuns,
 } from './api'
 import { AppShell } from './components/AppShell'
@@ -132,7 +131,6 @@ function Workbench({
   const loadedId = useRef<string | null>(null)
   const collectionEventSource = useRef<EventSource | null>(null)
   const [settings, setSettings] = useState<SettingsView | null>(null)
-  const [savingProxyPool, setSavingProxyPool] = useState(false)
 
   const refreshSettings = async () => {
     try {
@@ -303,33 +301,6 @@ function Workbench({
     (settings?.sessions ?? []).filter((item) => item.status === 'logged_in').map((item) => item.provider),
   )
 
-  const proxyPool = settings?.proxy_pool === 'manual' || settings?.proxy_pool === 'direct'
-    ? settings.proxy_pool
-    : 'cloud'
-
-  const onProxyPoolChange = async (value: 'cloud' | 'manual' | 'direct') => {
-    const cloudReady = Boolean(
-      settings?.serverless_proxy.status === 'ready'
-      || settings?.serverless_proxy.nodes.some((item) => item.status === 'ready' && item.endpoint),
-    )
-    if (value === 'cloud' && !cloudReady) {
-      message.warning('请先在基础配置中一键部署云函数')
-      return
-    }
-    if (value === 'manual' && !(settings?.manual_proxies.some((item) => item.enabled && item.status === 'ready'))) {
-      message.warning('请先在基础配置中添加并检测自定义代理')
-      return
-    }
-    setSavingProxyPool(true)
-    try {
-      setSettings(await saveProxyPool(value))
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '切换代理失败')
-    } finally {
-      setSavingProxyPool(false)
-    }
-  }
-
   const submit = async (values: CollectionValues) => {
     const missing = SESSION_PROVIDERS.filter((item) => values.providers.includes(item.value) && !loggedIn.has(item.value)).map((item) => item.label)
     if (missing.length) {
@@ -397,9 +368,6 @@ function Workbench({
       }}
       onCancel={cancelCurrentQuery}
       settings={settings}
-      proxyPool={proxyPool}
-      onProxyPoolChange={(value) => void onProxyPoolChange(value)}
-      savingProxyPool={savingProxyPool}
     />
   )
 

@@ -8,7 +8,7 @@ from app.providers.names import normalize_providers, provider_label
 from app.providers.riskbird import AnonymousRiskbird
 from app.providers.tianyancha import AnonymousTianyancha
 from app.runtime import SESSION_PROVIDERS, session_cookie, session_login_gaps
-from app.serverless_proxy import active_proxy_urls
+from app.proxy_pool import require_proxy_urls
 from app.settings import settings
 
 
@@ -27,27 +27,23 @@ def build_providers(
     config: dict[str, Any] | None = None,
 ) -> list:
     runtime = config or {}
+    routes = require_proxy_urls(runtime)
     providers = []
     skipped = set(session_login_gaps(normalize_providers(provider_ids), runtime))
     for provider_id in normalize_providers(provider_ids):
         if provider_id in skipped:
             continue
         if provider_id == "tianyancha":
-            # When a verified proxy is configured, use it for the anonymous
-            # Tianyancha endpoints as well; this avoids reusing the local
-            # machine exit after the upstream starts returning login walls.
             providers.append(AnonymousTianyancha(
                 settings.tianyancha_base_url,
-                # Follow the selected proxy pool. Cloud is default; HTTP
-                # proxies are used only when that pool is selected.
-                proxy=active_proxy_urls(runtime),
+                proxy=routes,
             ))
             continue
         cookie = session_cookie(runtime, provider_id)
         if provider_id == "aiqicha":
-            providers.append(AnonymousAiqicha(cookie=cookie, proxy=active_proxy_urls(runtime)))
+            providers.append(AnonymousAiqicha(cookie=cookie, proxy=routes))
         elif provider_id == "kuaicha":
-            providers.append(AnonymousKuaicha(cookie=cookie))
+            providers.append(AnonymousKuaicha(cookie=cookie, proxy=routes))
         elif provider_id == "riskbird":
-            providers.append(AnonymousRiskbird(cookie=cookie))
+            providers.append(AnonymousRiskbird(cookie=cookie, proxy=routes))
     return providers

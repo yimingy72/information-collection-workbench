@@ -36,3 +36,43 @@ async def test_worker_distinguishes_optional_source_failure_from_confirmed_gaps(
     with pytest.raises(asyncio.CancelledError):
         await worker.subdomain_worker_loop(repo)
     assert repo.finished == [expected]
+
+
+@pytest.mark.asyncio
+async def test_workers_do_not_serialize_independent_enterprise_searches(monkeypatch):
+    from proxy_helpers import proxy_config
+
+    entered = set()
+    both_started = asyncio.Event()
+    all_finished = asyncio.Event()
+    class Repo:
+        pending = [uuid4(), uuid4()]
+        finished = 0
+        async def claim_run(self, *args):
+            if not self.pending:
+                return None
+            return dict(id=self.pending.pop(), keyword='测试企业', providers=['tianyancha'],
+                        depth=1, holding_percent=100, fields=['partner'], lease_id=uuid4())
+        async def get_runtime_config(self):
+            return proxy_config()
+        async def finish(self, *args, **kwargs):
+            self.finished += 1
+            if self.finished == 2:
+                all_finished.set()
+    async def collect(repo, providers, spec):
+        entered.add(spec.id)
+        if len(entered) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), 1)
+        return []
+    monkeypatch.setattr(worker, 'collect_run', collect)
+    monkeypatch.setattr(worker, 'build_providers', lambda *args: [object()])
+    repo = Repo()
+    tasks = [asyncio.create_task(worker.worker_loop(repo)) for _ in range(2)]
+    try:
+        await asyncio.wait_for(all_finished.wait(), 2)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(entered) == 2

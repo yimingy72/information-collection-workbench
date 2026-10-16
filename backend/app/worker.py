@@ -7,10 +7,11 @@ from pathlib import Path
 import asyncpg
 
 from app.collector import RunSpec, collect_run
+from app.miit import collect_icp
 from app.providers.names import normalize_providers
 from app.providers.registry import build_providers, login_required_errors
 from app.repository import LeaseLost, Repository, create_pool
-from app.serverless_proxy import configure_gateway_for_active_route
+from app.proxy_pool import require_proxy_urls
 from app.settings import settings
 from app.subdomains import collect_subdomains
 
@@ -30,7 +31,8 @@ async def wait_for_db() -> asyncpg.Pool:
 
 
 async def _collect_run_with_heartbeat(
-    repo: Repository, spec: RunSpec, providers: list, provider_lock: asyncio.Lock | None = None,
+    repo: Repository, spec: RunSpec, providers: list,
+    *, icp_names: list[str] | None = None,
 ) -> list[str]:
     """Keep a run lease alive across provider discovery and ICP collection.
 
@@ -46,7 +48,17 @@ async def _collect_run_with_heartbeat(
             await asyncio.sleep(interval)
             await repo.touch_run(spec.id, lease_id=spec.lease_id)
 
-    collect_task = asyncio.create_task(collect_run(repo, providers, spec, provider_lock))
+    async def collect():
+        if icp_names is None:
+            return await collect_run(repo, providers, spec)
+        result = await collect_icp(repo,spec.id,icp_names,force_live=True)
+        counts = (await repo.icp_companies(spec.id,'all',1,0))['counts']
+        await repo.heartbeat(spec.id,counts['all_count']-counts['pending_count'],counts['all_count'],lease_id=spec.lease_id)
+        if counts['pending_count'] and not result:
+            result.append('ICP备案：仍有主体待补查，详情见主体列表')
+        return result
+
+    collect_task = asyncio.create_task(collect())
     heartbeat_task = asyncio.create_task(keepalive())
     try:
         done, _ = await asyncio.wait(
@@ -66,7 +78,7 @@ async def _collect_run_with_heartbeat(
         await asyncio.gather(collect_task, heartbeat_task, return_exceptions=True)
 
 
-async def worker_loop(repo: Repository, provider_lock: asyncio.Lock) -> None:
+async def worker_loop(repo: Repository) -> None:
     while True:
         run = await repo.claim_run(settings.worker_lease_seconds)
         if not run:
@@ -82,13 +94,17 @@ async def worker_loop(repo: Repository, provider_lock: asyncio.Lock) -> None:
             providers=provider_ids, lease_id=run["lease_id"],
         )
         try:
-            await configure_gateway_for_active_route(config)
+            require_proxy_urls(config)
+            if run.get('icp_retry_names') is not None:
+                errors = await _collect_run_with_heartbeat(repo,spec,[],icp_names=list(run['icp_retry_names']))
+                await repo.finish(spec.id,'partial' if errors else 'succeeded','；'.join(errors) or None,lease_id=spec.lease_id)
+                continue
             providers = build_providers(provider_ids, config)
             if not providers:
                 await repo.finish(spec.id, "failed", "；".join(login_errors) or "请先登录对应数据源", lease_id=spec.lease_id)
                 continue
             errors = list(login_errors)
-            errors.extend(await _collect_run_with_heartbeat(repo, spec, providers, provider_lock))
+            errors.extend(await _collect_run_with_heartbeat(repo, spec, providers))
             status = "partial" if errors else "succeeded"
             await repo.finish(spec.id, status, "；".join(errors) if errors else None, lease_id=spec.lease_id)
         except asyncio.CancelledError:
@@ -160,10 +176,9 @@ async def run_worker() -> None:
     pool = await wait_for_db()
     repo = Repository(pool, Path(__file__).parent.parent / "migrations")
     await repo.migrate()
-    lock = asyncio.Lock()
     workers = [asyncio.create_task(recover_loop(repo))]
     workers.extend(
-        asyncio.create_task(worker_loop(repo, lock))
+        asyncio.create_task(worker_loop(repo))
         for _ in range(max(1, settings.worker_concurrency))
     )
     workers.extend(

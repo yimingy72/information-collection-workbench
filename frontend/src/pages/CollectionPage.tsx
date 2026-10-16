@@ -139,9 +139,6 @@ export function CollectionPage({
   onForget,
   onCancel,
   settings,
-  proxyPool,
-  onProxyPoolChange,
-  savingProxyPool,
 }: {
   form: FormInstance<CollectionValues>
   loading: boolean
@@ -153,9 +150,6 @@ export function CollectionPage({
   onForget: (run: Run) => void
   onCancel: () => void
   settings: SettingsView | null
-  proxyPool: 'cloud' | 'manual' | 'direct'
-  onProxyPoolChange: (value: 'cloud' | 'manual' | 'direct') => void
-  savingProxyPool?: boolean
 }) {
   const { message } = App.useApp()
 
@@ -163,10 +157,6 @@ export function CollectionPage({
     if (loading || query) void preloadQueryResultsPanel()
   }, [loading, query?.run.id])
 
-  const cloudReady = Boolean(
-    settings?.serverless_proxy.status === 'ready'
-    || settings?.serverless_proxy.nodes.some((item) => item.status === 'ready' && item.endpoint),
-  )
   const manualReady = (settings?.manual_proxies.filter((item) => item.enabled && item.status === 'ready').length ?? 0) > 0
 
   return (
@@ -233,37 +223,13 @@ export function CollectionPage({
                 <Space.Addon>%</Space.Addon>
               </Space.Compact>
             </Form.Item>
-            <Form.Item label="代理">
-              <Select
-                className="query-proxy"
-                value={proxyPool}
-                loading={savingProxyPool}
-                onChange={onProxyPoolChange}
-                popupMatchSelectWidth={false}
-                style={{ width: 148 }}
-                options={[
-                  {
-                    value: 'cloud',
-                    label: '云函数',
-                    disabled: !cloudReady,
-                    title: cloudReady ? '使用基础配置中已部署的云函数' : '请先在基础配置中一键部署云函数',
-                  },
-                  {
-                    value: 'manual',
-                    label: '自定义代理',
-                    disabled: !manualReady,
-                    title: manualReady ? '使用基础配置中已检测成功的 HTTP 代理' : '请先在基础配置中添加并检测自定义代理',
-                  },
-                  {
-                    value: 'direct',
-                    label: '直连',
-                    title: '不使用代理，直接访问目标网站',
-                  },
-                ]}
-              />
+            <Form.Item label="代理池">
+              <Typography.Text type={manualReady ? 'secondary' : 'warning'}>
+                {manualReady ? `${settings?.manual_proxies.filter((item) => item.enabled && item.status === 'ready').length} 个可用入口` : '请先添加并检测代理'}
+              </Typography.Text>
             </Form.Item>
             <Form.Item>
-              <Button type="primary" htmlType="submit" loading={loading} icon={<SearchOutlined />}>
+              <Button type="primary" htmlType="submit" loading={loading} disabled={!manualReady} icon={<SearchOutlined />}>
                 查询
               </Button>
             </Form.Item>
@@ -318,7 +284,7 @@ export function CollectionPage({
           <Alert type="warning" showIcon title={query.source_errors.join('；')} style={{ marginBottom: 16 }} />
         ) : null}
         {query ? (
-          <DeferredQueryResultsPanel query={query} loading={loading && !query} />
+          <DeferredQueryResultsPanel query={query} loading={loading && !query} onRetryCreated={onPick} />
         ) : (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}

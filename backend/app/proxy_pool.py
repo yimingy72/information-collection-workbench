@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+import httpx
+
+from app.icp_budget import IcpSharedRateLimited, retry_after_seconds
+
+ICP_PROBE_URL = "https://beian.miit.gov.cn/"
+
+
+class ProxyPoolError(RuntimeError):
+    pass
+
+
+def parse_proxy_url(value: str) -> dict[str, Any]:
+    raw = str(value or "").strip()
+    if any(character.isspace() for character in raw):
+        raise ValueError("代理地址不能包含空白字符，请对用户名密码中的特殊字符进行 URL 编码")
+    try:
+        parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+        scheme = parsed.scheme.lower()
+        if scheme == "socks":
+            scheme = "socks5"
+        if scheme not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname:
+            raise ValueError("代理地址必须是 HTTP(S) 或 SOCKS5://[用户名:密码@]主机:端口")
+        if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+            raise ValueError("代理地址不能包含路径、查询参数或片段")
+        port = parsed.port
+        if not port:
+            raise ValueError("代理地址必须包含有效端口")
+        host = parsed.hostname
+        if ":" not in host:
+            host = host.encode("idna").decode("ascii")
+        return {
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "username": unquote(parsed.username or ""),
+            "password": unquote(parsed.password or ""),
+        }
+    except ValueError as exc:
+        # urllib errors may contain the original credential-bearing URL.
+        if str(exc).startswith("代理"):
+            raise
+        raise ValueError("代理地址或端口无效") from None
+
+
+def manual_proxy_url(row: dict[str, Any]) -> str:
+    host = str(row.get("host") or "").strip()
+    port = int(row.get("port") or 0)
+    if not host or not port:
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    username = str(row.get("username") or "")
+    password = str(row.get("password") or "")
+    auth = f"{quote(username, safe='')}:{quote(password, safe='')}@" if username or password else ""
+    return urlunsplit((str(row.get("scheme") or "http"), f"{auth}{host}:{port}", "", "", ""))
+
+
+def parse_proxy_batch(content: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw = content.lstrip("\ufeff").strip()
+    if raw.startswith(("[", "{")):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON 格式错误：第 {exc.lineno} 行，第 {exc.colno} 列") from None
+        entries = data.get("proxies") if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            raise ValueError("JSON 需为代理数组或包含 proxies 数组的对象")
+        numbered = list(enumerate(entries, 1))
+    else:
+        numbered = [(n, line.strip()) for n, line in enumerate(raw.splitlines(), 1)
+                    if line.strip() and not line.lstrip().startswith("#")]
+    if not numbered:
+        raise ValueError("没有可导入的代理地址")
+    if len(numbered) > 1000:
+        raise ValueError("每批最多导入 1000 个代理")
+    values, errors = [], []
+    for line, item in numbered:
+        if isinstance(item, dict):
+            item = next((item[key] for key in ("proxy_url", "socks5", "http", "https", "addr")
+                         if isinstance(item.get(key), str) and item[key].strip()), "")
+        try:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("未找到代理地址")
+            values.append(parse_proxy_url(item))
+        except ValueError as exc:
+            errors.append({"line": line, "detail": str(exc)})
+    return values, errors
+
+
+def manual_proxy_urls(config: dict[str, Any]) -> list[str]:
+    return list(dict.fromkeys(
+        url for row in config.get("manual_proxies") or []
+        if row.get("enabled") and row.get("status") == "ready"
+        if (url := manual_proxy_url(row))
+    ))
+
+
+def require_proxy_urls(config: dict[str, Any]) -> list[str]:
+    urls = manual_proxy_urls(config)
+    if not urls:
+        raise ProxyPoolError("没有可用代理，请在基础配置中添加并检测 HTTP / SOCKS5 代理")
+    return urls
+
+
+def redact_proxy_error(exc: Exception) -> str:
+    text = " ".join(str(exc).split())
+    text = re.sub(r"(?i)((?:https?|socks5h?)://)[^\s/]*@", r"\1****@", text)
+    text = re.sub(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]*", r"\1?****", text)
+    return text[:500] or type(exc).__name__
+
+
+async def probe_icp_proxy(proxy: str) -> int:
+    started = asyncio.get_running_loop().time()
+    async with asyncio.timeout(10):
+        async with httpx.AsyncClient(proxy=proxy, timeout=8, trust_env=False, follow_redirects=False) as client:
+            response = await client.get(ICP_PROBE_URL)
+    if response.status_code == 429:
+        raise IcpSharedRateLimited(retry_after_seconds(response.headers.get("Retry-After", "8")), upstream=True)
+    # The official homepage normally returns this JS cookie challenge first.
+    challenge = response.status_code == 521 and "document.cookie" in response.text
+    if response.status_code >= 400 and not challenge:
+        raise ProxyPoolError(f"工信部接口返回 HTTP {response.status_code}")
+    return max(0, round((asyncio.get_running_loop().time() - started) * 1000))
+
+
+class ProxyPoolTransport(httpx.AsyncBaseTransport):
+    """Round-robin persistent proxy connections; retry only connection failures."""
+
+    def __init__(self, routes: list[str]) -> None:
+        if not routes:
+            raise ProxyPoolError("代理池没有可用入口")
+        limits = httpx.Limits(max_connections=8, max_keepalive_connections=8, keepalive_expiry=60)
+        self.transports = [
+            httpx.AsyncHTTPTransport(proxy=route, trust_env=False, limits=limits)
+            for route in dict.fromkeys(routes)
+        ]
+        self.cooldown_until = [0.0] * len(self.transports)
+        self.cursor = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        loop = asyncio.get_running_loop()
+        start = self.cursor
+        self.cursor = (start + 1) % len(self.transports)
+        for offset in range(len(self.transports)):
+            index = (start + offset) % len(self.transports)
+            if self.cooldown_until[index] > loop.time():
+                continue
+            try:
+                return await self.transports[index].handle_async_request(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
+                self.cooldown_until[index] = loop.time() + 15
+        raise httpx.ProxyError("代理池入口均连接失败或暂时冷却，请检查代理状态", request=request)
+
+    async def aclose(self) -> None:
+        await asyncio.gather(*(transport.aclose() for transport in self.transports))

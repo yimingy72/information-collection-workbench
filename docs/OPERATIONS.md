@@ -1,317 +1,233 @@
 # 运行与排障
 
-> 最后更新：2026-09-09
+> 最后更新：2026-10-16
 
-## 常用命令
+## 本地重建
 
 ```bash
-# 构建并启动
-docker compose -p asset-workbench up -d --build
-
-# 查看状态
-docker compose -p asset-workbench ps
-
-# 本地开发镜像（前端由宿主机 Vite 提供）
+cd frontend
+npm run build
+cd ..
+mkdir -p .frontend-dist-local
+cp -R frontend/dist/. .frontend-dist-local/
 docker build -f Dockerfile.local -t asset-workbench-api:latest .
-docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml up -d --no-build --force-recreate api worker
-
-# 生产构建
-# 前端应生成 react-vendor、antd-runtime、Table 等独立块，且不再出现默认 500 kB 大块警告
-docker compose -p asset-workbench build api
-docker compose -p asset-workbench up -d --no-deps --force-recreate api worker
-
-# 健康检查
+docker build -f Dockerfile.ymicp -t asset-workbench-ymicp:latest .
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml up -d --no-build --force-recreate api worker ymicp
+docker compose -p asset-workbench ps
 curl http://127.0.0.1:8000/api/health
 ```
 
-## YMICP
+标准生产构建使用 `docker compose -p asset-workbench up -d --build`。当前只运行 postgres、ymicp、api、worker，不再启动 SeaMoon 网关或构建 Go 云函数二进制。若旧部署仍有网关容器，可在确认没有其他依赖后单独停止；已有云函数资源不自动删除。
 
-YMICP 已纳入 `docker compose -p asset-workbench up -d --build`。容器名仍为 `ymicp`，默认地址 `http://ymicp:16181`。
+YMICP 镜像会应用 `ymicp_jsl.py`、`ymicp_patched.py`、`query_routes_patched.py`、`batch_routes_patched.py`，并安装 quickjs / aiohttp-socks / asyncpg。API、worker 和 YMICP 必须使用同一 `DATABASE_URL`，控制令牌 `ICP_PROXY_CONTROL_TOKEN` 也须一致。本次升级需要重建 YMICP 容器以注入数据库配置；热更新脚本在旧容器缺少数据库配置时会改为 Compose 重建。
 
-```bash
-# 查看状态
-docker compose -p asset-workbench ps ymicp
-curl 'http://127.0.0.1:16181/query/web?search=测试企业&pageNum=1&pageSize=26'
+## 配置代理
 
-# 重建已打补丁的镜像
-docker compose -p asset-workbench up -d --build ymicp
+在“基础配置 → 代理池配置”添加 `http://[用户:密码@]主机:端口`、`https://...` 或 `socks5://...` / `socks5h://...`。支持省略 HTTP 协议与 IPv6 主机。特殊字符请百分号编码，例如密码中的 `@` 用 `%40`。
 
-# 热更新运行中容器的补丁
-./scripts/apply_ymicp_patch.sh
-```
+批量导入支持每行一个 URL 的 TXT，或代理 URL 数组 / 含 proxies 数组的 JSON（支持 socks5 / proxy_url 等地址字段）。最多 1000 个，重复不改密码或状态，无效行单独报告；新增入口需检测。表格勾选后可批量删除，删除不清空历史限流额度。检测通过代理访问备案官网，正常 521 Cookie 验证页属于连通；不测出口 IP，不跳过 TLS 校验，真实 429 时暂停检测 / 查询并隔离返回 429 的入口，保留配置供冷却后复测；共享冷却拒绝不误停用其他入口。
 
-补丁在镜像构建时已经写入。热更新脚本会复制：
+Docker 内 `localhost` / `127.0.0.1` 是当前容器。宿主机代理使用 `host.docker.internal`，并确认代理监听地址允许容器访问。不要向日志、Git 或排障 SQL 输出密码、Cookie 或 Key。
 
-- `scripts/ymicp_jsl.py`
-- `scripts/ymicp_patched.py`
-- `scripts/query_routes_patched.py`
-- `scripts/batch_routes_patched.py`
-
-随后安装 `quickjs`、把验证码重试次数调整为3并重启容器。不要再手工 `docker run yiminger/ymicp` 后 `docker network connect`。
-
-## 日志
-
-```bash
-# API
-docker logs --tail 200 asset-workbench-api-1
-
-# Worker
-docker logs --tail 200 asset-workbench-worker-1
-
-# YMICP
-docker logs --tail 200 ymicp
-
-# SeaMoon 网关
-docker logs --tail 200 asset-workbench-seamoon-gateway-1
-
-# 指定时间范围
-docker logs \
-  --since '2026-09-01T16:00:00+08:00' \
-  --until '2026-09-01T16:10:00+08:00' \
-  asset-workbench-worker-1
-```
-
-Docker 日志默认使用容器内部时区；YMICP 日志常显示 UTC。排障时同时核对任务表中的 `created_at / started_at / finished_at`。
-
-## 数据库检查
-
-```bash
-docker exec -it asset-workbench-postgres-1 \
-  psql -U workbench -d workbench
-```
-
-常用 SQL：
+只读检查节点：
 
 ```sql
-SELECT id, keyword, status, error, created_at, started_at, finished_at
-FROM collection_runs
-ORDER BY created_at DESC
-LIMIT 20;
-
-SELECT e.name, count(*)
-FROM results r
-JOIN entities e ON e.id = r.entity_id
-WHERE r.run_id = '<run_id>' AND r.category = 'icp'
-GROUP BY e.name
-ORDER BY count(*) DESC;
+SELECT id, scheme, host, port, enabled, status, latency_ms,
+       failure_count, last_error, last_tested_at
+FROM manual_proxy_nodes
+ORDER BY created_at;
 ```
 
-## 备份与恢复
+修改地址或认证后需重新检测。关闭节点后重新启用也需要检测；检测成功会启用该节点。
+
+## 速度与连接问题
+
+普通业务 HTTP 请求按节点轮询，复用每入口最多 8 条连接、60 秒 keepalive；连接失败的入口短暂冷却 15 秒，并在池内尝试其余节点。每个来源仍共享原有请求预算，429 进入来源冷却，不通过换代理硬绕过。
+
+ICP 按 `proxy:节点UUID` 分别保持 5 页 / 8 秒、完成后至少 0.4 秒及单页租约，全局 40 在途。连续创宇盾拦截逐步冷却 8 / 16 / 24 / 32 秒起、每次增加 8 秒；成功清零连击，额度不重置。健康入口不额外叠加固定 3 秒或 1.6 秒等待，满额后只等剩余窗口。冷却返回后调度器立即改用其他就绪入口，避免等待耗尽页面超时。释放入口会主动唤醒等待任务；不会因另一个入口的长冷却固定休眠。TCP 连接保持复用，验证码认证沿用 20 秒期限、token 沿用上游期限，过期后在原入口预算内刷新。
+
+`ICP_PROXY_CONCURRENCY_PER_NODE` 保持默认 1。多个入口可以并发，同入口增加本地槽位不会增加数据库额度。独立出口由用户确认；同出口只启用一个入口。所有副本共用数据库，企业来源不再被全局任务锁串行化。
+
+如果仍慢：分别看成功入口数、WAF 频率、连续失败退避、来源搜索、冷认证及实际分页。官网连通不等于业务查询持续成功；不要用缓存命中当实时性能。完整失败列表见 worker 日志中的 `icp_company_failure`，按运行 ID 过滤。
+
+业务 429 入口保持隔离；取消固定 30 分钟门槛，无明确 Retry-After 时按同一入口的实际受限次数冷却 8 / 16 / 24 / 32 秒并继续每次增加 8 秒。真实业务成功后重置连击；官网连通成功不重置业务受限次数。明确的上游 Retry-After 优先，入口和全局取较长冷却，保留全部请求历史与租约；不会自动轮换代理硬绕过 429。
+
+## 共享预算排障
+
+```sql
+SELECT budget_key, cardinality(request_times) AS recorded_pages,
+       cooldown_until, lease_id, lease_until
+FROM icp_egress_budgets
+ORDER BY budget_key;
+```
+
+迁移 040 撤销 039 的统一 3 秒完成间距及默认统一平滑，恢复健康入口的 5 次 / 8 秒滚动窗口和 0.4 秒完成间隔；不清空请求历史、租约或冷却。冷却恢复最多 2 轮；查看 `icp_task_pause` 的次数与恢复标记。验证码认证最多复用 5 次；刷新认证不重置页面或 HTTP 历史。
+
+迁移 038 将限流补到每次上游 HTTP，包含认证与 JS 验证。定位 429 查看 `icp_rate_limit_detail` 的原始脱敏业务消息，以及 `icp_page_result` 的认证年龄和 `icp_http_request` 的实际请求时间；日志不记录认证 Cookie、token 或代理密码。全量复测前确认共享冷却为零，运行中持续保存日志，完成后再重建 worker，避免丢失诊断。
+
+当前预算行为 `proxy:节点UUID`，global 保存 429 冷却，历史 IP 行不再领取。迁移 035 / 036 / 037 / 038 / 039 / 040 / 041 / 042 必须在新代码前应用；不删除、清零预算来规避限速。
+
+在途租约默认 120 秒，20 秒续租。进程死亡后等待租约自然过期，旧持有者无法释放新租约；浏览器断线时仍执行的请求继续持有租约。数据库不可用时明确失败，检查 DATABASE_URL、迁移 033～042 与数据库连接。
+
+不再复核出口或访问回显服务。若代理可访问百度但检测失败，按工信部目标的 TLS、连接和响应排障；百度可达不能证明工信部可达。
+
+YMICP 原生 `/create/task` 批量执行入口已停用，防止绕过共享预算；工作台的多任务与批量采集继续通过受控查询入口执行，YMICP 历史读取保留。
+
+工信部检测遇到 429 同样写入共享冷却，检测全部停止调度新入口。
+
+## 日志与任务
 
 ```bash
-docker compose -p asset-workbench exec -T postgres \
-  pg_dump -U workbench workbench > backup.sql
-
-docker compose -p asset-workbench exec -T postgres \
-  psql -U workbench workbench < backup.sql
+docker compose -p asset-workbench logs --tail 200 api worker ymicp
 ```
-
-恢复前应停止 API 和 worker，避免恢复期间继续写入。
-
-## 常见问题
-
-### “单企业云函数代理查询总预算达到80秒”
-
-检查：
-
-1. YMICP 日志中该企业实际请求了哪些页。
-2. 是否存在单页超过36秒。
-3. 是否出现验证码、非 JSON、HTTP 5xx、521 或创宇盾拦截。
-4. 云函数是否处于冷启动或触发器异常状态。
-5. 当前代码是否错误地对云函数应用了直连12秒冷却；现行版本不应这样做。
-6. 查询页“代理”下拉框决定本轮路由。直连模式保留单 IP 的约 0.4 秒间隔和每 5 次 8 秒冷却；云函数和自定义代理不套用该窗口。没有就绪云函数节点或可用手动代理时，不会静默改走直连。
-
-单次80秒预算耗尽后，该企业会进入后续企业级重试轮次。默认总计尝试2次，轮次间等待0.5秒；只有全部尝试均失败时，任务才记录该企业失败并标记为部分成功。
-
-### 青岛等地域 502 / `executable file not found`
-
-已部署节点如果仍是空 Entrypoint，即使当前 `/_health` 能通，也可能在冷启动后再次变成 502。重新部署会把 `Entrypoint=/app/seamoon` 写回函数。最小实例为 0 时，没有查询请求通常不会产生函数调用费；镜像仓库、日志、公网出网等仍可能产生少量费用。
-
-官方 SeaMoon 镜像的 ENTRYPOINT 是 `/app/entrypoint.sh`，实际二进制是 `/app/seamoon`。如果函数只配置 `Command: server -p 9000 -t websocket` 且 Entrypoint 为空，部分地域会把 `server` 当成可执行文件，容器起不来并返回 502。阿里云部署会显式设置 `Entrypoint=/app/seamoon`；腾讯云会设置 `Command=/app/seamoon`。已有异常节点需要重新部署后才会更新函数配置。腾讯云已存在的同名函数还会调用 `UpdateFunctionCode` 同步镜像和启动参数，已存在的 HTTP 触发器会复用公网地址而不是直接失败。
-
-### ICP 自动扩容节点池
-
-当本轮已发现企业数量增长时，worker 会按 `ICP_TARGET_SECONDS`、`ICP_AUTO_SCALE_COMPANIES_PER_NODE` 和 `ICP_AUTO_SCALE_MAX_NODES` 计算目标节点数。新增云函数必须先通过 WebSocket 探活，失败节点保持 disabled/error，不会污染健康节点。默认最多 8 个函数节点：先使用不同大陆地域，地域用尽后在健康地域追加副本函数，不再因为“没有更多地域”直接停止扩容。每个函数内部由阿里云按并发自动创建/复用容器，不是“一个地域永远只有一个容器”。批次开始前会对就绪节点访问 `/_health` 预热；网关握手超时 12 秒，单次最多再试 1 个备用节点。5 分钟是健康依赖条件下的目标，不对第三方接口、WAF、云配额或网络中断作绝对保证。
-
-### “上游报告 N 条，分页合并后仅获取 M 条”
-
-工信部接口可能返回重叠页。平台会执行有限恢复分页；80秒预算内仍未达到 `total` 时标记部分成功，避免把不完整数量当成最终结果。
-
-### 子域名查询长时间停留在“等待中”
-
-检查 worker 是否运行，以及数据库中 `subdomain_runs` 的 `status`、`heartbeat_at` 和
-`lease_id`。子域名任务使用独立协程，数量由 `SUBDOMAIN_WORKER_CONCURRENCY` 控制。
-网络/超时/5xx 等被动数据源错误会进行有限重试；429 会进入该来源的限流冷却，不再立即重复请求，也不通过代理轮换硬绕过。最终失败才写入简短警告；DNS 字典和其他来源仍会继续。相同主域名、相同来源的成功结果默认缓存 6 小时，因此第二次查询通常会更快。
-
-常用 SQL：
 
 ```sql
-SELECT id, domains, status, phase, progress, total, discovered, warnings, error, created_at
-FROM subdomain_runs
-ORDER BY created_at DESC
-LIMIT 20;
+SELECT id, keyword, status, error, icp_cache_hits, icp_live_queries,
+       created_at, started_at, finished_at
+FROM collection_runs ORDER BY created_at DESC LIMIT 20;
+
+SELECT id, domains, status, phase, progress, discovered, warnings, error,
+       heartbeat_at, lease_id
+FROM subdomain_runs ORDER BY created_at DESC LIMIT 20;
 ```
 
-### 历史记录显示“部分成功”
+任务等待时检查 worker 是否运行；运行任务依赖 120 秒租约与独立心跳。停止会释放租约并保留已有结果，已经完成的单页写入可能短暂继续。
 
-查看 `collection_runs.error` 或历史详情顶部警告。只要已有投资或 ICP 数据，单个企业/数据源失败会保留有效结果并标记 `partial`。
+## 完整性与缓存
 
-### 点击历史记录后出现上下两块
-
-现行界面采用列表/详情互斥渲染。点击记录后只显示详情，并提供“返回列表”。如仍看到两块，清理浏览器缓存或确认 API 容器已经包含最新前端构建。
-
-### ICP 云函数请求大量出现“创宇盾拦截”
-
-确认应用日志中的 YMICP 请求带有 `proxy=http://seamoon-gateway:19080`。当前 ICP 路由按节点复用热隧道：每通道连续 5 次查询后补足 8 秒窗口剩余等待，不重建会话；创宇盾/传输失败才轮换 generation。SeaMoon 网关按 lane_{slot}_{generation} 的 slot 固定打到同一个云函数，避免不同通道哈希撞到同一出口 IP。需要注意，单个 FC 函数地址无法保证每次隧道获得不同公网 IP；若仍持续拦截，应降低并发/请求速率，或配置多个云函数出口、云 NAT/EIP。
-
-若同时看到大量“天眼查：请登录以使用完整功能”，这是天眼查匿名接口权限限制，需要登录天眼查或改用已登录的数据源，代理轮换不能补全该阶段数据。
-
-### 单个手动代理开启后 ICP 反而变慢
-
-检查 YMICP 日志是否同时出现大量页面超时。手动代理模式当前总并发为 `min(40, max(8, 可用入口数))`；这一策略适配每次请求更换出口的代理服务，普通固定出口不能据此假设有多个 IP。YMICP 的独立分页会话不再共用全局验证码锁，避免一个验证码请求阻塞其他代理节点或 SeaMoon 隧道。
-
-### `FunctionAlreadyExists`
-
-部署逻辑应复用并更新同名函数，而不是直接失败。若仍报错：
-
-1. 确认运行的是最新 `seamoon-core`。
-2. 查看 API 的 `last_error` 和云平台请求 ID。
-3. 检查云平台默认地域和函数名是否与控制台中的函数一致（阿里云默认 `cn-hangzhou`，腾讯云默认 `ap-guangzhou`，函数名均为 `asset-workbench-seamoon`）。
-
-### `Either Code or CustomContainerConfig must be set`
-
-阿里云 FC 的 `CreateFunction` 请求必须在 `code` 和
-`customContainerConfig` 中二选一。SeaMoon 使用自定义容器镜像，部署请求应携带
-`customContainerConfig.image`、监听端口 `9000` 以及 `server -p 9000 -t websocket`
-启动参数。更新同名函数时也要同步提交相同的自定义容器配置，否则首次创建失败后的
-重试或旧函数更新仍可能失败。
-
-## 测试
-
-```bash
-cd backend && pytest -q
-cd ../frontend && npm run typecheck && npm run build
-cd ../seamoon && go test ./...
-```
-
-## 非破坏性原则
-
-排障默认只读取日志、查询数据库和发送普通查询请求。不要删除任务、云函数、数据库卷或云资源，除非用户明确要求并确认影响范围。
-
-
-### 被动来源结果未立即更新
-
-实时列表会优先显示 DNS 字典已经验证的结果。较慢的被动来源随后命中同一子域名时，数据库会合并来源标签，SSE 按同一结果 `id` 更新来源。完成后前端按页加载，不再一次拉全量；导出 Excel 时才会分页拉完全部结果。
-
-检查缓存：
-
-```sql
-SELECT root_domain, source, jsonb_array_length(hosts) AS host_count,
-       refreshed_at, expires_at
-FROM subdomain_source_cache
-ORDER BY refreshed_at DESC
-LIMIT 50;
-```
-
-如需排障某个来源，可只删除对应的过期/错误测试缓存；不要删除任务或业务结果。正常情况下等待 6 小时自动过期即可。
-
-
-### 如何提高结果覆盖率
-
-默认查询已经组合公开证书、DNS 数据集、SRV 记录、站点元数据、Common Crawl、DNS 字典、页面引用和有限名称变体。对于已获授权的目标，建议保持“被动数据源、DNS 字典和智能变体”开启；如果只需要快速初筛，可关闭智能变体和 HTTP 探测。FOFA 和 Hunter 需要在“基础配置 → 数据源配置 → 子域名情报源”填写 API Key 后才会参与子域名收集；未填写时跳过这两个来源。平台不会默认开启 AXFR、接管或端口类检查。
-
-检查密钥是否已保存：
-
-```sql
-SELECT fofa_email,
-       (fofa_key <> '') AS has_fofa_key,
-       (hunter_key <> '') AS has_hunter_key,
-       updated_at
-FROM subdomain_api_settings
-WHERE id = 1;
-```
-
-FOFA 请求 `https://fofa.info/api/v1/search/all`，查询 `domain="主域名"`；Hunter 请求 `https://hunter.qianxin.com/openApi/search`，查询 `domain_suffix="主域名"`。接口报额度/权限错误会写入该主域名警告，不影响其他来源。
-
-结果不完整时先检查任务警告和 `subdomain_source_cache`，再等待限流来源冷却后重新查询。不要用代理轮换连续冲击返回 429 的来源；这不能保证增加结果，反而可能扩大限流范围。
-
-## ICP 缓存排障
-
-默认配置：
-
-```env
-ICP_CACHE_ENABLED=true
-ICP_CACHE_TTL_HOURS=24
-ICP_ZERO_CACHE_TTL_HOURS=6
-```
-
-查询页结果头的“ICP：缓存 N 家 · 实时 M 家”按企业统计。只有完整性证明仍成立的缓存才计入命中；首次查询、缓存过期、算法升级、数量不一致或缓存内容损坏都会计入实时查询。
-
-只读检查：
+“上游报告 N 条，分页合并后仅获取 M 条”表示数量不完整。程序执行有限恢复，预算耗尽后保留部分结果并标记 partial，不能手工改为成功。投资 / ICP 不按默认 50 页中断，子域名候选不按 10,000 个截断。
 
 ```sql
 SELECT company_name, reported_total, saved_total, complete, query_version,
        checked_at, expires_at
-FROM icp_company_cache
-ORDER BY checked_at DESC
-LIMIT 50;
+FROM icp_company_cache ORDER BY checked_at DESC LIMIT 30;
 
-SELECT id, keyword, icp_cache_hits, icp_live_queries, status, created_at
-FROM collection_runs
-ORDER BY created_at DESC
-LIMIT 20;
+SELECT root_domain, source, jsonb_array_length(hosts) AS hosts,
+       refreshed_at, expires_at
+FROM subdomain_source_cache ORDER BY refreshed_at DESC LIMIT 30;
 ```
 
-不要把失败任务或旧 `results` 表数据手工补进缓存。旧历史结果缺少当时上游 `total` 的完整性证据，直接回填可能让不完整记录阻止实时查询。正常做法是让该企业完成一次实时查询，由程序在数量严格相等后自动建立或替换缓存。
+ICP 非零完整缓存默认 24 小时，明确成功的零结果为 6 小时。数量或版本不匹配强制实时查询，不从旧历史任务回填。被动来源缓存默认 6 小时；429 只冷却来源，不通过轮换代理重试。FOFA / Hunter 未配置 Key 时完全跳过。
 
-## 企业查询实时输出与停止
+子域名普通可选来源失败只记提示；确认分页缺口或 DNS 持续暂时失败时标记部分成功。HTTP 探测与 DNS 发现分队列，慢网站不应阻塞已解析结果入库。
 
-查询页面提交后应立即进入 `#/collection/{run_id}`，并建立：
+## SSE 与前端
 
-```text
-GET /api/v1/collection-runs/{run_id}/events
+- 企业：`GET /api/v1/collection-runs/{id}/events`；子域名：`GET /api/v1/subdomain-runs/{id}/events`。
+- 检查响应类型 `text/event-stream`、反向代理是否缓冲，以及迁移 026 / 027 / 032 的游标、索引和通知触发器是否存在。
+- 监听不可用时 API 会记录日志并回退短轮询；正常监听也每 15 秒保底校验。
+- 自动重连通过 `Last-Event-ID` 恢复。子域名完成后应按页请求，导出时才全量拉取；历史列表与详情互斥。
+- 前端版本不符时重新构建并复制 `.frontend-dist-local` 后重建 API。
+
+## 验证与备份
+
+```bash
+python3 -m pytest backend/tests -q
+cd frontend && npx tsc --noEmit -p tsconfig.json
+npm run build
 ```
 
-该 SSE 会推送 `delta`、`progress` 和 `done`。如果页面一直显示加载但表格没有增量：
+跨进程数据库回归测试可设置 `WORKBENCH_TEST_DATABASE_URL`，必须是名称以 `_test` 结尾的独立测试库；每个测试只创建 / 清理自己的随机 schema，未配置则跳过该组真实数据库测试。
 
-1. 在浏览器网络面板确认事件请求保持连接且响应类型为 `text/event-stream`。
-2. 检查迁移 `026_collection_event_stream.sql` 和 `032_event_notifications.sql` 是否应用。
-3. 检查 `relationships.stream_seq`、`results.stream_seq` 是否持续增长，并确认 `relationships_event_notify`、`icp_results_event_notify`、`collection_runs_update_event_notify` 触发器存在。
-4. 检查 API 日志是否出现“PostgreSQL 事件监听启动失败”；监听不可用时会回退短轮询，监听已启动但通知偶发丢失时仍会每 15 秒保底校验。
-5. SSE 临时中断会携带 `Last-Event-ID` 从最后确认游标自动重连，完成事件后页面还会重新读取一次最终快照。
+仅使用模拟 I/O、本机协议测试和隔离 PostgreSQL，不向未授权企业、工信部、FOFA、Hunter 或企业数据源刷量。真实查询必须由用户指定授权目标。
 
-页面“停止”按钮调用：
-
-```text
-POST /api/v1/collection-runs/{run_id}/cancel
+```bash
+umask 077
+docker compose -p asset-workbench exec -T postgres pg_dump -U workbench workbench > backup.sql
 ```
 
-停止只改变任务状态并释放租约，不删除已采集数据。ICP 心跳间隔为5秒，因此极端情况下仍可能在停止后短暂写入已完成的一页，随后协程会退出。
+恢复前先确认备份与影响范围并停止写入进程，不删除任务、数据库卷或云资源作为常规排障手段。
 
 
-## 子域名实时结果与恢复
+## 主体补查
 
-- 页面首次进入任务时先读取一页已保存结果，再从 `stream_seq` 游标建立 SSE；刷新浏览器不会把历史结果清空，也不会丢失进行中的任务。`subdomain_results_event_notify`、`subdomain_results_update_event_notify` 和 `subdomain_runs_update_event_notify` 在事务提交后唤醒实时流。
-- DNS 结果和 HTTP 探测结果可能是同一主机的两次写入，前端按结果 `id` 合并，后一次会补全状态码、标题、访问地址和来源。
-- 任务列表默认展示最近 30 条记录，并每 3 秒刷新一次进行中的摘要；SSE 断线时浏览器从最后确认的 `stream_seq` 自动重连。任务完成后，翻页、搜索及“网站可访问 / 泛解析”筛选都向服务端取当前页和分类总数。
-- 多主域名默认同时处理 5 个根域名；如需降低压力，调整 `backend/app/subdomains.py` 的 `ROOT_CONCURRENCY`，不要直接取消 DNS/HTTP 全局并发限制。
-- 被动数据源采用“直连优先、已验证代理立即兜底”：连接失败、超时、403、5xx 等情况会立即尝试当前可用的手动代理或 SeaMoon 路由；代理兜底成功不会把该来源标记为失败。
-- CertSpotter 返回的相对分页链接会自动拼接到 `api.certspotter.com`，因此不会因 `Link: </v1/issuances?...>` 导致分页失败。
+详情的“未查到的主体”支持全部分页、逐条和勾选补查。零结果为已完成且 total=0；未知、超时、受限和缺页为待核验或待补查。重查创建独立后台任务、保留原记录，跳过来源发现且选中公司绕过缓存读取。不会重跑整棵关系树或从历史记录回填完整缓存。旧任务的已知失败可依据该任务完整日志补录原因；缺少成功证明时保留 unknown。
 
-## 云函数节点自动回收
+## 私有服务器部署
 
-- 扩容发生在 ICP 消费者发现更多企业、且达到扩容阈值时；节点探活成功后才加入网关。
-- 缩容只发生在本轮 ICP 企业全部消费完成之后，按最终企业数计算目标节点数。
-- 缩容失败只记录错误，不影响已完成结果；下次任务仍可再次修复/回收。
-- 自动缩容不会删除主节点、手动节点或没有 `auto_managed` 标记的历史节点。
+以下示例使用 `/opt/asset-workbench`，将 `user@your-server` 替换为实际 SSH 用户和地址。服务器需安装 Docker 与 Docker Compose v2。API 默认只监听 `127.0.0.1:8000`，YMICP 只监听 `127.0.0.1:16181`，不会占用公网 80 / 443。
 
-## 性能调优与完整性核对（2026-09-09）
+### 首次配置与启动
 
-- 并发先看 [审计报告](PERFORMANCE_AUDIT.md)。`PROVIDER_REQUEST_CONCURRENCY=20` 是每个企业数据源、每个进程的请求总上限；`PROVIDER_PAGE_CONCURRENCY=4` 受这个上限约束。不要用增加 worker 副本绕过来源限流，多个进程不共享内存预算。
-- 子域名根域名 / DNS / HTTP 的进程共享预算为 5 / 64 / 20。HTTP 队列满时等待，不丢结果；专用 DNS 线程池不会把线程排队误判成域名不存在。暂时解析失败重试一次，仍失败会出现“结果不完整”。
-- ICP 返回 HTTP 429 时本进程暂停实时请求，不轮换会话或重试当前企业；等待冷却结束再重新查询，缓存命中仍可使用。
-- ICP 缺少 `total`、唯一数不相等或超过现有时间预算时，已获取行仍保留，缓存保持不完整结果不写入的规则。大企业不再按 50 页直接中止，但超时依然有效。
-- `subdomain_source_cache.source` 的新值形如 `v2:CertSpotter`。旧缓存保留到自然过期，不作为新算法的完整结果使用；首次升级后查询可能多一些实时来源请求。
-- 子域名出现 `[结果不完整]` 表示确认有分页或解析缺口，即使已有结果也显示部分成功；普通可选来源超时仍按原产品规则处理。来源请求额度未自动增加，FOFA / Hunter 未配置密钥仍跳过。
-- 任务取消与租约失效会收拢所有采集 worker；数据写入异常向上报告，避免队列一直等待或误标成功。子域名独立心跳每 5 秒执行一次。
-- 离线验收：`python3 -m pytest backend/tests -q`、`cd frontend && npx tsc --noEmit -p tsconfig.json`；调度对比：`python3 scripts/benchmark_query_pipeline.py --baseline 0b18e24 --repeats 3`。比较结果包含完整记录集合和请求次数校验，不以少发请求或少保存结果换取提速。
+在服务器准备项目代码，复制 `.env.example` 为 `.env`。首次部署可用 Python 3 生成数据库密码与内部令牌，不向终端打印：
+
+```bash
+cp .env.example .env
+python3 - <<'PYENV'
+from pathlib import Path
+import secrets
+
+path = Path('.env')
+values = {
+    'POSTGRES_PASSWORD': secrets.token_hex(24),
+    'ICP_PROXY_CONTROL_TOKEN': secrets.token_hex(32),
+}
+lines = path.read_text().splitlines()
+lines = [line for line in lines if line.split('=', 1)[0] not in values]
+path.write_text('\n'.join(lines + [f'{key}={value}' for key, value in values.items()]) + '\n')
+path.chmod(0o600)
+PYENV
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml up -d --build
+```
+
+随机生成步骤只用于首次部署。已有 PostgreSQL 数据卷时，修改 `.env` 不会同步修改库内密码；升级应保留现有凭据。API、worker、YMICP 的内部令牌必须一致。
+
+在本机建立 SSH 隧道，随后打开 `http://127.0.0.1:18000`：
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L 127.0.0.1:18000:127.0.0.1:8000 user@your-server
+```
+
+### 镜像仓库不可达时
+
+可在能构建镜像的机器上按“本地重建”生成 API / worker 与 YMICP 镜像，再经 SSH 传输。先核对镜像架构与服务器 CPU 架构；以下命令不会自动转换架构。
+
+```bash
+docker image inspect asset-workbench-api:latest asset-workbench-ymicp:latest postgres:16-alpine \
+  --format '{{.RepoTags}} {{.Architecture}}'
+ssh user@your-server 'uname -m'
+docker save asset-workbench-api:latest asset-workbench-ymicp:latest postgres:16-alpine \
+  | gzip | ssh user@your-server 'gzip -d | docker load'
+```
+
+服务器使用同一套代码与 `.env`，只加载已有镜像：
+
+```bash
+cd /opt/asset-workbench
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml up -d --no-build --pull never
+```
+
+### 迁移现有配置与数据
+
+迁移内容包括历史任务、结果、缓存、代理认证和第三方登录状态。备份文件含凭据，只能经受控渠道传输，不能提交 Git。先结束旧实例的查询，停止旧 API / worker / YMICP，保留 PostgreSQL 供备份：
+
+```bash
+umask 077
+docker compose -p asset-workbench stop api worker ymicp
+docker compose -p asset-workbench exec -T postgres \
+  pg_dump -U workbench -d workbench --format=custom --no-owner --no-acl > workbench.dump
+```
+
+在目标服务器建立权限为 700 的 `backups/` 目录，将备份传入并限制为 600。**以下恢复步骤仅适用于全新空库**；已有目标库应先备份并明确替换范围，不能直接覆盖。
+
+```bash
+cd /opt/asset-workbench
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml up -d --wait postgres
+chmod 600 backups/workbench.dump
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml exec -T postgres \
+  pg_restore -U workbench -d workbench --exit-on-error --no-owner --no-privileges < backups/workbench.dump
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml up -d --no-build --pull never
+```
+
+API / worker 启动会应用尚未执行的迁移。按表行数与配置摘要核对迁移结果，不打印明文；登录会话仍受原有效期限制。迁移后停止使用独立数据库的旧应用实例，避免同一批代理同时被两份预算调度。
+
+### 部署核验
+
+```bash
+cd /opt/asset-workbench
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml ps
+curl -fsS http://127.0.0.1:8000/api/health
+```
+
+检查服务健康、静态资源、只读结果接口、端口绑定和迁移数量即可，不需要为了部署验证再发起完整第三方查询。`.env` 和备份保持 600 权限；不要把后台没有账号保护的接口直接暴露到公网。

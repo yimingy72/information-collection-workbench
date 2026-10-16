@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     tianyancha_base_url: str = "https://capi.tianyancha.com"
     miit_api_url: str = "http://127.0.0.1:16181"
     icp_proxy_control_token: str = "asset-workbench-local"
+    icp_proxy_concurrency_per_node: int = Field(default=1, ge=1, le=8)
     icp_company_max_attempts: int = 2
     icp_company_retry_backoff_seconds: float = 0.5
     icp_cache_enabled: bool = True

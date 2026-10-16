@@ -15,7 +15,6 @@ from app.providers.tianyancha import (
     ProviderError,
 )
 from app.repository import LeaseLost, Repository
-from app.serverless_proxy import ensure_icp_node_pool, prewarm_cloud_nodes, release_icp_node_pool
 
 
 ICP_HEARTBEAT_SECONDS = 5
@@ -104,54 +103,15 @@ async def _collect_icp_as_entities_are_discovered(
     """
     seen: set[str] = set()
     errors: list[str] = []
-    scale_errors_seen: set[str] = set()
-    pool_released = False
-    warmed = False
     incoming: asyncio.Queue[str | None] = asyncio.Queue()
     collector_task: asyncio.Task[list[str]] | None = None
     name_rel_cursor = 0
     name_res_cursor = 0
 
-    def _record_scale_errors(prefix: str, values) -> None:
-        for scale_error in map(str, values or []):
-            if scale_error not in scale_errors_seen:
-                scale_errors_seen.add(scale_error)
-                errors.append(prefix + scale_error)
-
     async def start_collector(discovered_count: int) -> None:
-        nonlocal collector_task, warmed
+        nonlocal collector_task
         if collector_task is not None:
             return
-        if getattr(repo, "get_runtime_config", None) is not None:
-            try:
-                # Deep investment trees need the full node pool immediately.
-                # Waiting until 160/320 names exist left the first minutes on
-                # a single function and blew the 15-minute budget.
-                if not producers_done.is_set() and spec.depth >= 3:
-                    scale_count = max(
-                        discovered_count,
-                        settings.icp_auto_scale_max_nodes
-                        * settings.icp_auto_scale_companies_per_node,
-                    )
-                else:
-                    scale_count = discovered_count
-                scale_result = await ensure_icp_node_pool(repo, scale_count)
-                _record_scale_errors(
-                    "ICP备案节点自动扩容：",
-                    scale_result.get("errors") if isinstance(scale_result, dict) else [],
-                )
-            except Exception as extra:  # noqa: BLE001 - scaling is best effort
-                errors.append(f"ICP备案节点自动扩容失败：{extra}")
-            if not warmed:
-                warmed = True
-                try:
-                    warm = await prewarm_cloud_nodes(await repo.get_runtime_config())
-                    _record_scale_errors("ICP备案节点预热：", (warm or {}).get("errors") or [])
-                except Exception as extra:  # noqa: BLE001 - prewarm is best effort
-                    detail = f"ICP备案节点预热失败：{extra}"
-                    if detail not in scale_errors_seen:
-                        scale_errors_seen.add(detail)
-                        errors.append(detail)
         collector_task = asyncio.create_task(
             _collect_icp_with_heartbeat(repo, spec, incoming)
         )
@@ -164,6 +124,10 @@ async def _collect_icp_as_entities_are_discovered(
             await incoming.put(name)
 
     try:
+        if len(spec.keyword) >= 8 and spec.keyword.endswith(("有限公司", "有限责任公司", "股份公司", "总公司", "集团公司")):
+            # An explicitly named legal entity can start ICP while search runs.
+            await start_collector(1)
+            await feed([spec.keyword])
         while True:
             done_before_read = producers_done.is_set()
             entity_changed.clear()
@@ -214,20 +178,6 @@ async def _collect_icp_as_entities_are_discovered(
                     except Exception as extra:  # noqa: BLE001 - ICP is best effort
                         errors.append(f"ICP备案：{extra}")
                     collector_task = None
-                if not pool_released:
-                    pool_released = True
-                    if getattr(repo, "get_runtime_config", None) is not None:
-                        try:
-                            release_result = await release_icp_node_pool(repo, max(len(seen), discovered_count))
-                            _record_scale_errors(
-                                "ICP备案节点自动缩容：",
-                                release_result.get("errors") if isinstance(release_result, dict) else [],
-                            )
-                        except Exception as extra:  # noqa: BLE001 - scaling is best effort
-                            detail = f"ICP备案节点自动缩容失败：{extra}"
-                            if detail not in scale_errors_seen:
-                                scale_errors_seen.add(detail)
-                                errors.append(detail)
                 return errors
 
             change_task = asyncio.create_task(entity_changed.wait())
@@ -259,7 +209,6 @@ async def collect_run(
     repo: Repository,
     providers: list,
     spec: RunSpec,
-    provider_lock: asyncio.Lock | None = None,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -282,9 +231,6 @@ async def collect_run(
 
     async def run_providers() -> list[list[str]]:
         nonlocal icp_task
-        # Start ICP only after this run owns the provider lock. Otherwise a
-        # second worker can take the ICP collection lock while waiting for
-        # providers, and deadlock with the first worker.
         icp_task = asyncio.create_task(
             _collect_icp_as_entities_are_discovered(
                 repo, spec, producers_done, entity_changed
@@ -295,11 +241,7 @@ async def collect_run(
         )
 
     try:
-        if provider_lock is not None:
-            async with provider_lock:
-                provider_results = await run_providers()
-        else:
-            provider_results = await run_providers()
+        provider_results = await run_providers()
     except BaseException:
         producers_done.set()
         if icp_task is not None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from weakref import WeakKeyDictionary
 
 import aiohttp
 import quickjs
@@ -17,6 +18,7 @@ CACHE_TTL_SECONDS = 600
 
 _script_re = re.compile(r"<script>(.*?)</script>", re.S)
 _cache: dict[str, tuple[float, str]] = {}
+_session_cache = WeakKeyDictionary()
 _ignored_cookie_attrs = {"max-age", "path", "samesite", "secure", "httponly"}
 
 
@@ -88,7 +90,7 @@ async def solve_clearance(
 
     A cached clearance cookie is only safe for the same proxy route. Page
     sessions now pass a unique cache key and their existing aiohttp session, so
-    a cookie obtained through one SeaMoon tunnel is not reused by another.
+    a cookie obtained on one connection is not reused by another.
     """
     now = time.time()
     key = cache_key or proxy or "direct"
@@ -102,6 +104,11 @@ async def solve_clearance(
             _cache[key] = (now, result)
         return result
 
-    # Do not use the process-wide cache when an active page session is
-    # provided: the session's proxy connection is the route affinity boundary.
-    return await _solve_clearance(session, proxy)
+    # Reuse clearance only on the same live session and proxy route.
+    cached = _session_cache.get(session)
+    if cached and cached[0] == proxy and now - cached[1] < CACHE_TTL_SECONDS:
+        return cached[2]
+    result = await _solve_clearance(session, proxy)
+    if result:
+        _session_cache[session] = (proxy, time.time(), result)
+    return result

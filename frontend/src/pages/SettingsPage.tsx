@@ -1,12 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   ApiOutlined,
-  CloudServerOutlined,
   DatabaseOutlined,
-  DeleteOutlined,
   LogoutOutlined,
   QrcodeOutlined,
-  RocketOutlined,
   SaveOutlined,
 } from '@ant-design/icons'
 import {
@@ -17,9 +14,7 @@ import {
   Flex,
   Form,
   Input,
-  Popconfirm,
   Segmented,
-  Select,
   Space,
   Table,
   Tag,
@@ -29,69 +24,21 @@ import type { TableProps } from 'antd'
 import {
   cancelQrLogin,
   clearSession,
-  deleteServerlessProxyDeployment,
-  deployServerlessProxy,
   getSettings,
   pollQrLogin,
-  saveServerlessProxy,
   saveSubdomainApi,
-  testServerlessProxy,
   startQrLogin,
 } from '../api'
 import { formatDate } from '../formatters'
-import type { CloudProvider, ServerlessProxyValues, SessionProviderId, SettingsView, SubdomainApiValues } from '../types'
+import type { SessionProviderId, SettingsView, SubdomainApiValues } from '../types'
 import { ProxySettingsPage } from './ProxySettingsPage'
 
 type SettingsSection = 'sources' | 'proxy'
-
-const DEFAULT_FUNCTION_NAME = 'asset-workbench-seamoon'
-const ALIYUN_DEFAULT_REGION = 'cn-hangzhou'
-const TENCENT_DEFAULT_REGION = 'ap-guangzhou'
-const ALIYUN_REGIONS = [
-  ALIYUN_DEFAULT_REGION,
-  'cn-shanghai',
-  'cn-qingdao',
-  'cn-beijing',
-  'cn-zhangjiakou',
-  'cn-huhehaote',
-  'cn-shenzhen',
-  'cn-chengdu',
-  'cn-hongkong',
-] as const
-const TENCENT_REGIONS = [
-  TENCENT_DEFAULT_REGION,
-  'ap-shanghai',
-  'ap-beijing',
-  'ap-chengdu',
-  'ap-nanjing',
-  'ap-hongkong',
-] as const
-
-const managedCloudTarget = (provider: CloudProvider, region?: string, functionName?: string) => {
-  const nextProvider: CloudProvider = provider === 'tencent' ? 'tencent' : 'aliyun'
-  const allowed = nextProvider === 'tencent' ? TENCENT_REGIONS : ALIYUN_REGIONS
-  const fallback = nextProvider === 'tencent' ? TENCENT_DEFAULT_REGION : ALIYUN_DEFAULT_REGION
-  const nextRegion = allowed.find((item) => item === region) ?? fallback
-  return {
-    provider: nextProvider,
-    region: nextRegion,
-    function_name: (functionName || '').trim() || DEFAULT_FUNCTION_NAME,
-  }
-}
 
 const sessionTag = (status: SettingsView['sessions'][number]['status']) => {
   if (status === 'logged_in') return <Tag color="success">已登录</Tag>
   if (status === 'expired') return <Tag color="warning">已过期</Tag>
   return <Tag>未登录</Tag>
-}
-
-const proxyTag = (status?: string) => {
-  if (status === 'ready') return <Tag color="success">已就绪</Tag>
-  if (status === 'deployed') return <Tag color="processing">已部署</Tag>
-  if (status === 'deploying' || status === 'testing') return <Tag color="processing">处理中</Tag>
-  if (status === 'error') return <Tag color="error">异常</Tag>
-  if (status === 'configured') return <Tag color="warning">已配置</Tag>
-  return <Tag>未配置</Tag>
 }
 
 function QrLogin({ provider, onSuccess }: { provider: SessionProviderId; onSuccess: () => void }) {
@@ -195,43 +142,17 @@ function QrLogin({ provider, onSuccess }: { provider: SessionProviderId; onSucce
   )
 }
 
-const proxyFormValues = (settings: SettingsView): ServerlessProxyValues => {
-  const target = managedCloudTarget(
-    settings.serverless_proxy.provider === 'tencent' ? 'tencent' : 'aliyun',
-    settings.serverless_proxy.region,
-    settings.serverless_proxy.function_name,
-  )
-  return {
-    enabled: settings.serverless_proxy.enabled,
-    provider: target.provider,
-    endpoint: settings.serverless_proxy.endpoint,
-    region: target.region,
-    function_name: target.function_name,
-    image_uri: settings.serverless_proxy.image_uri,
-    access_key_id: settings.serverless_proxy.access_key_id,
-    access_key_secret: undefined,
-    insecure_skip_verify: settings.serverless_proxy.insecure_skip_verify,
-  }
-}
-
 export function SettingsPage() {
   const { message } = App.useApp()
-  const [proxyForm] = Form.useForm<ServerlessProxyValues>()
   const [subdomainApiForm] = Form.useForm<SubdomainApiValues>()
-  const provider = Form.useWatch('provider', proxyForm) ?? 'aliyun'
   const [settings, setSettings] = useState<SettingsView | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('sources')
   const [loading, setLoading] = useState(true)
   const [loggingOut, setLoggingOut] = useState<SessionProviderId | null>(null)
-  const [savingProxy, setSavingProxy] = useState(false)
   const [savingSubdomainApi, setSavingSubdomainApi] = useState(false)
-  const [deployingProxy, setDeployingProxy] = useState(false)
-  const [testingProxy, setTestingProxy] = useState(false)
-  const [deletingProxy, setDeletingProxy] = useState(false)
 
   const applySettings = (next: SettingsView) => {
     setSettings(next)
-    proxyForm.setFieldsValue(proxyFormValues(next))
     subdomainApiForm.setFieldsValue({
       fofa_email: next.subdomain_api?.fofa_email || '',
       fofa_key: undefined,
@@ -252,75 +173,6 @@ export function SettingsPage() {
   useEffect(() => {
     void refresh()
   }, [])
-
-  const cloudFormValues = async (overrides: Partial<ServerlessProxyValues> = {}) => {
-    const values = await proxyForm.validateFields()
-    const target = managedCloudTarget(values.provider, values.region, values.function_name)
-    proxyForm.setFieldsValue(target)
-    return {
-      ...values,
-      ...target,
-      ...overrides,
-      image_uri: '',
-    }
-  }
-
-  const saveProxy = async (notify = true) => {
-    setSavingProxy(true)
-    try {
-      const values = await cloudFormValues()
-      const next = await saveServerlessProxy(values)
-      applySettings(next)
-      if (notify) message.success('云函数配置已保存')
-      return true
-    } catch (error) {
-      if (error instanceof Error) message.error(error.message)
-      return false
-    } finally {
-      setSavingProxy(false)
-    }
-  }
-
-  const onDeployProxy = async () => {
-    setDeployingProxy(true)
-    try {
-      const values = await cloudFormValues({ enabled: false })
-      const result = await deployServerlessProxy(values)
-      applySettings(result.settings)
-      message.success(`云函数已部署、验证并启用，百度实测 ${result.test.latency_ms} ms`)
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '云函数部署或验证失败')
-      void refresh()
-    } finally {
-      setDeployingProxy(false)
-    }
-  }
-
-  const onTestProxy = async () => {
-    setTestingProxy(true)
-    try {
-      const result = await testServerlessProxy()
-      await refresh()
-      message.success(`云函数测试成功，百度实测 ${result.latency_ms} ms`)
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '云函数测试失败')
-      void refresh()
-    } finally {
-      setTestingProxy(false)
-    }
-  }
-
-  const onDeleteProxy = async () => {
-    setDeletingProxy(true)
-    try {
-      applySettings(await deleteServerlessProxyDeployment())
-      message.success('云函数已删除')
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '云函数删除失败')
-    } finally {
-      setDeletingProxy(false)
-    }
-  }
 
   const saveSubdomainApiSettings = async () => {
     setSavingSubdomainApi(true)
@@ -398,8 +250,6 @@ export function SettingsPage() {
     },
   ]
 
-  const proxy = settings?.serverless_proxy
-
   const dataSourceTab = (
     <div className="settings-source-page">
       <Card title="数据源登录" size="small" loading={loading}>
@@ -422,7 +272,7 @@ export function SettingsPage() {
         )}
       >
         <Form form={subdomainApiForm} size="small" layout="vertical" className="subdomain-api-form">
-          <div className="serverless-proxy-grid">
+          <div className="settings-form-grid">
             <Form.Item name="fofa_email" label="FOFA 邮箱">
               <Input autoComplete="off" placeholder="fofa.info 账号邮箱" />
             </Form.Item>
@@ -438,106 +288,7 @@ export function SettingsPage() {
     </div>
   )
 
-  const cloudActions = (
-    <Space size={8} wrap className="serverless-action-buttons">
-      <Button size="small" icon={<SaveOutlined />} loading={savingProxy} onClick={() => void saveProxy()}>
-        保存
-      </Button>
-      <Button
-        size="small"
-        type="primary"
-        icon={<RocketOutlined />}
-        loading={deployingProxy}
-        onClick={() => void onDeployProxy()}
-      >
-        一键部署
-      </Button>
-      <Button
-        size="small"
-        icon={<ApiOutlined />}
-        disabled={!proxy?.nodes?.length}
-        loading={testingProxy}
-        onClick={() => void onTestProxy()}
-      >
-        测试
-      </Button>
-      {proxy?.deployment_id && (
-        <Popconfirm
-          title="删除云函数？"
-          description="将从云平台删除该函数，平台同时关闭代理。"
-          okText="删除"
-          cancelText="取消"
-          onConfirm={() => void onDeleteProxy()}
-        >
-          <Button size="small" danger icon={<DeleteOutlined />} loading={deletingProxy}>删除</Button>
-        </Popconfirm>
-      )}
-    </Space>
-  )
-
-  const cloudProxyTab = (
-    <Card
-      className="serverless-shell"
-      title={(
-        <Space>
-          <CloudServerOutlined />
-          <span>云函数代理</span>
-          {proxyTag(proxy?.status)}
-        </Space>
-      )}
-      extra={cloudActions}
-      size="small"
-      loading={loading}
-    >
-      <Form
-        form={proxyForm}
-        size="small"
-        layout="vertical"
-        className="serverless-proxy-form serverless-compact-form"
-        initialValues={{
-          enabled: false,
-          provider: 'aliyun',
-          region: ALIYUN_DEFAULT_REGION,
-          function_name: DEFAULT_FUNCTION_NAME,
-          insecure_skip_verify: false,
-        }}
-      >
-        <Form.Item name="region" hidden>
-          <Input />
-        </Form.Item>
-        <Form.Item name="function_name" hidden>
-          <Input />
-        </Form.Item>
-        <div className="serverless-proxy-grid">
-          <Form.Item name="provider" label="云平台" rules={[{ required: true }]}>
-            <Select
-              onChange={(value: CloudProvider) => {
-                proxyForm.setFieldsValue(managedCloudTarget(value, undefined, proxyForm.getFieldValue('function_name')))
-              }}
-              options={[
-                { value: 'aliyun', label: '阿里云函数计算 FC' },
-                { value: 'tencent', label: '腾讯云函数 SCF' },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item name="access_key_id" label="AccessKey ID" rules={[{ required: true, message: '请输入 AccessKey ID' }]}>
-            <Input autoComplete="off" placeholder={provider === 'tencent' ? '腾讯云 SecretId' : '阿里云 AccessKey ID'} />
-          </Form.Item>
-          <Form.Item name="access_key_secret" label="AccessKey Secret">
-            <Input.Password autoComplete="new-password" placeholder={proxy?.has_access_key_secret ? '已保存，留空不修改' : (provider === 'tencent' ? '腾讯云 SecretKey' : '阿里云 AccessKey Secret')} />
-          </Form.Item>
-        </div>
-        {proxy?.last_error && <Alert className="proxy-error" type="error" showIcon title={proxy.last_error} />}
-      </Form>
-    </Card>
-  )
-
-  const proxyPoolTab = (
-    <div className="proxy-pool-page">
-      {cloudProxyTab}
-      <ProxySettingsPage embedded />
-    </div>
-  )
+  const proxyPoolTab = <ProxySettingsPage embedded />
 
   return (
     <div className="page settings-page">
@@ -547,7 +298,7 @@ export function SettingsPage() {
           value={settingsSection}
           options={[
             { value: 'sources', label: '数据源配置', icon: <DatabaseOutlined /> },
-            { value: 'proxy', label: '代理池配置', icon: <CloudServerOutlined /> },
+            { value: 'proxy', label: '代理池配置', icon: <ApiOutlined /> },
           ]}
           onChange={(value) => setSettingsSection(value as SettingsSection)}
         />

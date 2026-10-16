@@ -1,8 +1,10 @@
 # 信息收集工作台 SeaMoon Core
 
-> 最后更新：2026-09-01
+> 最后更新：2026-10-16
+>
+> 历史实现：当前工作台已使用自建 HTTP / SOCKS5 代理池，Docker 部署不再构建或启动本目录的网关，也不再调用云函数。当前安装与配置见 [项目 README](../README.md)。以下内容仅用于理解和维护历史代码。
 
-本目录包含信息收集工作台使用的最小 SeaMoon 兼容运行时。代码基于 DVKunion/SeaMoon 提交 `21638db0a36f6b5531078c4769aedb1c1ad93c1c` 提取并适配，遵循 MIT 许可证；来源与许可见 `NOTICE.md`。
+本目录包含信息收集工作台早期使用的最小 SeaMoon 兼容运行时。代码基于 DVKunion/SeaMoon 提交 `21638db0a36f6b5531078c4769aedb1c1ad93c1c` 提取并适配，遵循 MIT 许可证；来源与许可见 `NOTICE.md`。
 
 ## 保留能力
 

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
+import json
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -11,8 +14,10 @@ import httpx
 
 from app.concurrency import supervise
 from app.repository import Repository
-from app.serverless_proxy import manual_proxy_urls, miit_proxy_urls, pool_nodes, selected_proxy_pool
+from app.proxy_pool import redact_proxy_error, require_proxy_urls
 from app.settings import settings
+
+log = logging.getLogger(__name__)
 
 # YMICP's own implementation documents 26 as the maximum reliable page size.
 # Larger values are silently normalized upstream and can destabilize pagination.
@@ -25,21 +30,16 @@ ICP_PAGINATION_RECOVERY_PASSES = 1
 ICP_EMPTY_RESULT_RECOVERY_PASSES = 1
 
 
-# Keep one slot below the cloud-function instance concurrency of six.
-ICP_BATCH_SIZE = 5
-# Maximum logical ICP concurrency after node-pool scaling. The compatibility
-# knob can still be lowered by an existing deployment or test.
+# Preserve the original global request budget while spreading work over nodes.
 ICP_CONCURRENCY = 40
-# 快代理-style HTTP entries assign a new exit IP per request, so one URL can
-# carry several companies at once. Distinct URLs still round-robin.
-ICP_MANUAL_CONCURRENCY = 8
-ICP_DIRECT_REQUEST_GAP_SECONDS = 0.4
+# Fixed proxy exits retain the original minimum interval between page starts.
+ICP_PROXY_REQUEST_GAP_SECONDS = 0.4
 # After five live queries the lane pauses independently, but only for the
 # remaining WAF window. Warm pages already take 3-4s, so five queries often
 # cover the 8s budget and the lane continues immediately. Fast bursts still
 # wait out the remainder instead of hammering 创宇盾.
 ICP_BATCH_PAUSE_SECONDS = 8.0
-# First page of a cold SeaMoon session must finish JSL + captcha + query.
+# First page of a cold proxy session must finish JSL + captcha + query.
 # 48-50s still 504s the handshake and starts a timeout/retry storm. 90s lets
 # the first request on a lane finish warm; later warm pages return in 3-4s.
 ICP_PAGE_TIMEOUT_SECONDS = 90
@@ -47,16 +47,15 @@ ICP_WARM_PAGE_TIMEOUT_SECONDS = 20
 ICP_COMPANY_TIMEOUT_SECONDS = 80
 ICP_COMPANY_MAX_ATTEMPTS = max(1, settings.icp_company_max_attempts)
 ICP_COMPANY_RETRY_BACKOFF_SECONDS = max(0.0, settings.icp_company_retry_backoff_seconds)
-# Five queries share one warm YMICP/SeaMoon session (one egress IP). Rebuild
+ICP_RATE_LIMIT_MAX_PAUSES = 2
+# Five queries share one warm YMICP session (one egress IP). Rebuild
 # only happens after a WAF/transport failure.
 ICP_PROXY_REQUEST_LIMIT = 5
 # A WAF response should not discard the current page immediately. Retry it a
 # bounded number of times after the route generation has been rotated.
 ICP_PROXY_WAF_RETRIES = 2
-# A single local gateway URL can front several cloud nodes. Rotate the tunnel
-# for non-WAF transport errors too; the gateway may have just selected a bad
-# endpoint and returning straight to the company retry wastes the page context.
-# One immediate alternate-tunnel retry is enough for transport/timeout errors;
+# A failed proxy gets one immediate page retry before company-level recovery;
+# returning straight to the company retry would waste the page context.
 # further recovery is handled by the company-level retry with a fresh session.
 # Keeping two page retries here multiplied a single bad company into 9 slow
 # requests before the final failure was reported.
@@ -66,150 +65,76 @@ ICP_PROXY_ERROR_RETRIES = 1
 # enough to pick up the shielded handshake; four 90s retries parked the
 # whole lane for minutes.
 ICP_PROXY_TIMEOUT_RETRIES = 2
-ICP_MAX_CLOUD_BATCH_SIZE = 40
 # Bump this whenever pagination, completeness, or record identity semantics
 # change. Old cache rows remain available for audit but can no longer suppress
 # a live query after the algorithm changes.
 ICP_CACHE_VERSION = "miit-web-page26-record-key-v1"
-
-# Multiple API requests and queue workers share the same direct/cloud route.
-# Serialize complete ICP collections per event loop so separate runs cannot
-# independently reset the shared request budget and fire at once.
-_COLLECTION_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
-
-
-def _collection_lock() -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    lock = _COLLECTION_LOCKS.get(loop)
-    if lock is None:
-        lock = asyncio.Lock()
-        _COLLECTION_LOCKS[loop] = lock
-    return lock
-
 
 class IcpPageError(RuntimeError):
     """An ICP page request failed."""
 
 
 class IcpRateLimited(IcpPageError):
-    def __init__(self, delay: float = 60.0) -> None:
-        super().__init__("HTTP 429：ICP 请求频率受限，本轮暂停实时请求")
-        self.delay = min(900.0, max(1.0, delay))
+    def __init__(self, delay: float = 8.0, *, upstream: bool = False) -> None:
+        from app.icp_budget import retry_after_seconds
+        super().__init__("HTTP 429：ICP 请求频率受限，等待共享冷却")
+        self.delay = retry_after_seconds(delay)
+        self.upstream = upstream
+
+
+class IcpEntryCooling(IcpPageError):
+    def __init__(self, delay: float):
+        self.delay = max(0.01, float(delay))
+        super().__init__("代理入口暂时冷却")
+
+
+class IcpWafBlocked(IcpPageError):
+    def __init__(self, message: str, delay: float = ICP_BATCH_PAUSE_SECONDS):
+        self.delay = max(ICP_BATCH_PAUSE_SECONDS, float(delay))
+        super().__init__(message)
 
 
 _icp_cooldowns: WeakKeyDictionary = WeakKeyDictionary()
 
 
-class _IcpCloudRotationScheduler:
-    """Pace cloud page requests on one shared SeaMoon gateway URL.
-
-    Five queries reuse one warm YMICP session / tunnel. After the fifth
-    request this scheduler waits ``pause_seconds`` so 创宇盾 can slide.
-    The session is only rebuilt when ``rotate()`` is called after a WAF
-    or transport failure.
-    """
-
-    def __init__(self, request_limit: int, pause_seconds: float = ICP_BATCH_PAUSE_SECONDS) -> None:
-        self.request_limit = max(1, request_limit)
-        self.pause_seconds = max(0.0, float(pause_seconds))
-        self.used = 0
-        self.active = 0
-        self.generation = 0
-        self.rotation_pending = False
-        self.pause_until = 0.0
-        self.burst_started = 0.0
-        self.condition = asyncio.Condition()
-
-    def _remaining_pause(self, now: float) -> float:
-        if self.pause_seconds <= 0 or self.burst_started <= 0:
-            return self.pause_seconds
-        return max(0.0, self.pause_seconds - (now - self.burst_started))
-
-    async def acquire(self) -> int:
-        while True:
-            delay = 0.0
-            async with self.condition:
-                now = asyncio.get_running_loop().time()
-                if self.rotation_pending:
-                    await self.condition.wait()
-                    continue
-                if self.pause_until > now:
-                    delay = self.pause_until - now
-                elif self.used >= self.request_limit:
-                    if self.active:
-                        await self.condition.wait()
-                        continue
-                    remaining = self._remaining_pause(now)
-                    self.used = 0
-                    self.burst_started = 0.0
-                    if remaining:
-                        self.pause_until = now + remaining
-                        delay = remaining
-                    else:
-                        self.pause_until = 0.0
-                        delay = 0.0
-                else:
-                    generation = self.generation
-                    if self.used == 0:
-                        self.burst_started = now
-                    self.used += 1
-                    self.active += 1
-                    return generation
-            if delay > 0:
-                await asyncio.sleep(delay)
-
-    async def release(self) -> None:
-        async with self.condition:
-            self.active = max(0, self.active - 1)
-            self.condition.notify_all()
-
-    async def rotate(self, observed_generation: int) -> int:
-        async with self.condition:
-            if self.generation != observed_generation:
-                return self.generation
-            self.rotation_pending = True
-            while self.active:
-                await self.condition.wait()
-            if self.generation == observed_generation:
-                self.used = 0
-                self.generation += 1
-                self.pause_until = 0.0
-                self.burst_started = 0.0
-            self.rotation_pending = False
-            self.condition.notify_all()
-            return self.generation
-
-
 class _IcpProxyPoolScheduler:
-    """Round-robin HTTP proxy pool with an independent five-request budget per node.
-
-    Duplicate URLs are allowed so one SeaMoon gateway can expose several
-    parallel YMICP sessions (one warm tunnel per ready cloud function).
-    Hitting the request limit starts an independent WAF pause on that slot;
-    other slots keep querying. ``rotate()`` is reserved for WAF or transport
-    failures that need a new tunnel. A company that already owns a slot waits
-    on that slot instead of jumping to another egress IP mid-pagination.
-    """
+    """Exclusive sessions sharing a request budget for each proxy address."""
 
     def __init__(
         self,
         routes: list[str],
         request_limit: int,
         pause_seconds: float = 0.0,
+        min_interval_seconds: float = 0.0,
     ) -> None:
         self.routes = [route for route in routes if route]
         self.request_limit = max(1, request_limit)
         self.pause_seconds = max(0.0, float(pause_seconds))
+        self.min_interval_seconds = max(0.0, float(min_interval_seconds))
+        first_index = {}
+        self.budget_indices = [first_index.setdefault(route, i) for i, route in enumerate(self.routes)]
         self.used = [0 for _ in self.routes]
         self.generations = [0 for _ in self.routes]
         self.cooldown_until = [0.0 for _ in self.routes]
         self.burst_started = [0.0 for _ in self.routes]
+        self.next_request_at = [0.0 for _ in self.routes]
         self.cursor = 0
         self.active = 0
+        self.busy = [False for _ in self.routes]
+        self.successful = [False for _ in self.routes]
+        self.failures = [0 for _ in self.routes]
+        self.disabled = [False for _ in self.routes]
         self.condition = asyncio.Condition()
+        self.changed = asyncio.Event()
 
     def _ready(self, index: int, now: float) -> bool:
-        return self.used[index] < self.request_limit and self.cooldown_until[index] <= now
+        budget = self.budget_indices[index]
+        return (
+            not self.busy[index]
+            and not self.disabled[budget]
+            and self.used[budget] < self.request_limit
+            and max(self.cooldown_until[budget], self.next_request_at[budget]) <= now
+        )
 
     def _remaining_pause(self, index: int, now: float) -> float:
         if self.pause_seconds <= 0 or self.burst_started[index] <= 0:
@@ -225,85 +150,107 @@ class _IcpProxyPoolScheduler:
                 self.cooldown_until[index] = now + remaining if remaining else 0.0
 
     def _claim(self, index: int, now: float) -> tuple[str, int, int]:
-        if self.used[index] == 0:
-            self.burst_started[index] = now
-        self.used[index] += 1
+        budget = self.budget_indices[index]
+        if self.used[budget] == 0:
+            self.burst_started[budget] = now
+        self.used[budget] += 1
+        self.next_request_at[budget] = now + self.min_interval_seconds
         self.active += 1
+        self.busy[index] = True
         return self.routes[index], index, self.generations[index]
 
     async def acquire(self, preferred_index: int | None = None) -> tuple[str, int, int]:
         if not self.routes:
-            raise IcpPageError("暂无可用 HTTP 代理")
+            raise IcpPageError("暂无可用 HTTP / SOCKS5 代理")
         while True:
             delay = 0.0
             async with self.condition:
+                if all(self.disabled[i] for i in self.budget_indices):
+                    raise IcpPageError("本轮代理入口均已隔离，请等待冷却后检测代理")
                 now = asyncio.get_running_loop().time()
                 self._recycle_exhausted(now)
                 if preferred_index is not None and 0 <= preferred_index < len(self.routes):
                     if self._ready(preferred_index, now):
                         return self._claim(preferred_index, now)
-                    wait_for = self.cooldown_until[preferred_index] - now
-                    if wait_for > 0:
-                        delay = wait_for
-                    else:
-                        await self.condition.wait()
-                        continue
                 if delay <= 0:
-                    for offset in range(len(self.routes)):
-                        index = (self.cursor + offset) % len(self.routes)
-                        if not self._ready(index, now):
-                            continue
+                    candidates = [i for i in range(len(self.routes)) if self._ready(i, now)]
+                    if candidates:
+                        index = min(candidates, key=lambda i: (
+                            self.failures[self.budget_indices[i]] > 0,
+                            not self.successful[self.budget_indices[i]],
+                            self.failures[self.budget_indices[i]],
+                            (i - self.cursor) % len(self.routes),
+                        ))
                         self.cursor = (index + 1) % len(self.routes)
                         return self._claim(index, now)
                     wait_for = min(
-                        (until - now for until in self.cooldown_until if until > now),
+                        (
+                            ready_at - now
+                            for cooldown, next_request in zip(self.cooldown_until, self.next_request_at)
+                            if (ready_at := max(cooldown, next_request)) > now
+                        ),
                         default=None,
                     )
                     if wait_for is None:
                         await self.condition.wait()
                         continue
                     delay = wait_for
+                    self.changed.clear()
             if delay > 0:
-                await asyncio.sleep(delay)
+                timer = asyncio.create_task(asyncio.sleep(delay))
+                released = asyncio.create_task(self.changed.wait())
+                try:
+                    await asyncio.wait({timer, released}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    timer.cancel()
+                    released.cancel()
+                    await asyncio.gather(timer, released, return_exceptions=True)
 
-    async def release(self) -> None:
+    async def release(self, index: int | None = None) -> None:
         async with self.condition:
-            self.active = max(0, self.active - 1)
+            if index is None:
+                index = next((i for i, busy in enumerate(self.busy) if busy), None)
+            if index is not None and self.busy[index]:
+                self.busy[index] = False
+                self.active = max(0, self.active - 1)
             self.condition.notify_all()
+            self.changed.set()
 
-    async def rotate(self, index: int, generation: int) -> None:
+    async def mark_success(self, index: int) -> None:
         async with self.condition:
-            if 0 <= index < len(self.routes) and self.generations[index] == generation:
-                self.used[index] = 0
-                self.cooldown_until[index] = 0.0
-                self.burst_started[index] = 0.0
-                self.generations[index] += 1
+            budget = self.budget_indices[index]
+            self.successful[budget] = True
+            self.failures[budget] = 0
+
+    async def retire(self, index: int) -> None:
+        async with self.condition:
+            self.disabled[self.budget_indices[index]] = True
             self.condition.notify_all()
+            self.changed.set()
 
+    async def defer(self, index: int, delay: float) -> None:
+        async with self.condition:
+            budget = self.budget_indices[index]
+            self.cooldown_until[budget] = max(self.cooldown_until[budget], asyncio.get_running_loop().time() + delay)
+            self.condition.notify_all()
+            self.changed.set()
 
-class _IcpRequestScheduler:
-    """Throttle only direct requests that share one fixed local exit IP."""
-
-    def __init__(self, batch_size: int, *, direct: bool) -> None:
-        self.batch_size = max(1, batch_size)
-        self.direct = direct
-        self.used = 0
-        self.lock = asyncio.Lock()
-
-    async def before_request(self) -> None:
-        # SeaMoon cloud companies use independent pagination sessions/tunnels
-        # and the outer loop already limits cloud concurrency to five. Applying
-        # the direct-IP cooldown globally here made an enterprise spend most of
-        # its 30-second budget waiting behind unrelated cloud requests.
-        if not self.direct:
-            return
-        async with self.lock:
-            if self.used >= self.batch_size:
-                await asyncio.sleep(ICP_BATCH_PAUSE_SECONDS)
-                self.used = 0
-            if self.used:
-                await asyncio.sleep(ICP_DIRECT_REQUEST_GAP_SECONDS)
-            self.used += 1
+    async def rotate(self, index: int, generation: int, *, cooldown_seconds: float = 0.0, failed: bool = False) -> None:
+        async with self.condition:
+            if 0 <= index < len(self.routes):
+                if failed:
+                    self.failures[self.budget_indices[index]] += 1
+                if self.generations[index] == generation:
+                    self.generations[index] += 1
+                # New authentication does not prove that the egress IP changed.
+                if cooldown_seconds > 0:
+                    budget = self.budget_indices[index]
+                    self.cooldown_until[budget] = max(
+                        self.cooldown_until[budget],
+                        asyncio.get_running_loop().time() + cooldown_seconds,
+                    )
+            self.condition.notify_all()
+            self.changed.set()
 
 
 @dataclass(frozen=True)
@@ -329,10 +276,8 @@ def _icp_reason(data: Any, fallback: str = "ICP 接口异常") -> str:
 def _http_error(response: httpx.Response) -> IcpPageError:
     status = response.status_code
     if status == 429:
-        try:
-            delay = float(response.headers.get("retry-after", "60"))
-        except ValueError:
-            delay = 60.0
+        from app.icp_budget import retry_after_seconds
+        delay = retry_after_seconds(response.headers.get("retry-after", "8"))
         return IcpRateLimited(delay)
     if status == 521:
         return IcpPageError("HTTP 521：上游 Web 服务不可用")
@@ -347,11 +292,9 @@ async def _fetch_page(
     route_proxy: str = "",
     session_key: str = "",
 ) -> dict[str, Any]:
-    """Fetch one ICP page, optionally asking the local ICP service to use SeaMoon."""
+    """Fetch one ICP page through the authenticated internal proxy adapter."""
     timeout_seconds = max(0.01, min(float(timeout_seconds), ICP_PAGE_TIMEOUT_SECONDS))
     params = {"search": keyword, "pageNum": page, "pageSize": PAGE_SIZE}
-    if route_proxy:
-        params["proxy"] = route_proxy
     if session_key:
         params["sessionKey"] = session_key
     timeout = httpx.Timeout(
@@ -365,7 +308,8 @@ async def _fetch_page(
     try:
         async with asyncio.timeout(timeout_seconds):
             headers = (
-                {"X-Workbench-Proxy-Token": settings.icp_proxy_control_token}
+                {"X-Workbench-Proxy-Token": settings.icp_proxy_control_token,
+                 "X-Workbench-Proxy-Url": route_proxy}
                 if route_proxy
                 else None
             )
@@ -381,8 +325,17 @@ async def _fetch_page(
                 data = response.json()
             except ValueError as exc:
                 raise IcpPageError("ICP 接口返回非 JSON") from exc
+            if isinstance(data, dict) and data.get("code") == 429:
+                from app.icp_budget import retry_after_seconds
+                raise IcpRateLimited(retry_after_seconds(data.get("retry_after", 8)),
+                                     upstream=bool(data.get("upstream_rate_limited")))
+            if isinstance(data, dict) and data.get("proxy_cooling"):
+                raise IcpEntryCooling(float(data.get("retry_after") or 8))
             if not isinstance(data, dict) or data.get("code") not in (200, 0):
-                raise IcpPageError(_icp_reason(data, "ICP JSON 业务状态未成功"))
+                detail = _icp_reason(data, "ICP JSON 业务状态未成功")
+                if "创宇盾" in detail:
+                    raise IcpWafBlocked(detail, data.get("proxy_retry_after", 8))
+                raise IcpPageError(detail)
             payload = data.get("params")
             if not isinstance(payload, dict):
                 raise IcpPageError("ICP JSON 业务响应无效")
@@ -410,9 +363,9 @@ async def _fetch_page(
     except TimeoutError as exc:
         raise IcpPageError(f"请求硬超时（不超过 {timeout_seconds:g} 秒）") from exc
     except httpx.HTTPError as exc:
-        raise IcpPageError(f"HTTP 请求异常：{_clean(exc)}") from exc
+        raise IcpPageError(f"HTTP 请求异常：{redact_proxy_error(exc)}") from exc
     except Exception as exc:  # noqa: BLE001 - normalize upstream failures
-        raise IcpPageError(f"ICP 查询接口异常：{_clean(exc) or type(exc).__name__}") from exc
+        raise IcpPageError(f"ICP 查询接口异常：{redact_proxy_error(exc) or type(exc).__name__}") from exc
 
 
 async def _save_icp_pages(
@@ -420,7 +373,7 @@ async def _save_icp_pages(
     run_id: UUID,
     companies: list[tuple[str, list[Any]]],
 ) -> None:
-    pending: list[tuple[tuple[str, ...], str, str, str, str, dict[str, Any], str]] = []
+    pending = []
     seen: set[tuple[str, ...]] = set()
     for requested_name, rows in companies:
         local_seen: set[tuple[str, ...]] = set()
@@ -440,13 +393,13 @@ async def _save_icp_pages(
             unit_name = _clean(row.get("unitName")) or requested_name
             main_licence = _clean(row.get("mainLicence"))
             external_id = str(row.get("mainId") or f"{unit_name}:{main_licence}")
-            pending.append((key, unit_name, main_licence, domain, service_licence, row, external_id))
+            pending.append((key, unit_name, main_licence, domain, service_licence, row, external_id, requested_name))
     if not pending:
         return
     upsert_entities = getattr(repo, "upsert_entities", None)
     entity_rows = [
         ("miit", external_id, unit_name, {"main_licence": main_licence})
-        for _, unit_name, main_licence, _, _, _, external_id in pending
+        for _, unit_name, main_licence, _, _, _, external_id, _ in pending
     ]
     if upsert_entities is not None:
         entity_ids = await upsert_entities(entity_rows)
@@ -457,8 +410,9 @@ async def _save_icp_pages(
         ]
     result_rows = []
     for item, entity_id in zip(pending, entity_ids, strict=True):
-        _, unit_name, main_licence, domain, service_licence, row, _ = item
+        _, unit_name, main_licence, domain, service_licence, row, _, requested_name = item
         payload = {
+            "requested_company_name": requested_name,
             "unit_name": unit_name,
             "main_licence": main_licence,
             "service_licence": service_licence,
@@ -517,6 +471,7 @@ async def _save_icp_page(
     for item, entity_id in zip(pending, entity_ids, strict=True):
         _, unit_name, main_licence, domain, service_licence, row, _ = item
         payload = {
+            "requested_company_name": requested_name,
             "unit_name": unit_name,
             "main_licence": main_licence,
             "service_licence": service_licence,
@@ -630,6 +585,10 @@ async def _restore_icp_cache(
                 hits.append(name)
             except Exception:
                 misses.append(name)
+    for name, rows in pending:
+        if name in hits:
+            await _record_company(repo, run_id, name, 'complete', record_count=len(rows),
+                                  reported_total=len(rows), from_cache=True)
     return hits, misses
 
 
@@ -713,10 +672,17 @@ async def _collect_icp(repo: Repository, run_id: UUID, names: list[str]) -> list
     return await _collect_icp_from_queue(repo, run_id, incoming)
 
 
+async def _record_company(repo, run_id, name, status, **values):
+    record = getattr(repo, "update_icp_company", None)
+    if record is not None:
+        await record(run_id, name, status, **values)
+
+
 async def _collect_icp_from_queue(
     repo: Repository,
     run_id: UUID,
     incoming: asyncio.Queue[str | None],
+    *, force_live: bool = False,
 ) -> list[str]:
     if not settings.miit_api_url:
         while True:
@@ -726,71 +692,24 @@ async def _collect_icp_from_queue(
         return []
     get_runtime_config = getattr(repo, "get_runtime_config", None)
     runtime_config = await get_runtime_config() if get_runtime_config else {}
-    manual_routes = manual_proxy_urls(runtime_config)
-    route_proxies = miit_proxy_urls(runtime_config)
-    pool = selected_proxy_pool(runtime_config)
-    using_manual_proxy = pool == "manual" and bool(manual_routes)
-    using_cloud_proxy = pool == "cloud" and bool(route_proxies)
-    route_proxy = route_proxies[0] if len(route_proxies) == 1 else ""
-    route_label = (
-        "手动 HTTP 代理"
-        if using_manual_proxy
-        else "云函数代理"
-        if using_cloud_proxy
-        else "直连"
+    route_proxies = require_proxy_urls(runtime_config)
+    route_proxy = ""
+    route_label = "代理池"
+    batch_size = min(max(1, ICP_CONCURRENCY), len(route_proxies) * settings.icp_proxy_concurrency_per_node)
+    routes = [route for route in route_proxies for _ in range(settings.icp_proxy_concurrency_per_node)]
+    proxy_pool_scheduler = _IcpProxyPoolScheduler(
+        routes, ICP_PROXY_REQUEST_LIMIT, pause_seconds=ICP_BATCH_PAUSE_SECONDS,
+        min_interval_seconds=ICP_PROXY_REQUEST_GAP_SECONDS,
     )
-    batch_size = max(1, min(ICP_BATCH_SIZE, ICP_CONCURRENCY))
-    ready_cloud_nodes = [
-        item for item in pool_nodes(runtime_config.get("serverless_proxy") or {})
-        if item.get("enabled") and item.get("status") in {"ready", "deployed"}
-        and item.get("endpoint")
-    ]
-    cloud_slots = 0
-    if using_cloud_proxy:
-        # Keep five in-flight companies per ready function. Duplicate the
-        # gateway URL so each slot has its own YMICP session / warm tunnel.
-        node_count = max(1, len(ready_cloud_nodes) or len(route_proxies) or 1)
-        cloud_slots = min(
-            ICP_MAX_CLOUD_BATCH_SIZE,
-            max(1, ICP_CONCURRENCY),
-            node_count * ICP_BATCH_SIZE,
-        )
-        batch_size = cloud_slots
-    if using_manual_proxy:
-        # Fast HTTP proxies (e.g. 快代理) assign a new exit IP per request.
-        # Do not sticky-bind a company or apply the cloud 5/8s tunnel budget.
-        # Duplicate the entry URL so one rotating gateway can carry several
-        # in-flight companies without sharing a captcha session.
-        batch_size = min(
-            ICP_MAX_CLOUD_BATCH_SIZE,
-            max(ICP_MANUAL_CONCURRENCY, len(manual_routes)),
-        )
-    cloud_scheduler = None
-    if using_cloud_proxy and route_proxies:
-        cloud_routes = [route_proxies[0]] * max(1, cloud_slots)
-        proxy_pool_scheduler = _IcpProxyPoolScheduler(
-            cloud_routes,
-            ICP_PROXY_REQUEST_LIMIT,
-            pause_seconds=ICP_BATCH_PAUSE_SECONDS,
-        )
-    elif using_manual_proxy and route_proxies:
-        # Rotate every request. request_limit=1 prevents sticky reuse; no
-        # WAF pause because the next request already has a different IP.
-        manual_slots = [
-            route_proxies[index % len(route_proxies)]
-            for index in range(batch_size)
-        ]
-        proxy_pool_scheduler = _IcpProxyPoolScheduler(
-            manual_slots,
-            1,
-            pause_seconds=0.0,
-        )
-    else:
-        proxy_pool_scheduler = None
-    request_scheduler = _IcpRequestScheduler(batch_size, direct=not route_proxies)
+    pause_count = 0
+    pause_until = 0.0
+    pause_exhausted = False
 
     async def collect_company_once(name: str, client: httpx.AsyncClient) -> CompanyFailure | None:
+        nonlocal pause_count, pause_until, pause_exhausted
         started = asyncio.get_running_loop().time()
+        if pause_exhausted:
+            return _failure(name, started, 0, f"HTTP 429：共享冷却恢复已达到 {ICP_RATE_LIMIT_MAX_PAUSES} 次上限", retryable=False)
         if _icp_cooldowns.get(asyncio.get_running_loop(), 0.0) > started:
             return _failure(name, started, 0, str(IcpRateLimited()), retryable=False)
         budget_started: float | None = None
@@ -799,6 +718,11 @@ async def _collect_icp_from_queue(
         aggregate_rows: dict[tuple[str, ...], dict[str, Any]] = {}
         last_incomplete_reason = ""
         saved_complete = False
+        rate_limited = False
+        proxy_request_held = False
+        held_route_index: int | None = None
+        request_route_index: int | None = None
+        request_generation: int | None = None
 
         def remaining_budget() -> float:
             origin = budget_started if budget_started is not None else asyncio.get_running_loop().time()
@@ -809,12 +733,14 @@ async def _collect_icp_from_queue(
             complete_rows = list(aggregate_rows.values())
             await _save_icp_page(repo, run_id, name, complete_rows, set())
             await _store_icp_cache(repo, name, complete_rows, expected_total)
+            await _record_company(repo, run_id, name, 'complete', record_count=len(complete_rows),
+                                  reported_total=expected_total, page_requests=attempted_pages)
             saved_complete = True
 
         try:
             async with asyncio.timeout(ICP_COMPANY_TIMEOUT_SECONDS):
                 for pagination_pass in range(ICP_PAGINATION_RECOVERY_PASSES + 1):
-                    # Pages inside one pass keep one YMICP/SeaMoon session. The
+                    # Pages inside one pass keep one proxy session. The
                     # MIIT endpoint occasionally overlaps valid pages even in a
                     # stable session, so bounded passes are unioned by record key
                     # until the authoritative total is reached.
@@ -846,18 +772,11 @@ async def _collect_icp_from_queue(
                                 request_route_index = held_route_index
                                 request_generation = held_generation
                                 proxy_request_claimed = True
-                            elif proxy_pool_scheduler is not None:
-                                preferred = None if using_manual_proxy else company_route_index
-                                request_route_proxy, request_route_index, request_generation = await proxy_pool_scheduler.acquire(preferred)
-                                if not using_manual_proxy:
-                                    company_route_index = request_route_index
-                                proxy_request_claimed = True
-                            elif cloud_scheduler is not None:
-                                request_generation = await cloud_scheduler.acquire()
-                                proxy_request_claimed = True
-                                request_route_proxy = route_proxy
                             else:
-                                await request_scheduler.before_request()
+                                preferred = company_route_index
+                                request_route_proxy, request_route_index, request_generation = await proxy_pool_scheduler.acquire(preferred)
+                                company_route_index = request_route_index
+                                proxy_request_claimed = True
                             remaining = remaining_budget() if budget_started is not None else ICP_COMPANY_TIMEOUT_SECONDS
                             if remaining <= 0:
                                 return _failure(
@@ -875,22 +794,10 @@ async def _collect_icp_from_queue(
                             fetch_options["timeout_seconds"] = page_timeout
                             if request_route_proxy:
                                 fetch_options["route_proxy"] = request_route_proxy
-                                if using_manual_proxy:
-                                    # 快代理 assigns a new IP per request. Keep
-                                    # YMICP sessions unique so cookies/captcha
-                                    # from the previous IP are not reused.
-                                    fetch_options["session_key"] = uuid4().hex
-                                elif request_generation is not None:
-                                    # Stable per-lane key so five companies reuse
-                                    # one warm YMICP/SeaMoon session. A generation
-                                    # bump (WAF/transport rotate) is the only
-                                    # thing that opens a new tunnel.
-                                    suffix = (
-                                        f"{request_route_index}_{request_generation}"
-                                        if request_route_index is not None
-                                        else str(request_generation)
-                                    )
-                                    fetch_options["session_key"] = f"lane_{suffix}"
+                                if request_generation is not None:
+                                    # Reuse authentication and TCP connections on the same fixed proxy lane.
+                                    route_key = hashlib.sha256(request_route_proxy.encode()).hexdigest()[:24]
+                                    fetch_options["session_key"] = f"pool_{route_key}_{request_generation}"
                             attempted_pages += 1
                             loop = asyncio.get_running_loop()
                             remaining_cooldown = _icp_cooldowns.get(loop, 0.0) - loop.time()
@@ -898,18 +805,40 @@ async def _collect_icp_from_queue(
                                 attempted_pages -= 1
                                 raise IcpRateLimited(remaining_cooldown)
                             chunk = await _fetch_page(client, name, page, **fetch_options)
+                            await proxy_pool_scheduler.mark_success(request_route_index)
                             if budget_started is None:
                                 budget_started = asyncio.get_running_loop().time()
                         except IcpPageError as exc:
                             if isinstance(exc, IcpRateLimited):
+                                rate_limited = True
                                 loop = asyncio.get_running_loop()
+                                if loop.time() >= pause_until:
+                                    pause_count += 1
+                                pause_until = max(pause_until, loop.time() + exc.delay)
+                                pause_exhausted = pause_count > ICP_RATE_LIMIT_MAX_PAUSES
                                 _icp_cooldowns[loop] = max(
                                     _icp_cooldowns.get(loop, 0.0), loop.time() + exc.delay
                                 )
-                                return _failure(name, started, attempted_pages, str(exc), retryable=False)
+                                if exc.upstream and request_route_index is not None:
+                                    await proxy_pool_scheduler.retire(request_route_index)
+                                log.warning("icp_task_pause=%s", json.dumps({
+                                    "run_id": str(run_id), "pause_count": pause_count,
+                                    "retry_after": exc.delay, "resume": not pause_exhausted,
+                                }))
+                                return _failure(name, started, attempted_pages, str(exc), retryable=not pause_exhausted)
+                            if isinstance(exc, IcpEntryCooling):
+                                attempted_pages -= 1
+                                await proxy_pool_scheduler.defer(request_route_index, exc.delay)
+                                company_route_index = None
+                                continue
                             detail = str(exc)
                             waf_hit = "创宇盾" in detail
                             timeout_hit = "超时" in detail
+                            if waf_hit and request_route_index is not None and request_generation is not None:
+                                await proxy_pool_scheduler.rotate(
+                                    request_route_index, request_generation,
+                                    cooldown_seconds=getattr(exc, "delay", ICP_BATCH_PAUSE_SECONDS), failed=True,
+                                )
                             retry_limit = (
                                 ICP_PROXY_WAF_RETRIES
                                 if waf_hit
@@ -918,7 +847,7 @@ async def _collect_icp_from_queue(
                                 else ICP_PROXY_ERROR_RETRIES
                             )
                             if (
-                                (cloud_scheduler is not None or proxy_pool_scheduler is not None)
+                                proxy_pool_scheduler is not None
                                 and request_generation is not None
                                 and page_proxy_retries < retry_limit
                             ):
@@ -935,10 +864,9 @@ async def _collect_icp_from_queue(
                                     held_generation = request_generation
                                     continue
                                 proxy_request_held = False
-                                if cloud_scheduler is not None:
-                                    await cloud_scheduler.rotate(request_generation)
-                                elif proxy_pool_scheduler is not None and request_route_index is not None:
-                                    await proxy_pool_scheduler.rotate(request_route_index, request_generation)
+                                if request_route_index is not None:
+                                    if not waf_hit:
+                                        await proxy_pool_scheduler.rotate(request_route_index, request_generation)
                                     company_route_index = None
                                 continue
                             if expected_total is not None and len(aggregate_rows) == expected_total:
@@ -952,10 +880,8 @@ async def _collect_icp_from_queue(
                         finally:
                             if proxy_request_claimed and not keep_proxy_claim:
                                 proxy_request_held = False
-                                if cloud_scheduler is not None:
-                                    await cloud_scheduler.release()
-                                elif proxy_pool_scheduler is not None:
-                                    await proxy_pool_scheduler.release()
+                                if request_route_index is not None:
+                                    await proxy_pool_scheduler.release(request_route_index)
 
                         page_proxy_retries = 0
                         proxy_request_held = False
@@ -1032,6 +958,8 @@ async def _collect_icp_from_queue(
                         )
                     if pagination_pass >= recovery_passes:
                         break
+                    if company_route_index is not None and request_generation is not None:
+                        await proxy_pool_scheduler.rotate(company_route_index, request_generation)
 
             if expected_total is not None:
                 detail = (
@@ -1051,10 +979,16 @@ async def _collect_icp_from_queue(
         except Exception as exc:  # noqa: BLE001 - isolate one enterprise
             return _failure(name, started, attempted_pages, str(exc) or "ICP 查询失败")
         finally:
+            if proxy_request_held and held_route_index is not None:
+                await proxy_pool_scheduler.release(held_route_index)
+            if not saved_complete and not rate_limited and request_route_index is not None and request_generation is not None:
+                await proxy_pool_scheduler.rotate(request_route_index, request_generation)
             if aggregate_rows and not saved_complete:
                 # Partial rows remain visible, but never enter the complete
                 # company cache. Database uniqueness makes retries idempotent.
                 await _save_icp_page(repo, run_id, name, list(aggregate_rows.values()), set())
+                await _record_company(repo, run_id, name, 'incomplete', record_count=len(aggregate_rows),
+                                      reported_total=expected_total)
 
     try:
         async with httpx.AsyncClient(
@@ -1063,10 +997,8 @@ async def _collect_icp_from_queue(
             follow_redirects=True,
             trust_env=False,
         ) as client:
-            # Cloud mode keeps one in-flight company per ready function. Each
-            # function reuses a warm YMICP session for five queries. A sliding
-            # 8s window per lane replaces a global pause. Direct-mode WAF
-            # pacing is handled by the scheduler above.
+            # Each fixed proxy lane reuses its authenticated YMICP session;
+            # independent request windows let the remaining nodes continue.
             last_failures: dict[str, CompanyFailure] = {}
             attempt_counts: dict[str, int] = {}
             attempted_pages: dict[str, int] = {}
@@ -1083,6 +1015,14 @@ async def _collect_icp_from_queue(
                         queue.task_done()
                         return
                     try:
+                        # Pause outside the company timeout; pending names remain queued.
+                        while not pause_exhausted:
+                            loop = asyncio.get_running_loop()
+                            remaining = _icp_cooldowns.get(loop, 0.0) - loop.time()
+                            if remaining <= 0:
+                                break
+                            await asyncio.sleep(remaining)
+                        await _record_company(repo, run_id, name, 'running', attempts=1)
                         outcome = await collect_company_once(name, client)
                         attempt_counts[name] = attempt_counts.get(name, 0) + 1
                         if outcome is None:
@@ -1091,6 +1031,10 @@ async def _collect_icp_from_queue(
                         attempted_pages[name] = attempted_pages.get(name, 0) + outcome.attempted_pages
                         elapsed_seconds[name] = elapsed_seconds.get(name, 0.0) + outcome.elapsed_seconds
                         last_failures[name] = outcome
+                        await _record_company(repo, run_id, name,
+                                              'incomplete' if outcome.attempted_pages else 'pending',
+                                              page_requests=outcome.attempted_pages,
+                                              reason=redact_proxy_error(ValueError(outcome.error)))
                         if outcome.retryable and attempt_counts[name] < ICP_COMPANY_MAX_ATTEMPTS:
                             delay = ICP_COMPANY_RETRY_BACKOFF_SECONDS * attempt_counts[name]
                             if delay:
@@ -1118,7 +1062,10 @@ async def _collect_icp_from_queue(
                             break
                     if not batch:
                         continue
-                    cache_hits, misses = await _restore_icp_cache(repo, run_id, batch)
+                    register = getattr(repo, 'register_icp_companies', None)
+                    if register is not None:
+                        await register(run_id, batch)
+                    cache_hits, misses = ([], batch) if force_live else await _restore_icp_cache(repo, run_id, batch)
                     await _record_icp_cache_stats(repo, run_id, len(cache_hits), len(misses))
                     for name in misses:
                         live_names.append(name)
@@ -1149,8 +1096,13 @@ async def _collect_icp_from_queue(
                         company_attempts=attempts,
                     )
                 )
+                log.warning("icp_company_failure=%s", json.dumps({
+                    "run_id": str(run_id), "name": name, "attempts": attempts,
+                    "page_requests": attempted_pages[name],
+                    "error": redact_proxy_error(ValueError(detail)),
+                }, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001 - ICP is best effort
-        return [f"ICP备案查询失败：{_clean(exc) or type(exc).__name__}"]
+        return [f"ICP备案查询失败：{redact_proxy_error(exc) or type(exc).__name__}"]
 
     if not failed:
         return []
@@ -1163,30 +1115,26 @@ async def _collect_icp_from_queue(
         for item in failed[:3]
     )
     if len(failed) > 3:
-        details += f"；其余 {len(failed) - 3} 家失败详情见任务日志"
+        details += f"；其余 {len(failed) - 3} 家失败详情见主体列表"
     if ok:
         return [f"ICP备案：{ok} 家查询完成，{len(failed)} 家失败；{details}"]
     return [f"ICP备案：{len(failed)} 家企业查询失败；{details}"]
 
 
-async def collect_icp(repo: Repository, run_id: UUID, names: list[str]) -> list[str]:
+async def collect_icp(repo: Repository, run_id: UUID, names: list[str], *, force_live: bool = False) -> list[str]:
     """Collect ICP records with one process-wide route schedule per loop."""
     incoming: asyncio.Queue[str | None] = asyncio.Queue()
     for name in names:
         incoming.put_nowait(name)
     incoming.put_nowait(None)
-    return await collect_icp_from_queue(repo, run_id, incoming)
+    return await collect_icp_from_queue(repo, run_id, incoming, force_live=force_live)
 
 
 async def collect_icp_from_queue(
     repo: Repository,
     run_id: UUID,
     incoming: asyncio.Queue[str | None],
+    *, force_live: bool = False,
 ) -> list[str]:
-    """Collect ICP records from a rolling name queue.
-
-    The process-wide lock still serializes separate runs so they cannot reset
-    the shared WAF budget, but names from one run can be fed continuously.
-    """
-    async with _collection_lock():
-        return await _collect_icp_from_queue(repo, run_id, incoming)
+    """Collect rolling tasks; YMICP applies authoritative shared PostgreSQL budgets."""
+    return await _collect_icp_from_queue(repo, run_id, incoming, force_live=force_live)

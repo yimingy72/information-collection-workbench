@@ -1,0 +1,5 @@
+# Private deployment; use with docker-compose.yml and a mode-0600 .env.
+# API and YMICP retain the base file's loopback-only port bindings.
+services:
+  ymicp:
+    container_name: asset-workbench-ymicp

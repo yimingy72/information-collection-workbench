@@ -7,11 +7,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.local
-  seamoon-gateway:
-    build:
-      context: .
-      dockerfile: Dockerfile.local
-
   ymicp:
     build:
       context: .

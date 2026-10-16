@@ -7,7 +7,7 @@ dependencies = [
   "fastapi==0.115.6",
   "uvicorn[standard]==0.34.0",
   "asyncpg==0.30.0",
-  "httpx==0.28.1",
+  "httpx[socks]==0.28.1",
   "pydantic-settings==2.7.1",
   "tldextract==5.3.1",
 ]
@@ -17,6 +17,7 @@ test = [
   "pytest==8.3.4",
   "pytest-asyncio==0.25.2",
   "respx==0.22.0",
+  "aiohttp-socks==0.11.0",
 ]
 
 [tool.pytest.ini_options]

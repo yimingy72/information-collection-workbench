@@ -1,0 +1,58 @@
+{
+  "date": "2026-10-16",
+  "timezone": "Asia/Shanghai",
+  "request": {
+    "keyword": "中国烟草总公司",
+    "providers": [
+      "tianyancha"
+    ],
+    "depth": 3,
+    "holding_percent": 51,
+    "include_branches": false,
+    "fields": [
+      "invest"
+    ]
+  },
+  "baseline": {
+    "elapsed_seconds": 656.761489,
+    "status": "partial",
+    "starting_proxy_count": 25,
+    "enterprise_count": 1280,
+    "investment_count": 1279,
+    "icp_complete_companies": 1270,
+    "icp_incomplete_companies": 10,
+    "icp_record_count": 395,
+    "icp_cache_hits": 0
+  },
+  "complete_speedup_verified": false,
+  "reason": "All full-tree trials were partial; shorter elapsed time does not establish an end-to-end speedup.",
+  "conservative_3s_trial": {
+    "elapsed_seconds": 365.140748,
+    "status": "partial",
+    "starting_proxy_count": 22,
+    "enterprise_count": 1280,
+    "investment_count": 1279,
+    "icp_complete_companies": 354,
+    "icp_incomplete_companies": 926,
+    "icp_record_count": 204,
+    "icp_cache_hits": 0,
+    "note": "Historical experiment; fixed 3-second pacing and 30-minute isolation are not current policy.",
+    "actual_http_requests": 1094,
+    "maximum_http_requests_per_entry_per_60_seconds": 19,
+    "rate_limited_entries": 4,
+    "cooldown_resumptions": 2
+  },
+  "restored_window_trial": {
+    "elapsed_seconds": 155.096896,
+    "status": "partial",
+    "enterprise_count": 1280,
+    "investment_count": 1279,
+    "icp_complete_companies": 118,
+    "icp_incomplete_companies": 1162,
+    "icp_record_count": 199,
+    "icp_zero_result_companies": 62,
+    "icp_positive_result_companies": 56,
+    "icp_cache_hits": 0
+  },
+  "raw_diagnostics_included": false
+}

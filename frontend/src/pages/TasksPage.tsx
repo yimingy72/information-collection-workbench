@@ -17,7 +17,7 @@ import { TableFrame } from '../components/TableFrame'
 import { exportQuery, exportSubdomains } from '../export'
 import { formatDate, formatDuration, providerLabel } from '../formatters'
 import { TABLE_PAGE_SIZE } from '../pagination'
-import type { HistoryItem, HistoryKind, QueryView, SubdomainResult, SubdomainRun } from '../types'
+import type { HistoryItem, HistoryKind, QueryView, Run, SubdomainResult, SubdomainRun } from '../types'
 
 const STATUS_OPTIONS = [
   { label: '全部状态', value: '' },
@@ -243,6 +243,36 @@ export function TasksPage() {
     }
   }
 
+  const openRetry = (run: Run) => {
+    const item: HistoryItem = { id: run.id, kind: 'collection', title: run.keyword, status: run.status,
+      created_at: run.created_at, started_at: run.started_at, finished_at: run.finished_at,
+      summary: { providers: run.providers, depth: run.depth, holding_percent: run.holding_percent } }
+    setItems((current) => [item, ...current.filter((row) => historyKey(row) !== historyKey(item))])
+    void openHistory(item)
+  }
+
+  useEffect(() => {
+    if (!openQuery || !['queued', 'running'].includes(openQuery.run.status)) return
+    let active = true
+    const runId = openQuery.run.id
+    const requestId = detailRequest.current
+    let timer: number | undefined
+    const load = async () => {
+      let continuing = true
+      try {
+        const view = await getQuery(runId)
+        continuing = ['queued', 'running'].includes(view.run.status)
+        if (active && detailRequest.current === requestId) setOpenQuery(view)
+      } catch (error) {
+        if (active && detailRequest.current === requestId) message.error(error instanceof Error ? error.message : '读取进度失败')
+      } finally {
+        if (active && continuing && detailRequest.current === requestId) timer = window.setTimeout(load, 3000)
+      }
+    }
+    timer = window.setTimeout(load, 3000)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [openQuery?.run.id, openQuery?.run.status, message])
+
   const loadSubdomainPage = async (page: number, pageSize: number) => {
     if (!openItem || openItem.kind !== 'subdomain') return
     const requestId = ++detailRequest.current
@@ -465,7 +495,8 @@ export function TasksPage() {
                 {openQuery.source_errors.length ? (
                   <Alert type="warning" showIcon title={openQuery.source_errors.join('；')} style={{ marginBottom: 12 }} />
                 ) : null}
-                <QueryResultsPanel query={openQuery} />
+                {openQuery.run.icp_retry_of ? <Typography.Paragraph type="secondary">备案补查：沿用已有投资关系，原任务记录保留。</Typography.Paragraph> : null}
+                <QueryResultsPanel query={openQuery} onRetryCreated={openRetry} />
               </>
             ) : openSubdomain ? (
               <>

@@ -1,0 +1,211 @@
+import asyncio
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from app import main, miit, subdomains
+from app.proxy_pool import (
+    ProxyPoolError, ProxyPoolTransport, manual_proxy_url, manual_proxy_urls,
+    parse_proxy_url, redact_proxy_error, require_proxy_urls,
+)
+from app.providers.registry import build_providers
+from proxy_helpers import proxy_config
+
+
+@pytest.mark.parametrize('value,scheme', [
+    ('host.test:8080', 'http'), ('https://host.test:443', 'https'),
+    ('socks://user:p%40ss@host.test:1080', 'socks5'),
+    ('socks5://host.test:1080', 'socks5'), ('socks5h://host.test:1080', 'socks5h'),
+    ('http://[::1]:8080', 'http'),
+])
+def test_proxy_protocols_and_credentials_roundtrip(value, scheme):
+    row = parse_proxy_url(value)
+    assert row['scheme'] == scheme
+    assert parse_proxy_url(manual_proxy_url(row)) == row
+    if '%40' in value:
+        assert row['password'] == 'p@ss'
+
+
+@pytest.mark.parametrize('value', [
+    '', 'ftp://host.test:21', 'socks4://host.test:1080', 'http://host.test',
+    'http://host.test:0', 'http://host.test:65536', 'http://host.test:bad',
+    'http://host.test:8080/path', 'http://host.test:8080?x=1', 'http://[bad:8080',
+])
+def test_invalid_proxy_urls_fail_without_exposing_credentials(value):
+    with pytest.raises(ValueError):
+        parse_proxy_url(value)
+
+
+def test_pool_ignores_cloud_and_direct_settings_and_rejects_unready_nodes():
+    config = proxy_config(1)
+    config['proxy_pool'] = 'cloud'
+    config['serverless_proxy'] = {'enabled': True, 'endpoint': 'https://cloud.test'}
+    assert require_proxy_urls(config) == ['http://proxy0.test:8080']
+    config['manual_proxies'][0]['enabled'] = False
+    assert manual_proxy_urls(config) == []
+    with pytest.raises(ProxyPoolError):
+        require_proxy_urls(config)
+    config['manual_proxies'][0].update(enabled=True, status='error')
+    with pytest.raises(ProxyPoolError):
+        build_providers(['tianyancha'], config)
+
+
+@pytest.mark.asyncio
+async def test_every_business_provider_uses_same_pool():
+    config = proxy_config(2)
+    config['manual_proxies'][1]['scheme'] = 'socks5'
+    config['sessions'] = {name: {'cookie': 'session=1'} for name in ['aiqicha', 'kuaicha', 'riskbird']}
+    providers = build_providers(['tianyancha', 'aiqicha', 'kuaicha', 'riskbird'], config)
+    try:
+        assert len(providers) == 4
+        assert all(isinstance(p.client._transport, ProxyPoolTransport) for p in providers)
+        assert all(len(p.client._transport.transports) == 2 for p in providers)
+    finally:
+        await asyncio.gather(*(p.close() for p in providers))
+
+
+@pytest.mark.asyncio
+async def test_pool_reuses_each_transport_and_cools_only_connection_failures(monkeypatch):
+    attempts = []
+    closed = []
+
+    class Transport(httpx.AsyncBaseTransport):
+        def __init__(self, *, proxy, **kwargs):
+            self.proxy = proxy
+
+        async def handle_async_request(self, request):
+            attempts.append(self.proxy)
+            if self.proxy == 'http://broken.test:8080':
+                raise httpx.ConnectError('down', request=request)
+            return httpx.Response(429, headers={'retry-after': '60'})
+
+        async def aclose(self):
+            closed.append(self.proxy)
+
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', Transport)
+    pool = ProxyPoolTransport(['http://broken.test:8080', 'socks5://good.test:1080'])
+    async with httpx.AsyncClient(transport=pool) as client:
+        assert (await client.get('https://source.test/')).status_code == 429
+        assert attempts == ['http://broken.test:8080', 'socks5://good.test:1080']
+        assert (await client.get('https://source.test/')).status_code == 429
+        assert attempts[-1] == 'socks5://good.test:1080'
+        assert attempts.count('http://broken.test:8080') == 1
+    assert len(closed) == 2
+
+
+@pytest.mark.asyncio
+async def test_pool_all_down_never_uses_a_direct_transport(monkeypatch):
+    attempts = []
+
+    class Transport(httpx.AsyncBaseTransport):
+        def __init__(self, *, proxy, **kwargs):
+            assert proxy
+        async def handle_async_request(self, request):
+            attempts.append(request.url.host)
+            raise httpx.ConnectTimeout('down', request=request)
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(httpx, 'AsyncHTTPTransport', Transport)
+    async with httpx.AsyncClient(transport=ProxyPoolTransport(['http://proxy.test:80'])) as client:
+        for _ in range(2):
+            with pytest.raises(httpx.ProxyError):
+                await client.get('https://source.test/')
+    assert attempts == ['source.test']
+
+
+@pytest.mark.asyncio
+async def test_query_endpoints_block_before_creating_tasks_without_ready_proxies(monkeypatch):
+    class Repo:
+        async def get_runtime_config(self):
+            return {'manual_proxies': []}
+        async def create_run(self, *args):
+            pytest.fail('must not create a task without proxies')
+        async def create_subdomain_run(self, *args, **kwargs):
+            pytest.fail('must not create a task without proxies')
+
+    monkeypatch.setattr(main, 'repo', Repo())
+    for call in [
+        main.create_run(main.CollectionRequest(keyword='测试企业')),
+        main.create_subdomain_run(main.SubdomainRunRequest(domains=['example.com'])),
+    ]:
+        with pytest.raises(HTTPException, match='没有可用代理') as error:
+            await call
+        assert error.value.status_code == 400
+
+
+def test_password_is_never_returned_in_settings_or_errors():
+    row = proxy_config(1)['manual_proxies'][0]
+    now = datetime.now(UTC)
+    row.update(id=uuid4(), password='super-secret', created_at=now, updated_at=now)
+    view = main.settings_view({'manual_proxies': [row]})
+    assert view.manual_proxies[0].has_password
+    assert 'super-secret' not in view.model_dump_json()
+    assert 'super-secret' not in redact_proxy_error(ValueError('socks5://user:super-secret@proxy.test:1080 failed'))
+    assert 'super-secret' not in redact_proxy_error(ValueError('https://echo.test/ip?api_key=super-secret failed'))
+
+
+@pytest.mark.asyncio
+async def test_icp_credentials_travel_in_headers_without_entering_access_log_url():
+    calls = []
+
+    class Client:
+        async def get(self, *args, **kwargs):
+            calls.append(kwargs)
+            return httpx.Response(200, json={'code': 200, 'params': {'list': [], 'total': 0}})
+
+    await miit._fetch_page(Client(), '企业', 1, route_proxy='socks5://user:secret@proxy.test:1080')
+    assert 'proxy' not in calls[0]['params']
+    assert calls[0]['headers']['X-Workbench-Proxy-Url'] == 'socks5://user:secret@proxy.test:1080'
+    assert calls[0]['headers']['X-Workbench-Proxy-Token']
+
+
+@pytest.mark.asyncio
+async def test_icp_reuses_authentication_and_limits_fixed_node_to_one_inflight_page(monkeypatch):
+    active = 0
+    maximum = 0
+    sessions = []
+
+    class Repo:
+        async def get_runtime_config(self):
+            return proxy_config(1)
+
+    async def fetch(client, name, page, **kwargs):
+        nonlocal active, maximum
+        active += 1
+        maximum = max(maximum, active)
+        sessions.append(kwargs['session_key'])
+        assert kwargs['route_proxy'] == 'http://proxy0.test:8080'
+        await asyncio.sleep(0)
+        active -= 1
+        return {'rows': [], 'pages': 1, 'total': 0}
+
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_BATCH_PAUSE_SECONDS', 0)
+    monkeypatch.setattr(miit, 'ICP_PROXY_REQUEST_GAP_SECONDS', 0)
+    assert await miit.collect_icp(Repo(), uuid4(), ['A', 'B', 'C']) == []
+    assert maximum == 1
+    assert len(sessions) == 3 and len(set(sessions)) == 1
+
+
+@pytest.mark.asyncio
+async def test_subdomain_sources_and_http_probes_both_use_pool(monkeypatch):
+    original_client = httpx.AsyncClient
+    transports = []
+    def client(**kwargs):
+        transports.append(kwargs.get('transport'))
+        return original_client(**kwargs)
+
+    class Repo:
+        async def get_runtime_config(self):
+            return proxy_config(1)
+        async def update_subdomain_progress(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(subdomains.httpx, 'AsyncClient', client)
+    assert await subdomains.collect_subdomains(Repo(), uuid4(), [], {}, lease_id=uuid4()) == []
+    assert len(transports) == 2
+    assert all(isinstance(transport, ProxyPoolTransport) for transport in transports)

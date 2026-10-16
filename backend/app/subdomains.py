@@ -1112,47 +1112,29 @@ async def collect_subdomains(
         ),
         "Accept": "application/json, text/html, text/plain, */*",
     }
+    from app.proxy_pool import ProxyPoolTransport, require_proxy_urls
+    runtime_config = await repo.get_runtime_config()
+    proxy_routes = require_proxy_urls(runtime_config)
+    api_settings = runtime_config.get("subdomain_api") or {}
+    fofa_email = str(api_settings.get("fofa_email") or "").strip()
+    fofa_key = str(api_settings.get("fofa_key") or "").strip()
+    hunter_key = str(api_settings.get("hunter_key") or "").strip()
     async with (
         httpx.AsyncClient(
+            transport=ProxyPoolTransport(proxy_routes),
             timeout=passive_timeout,
             follow_redirects=False,
             trust_env=False,
             headers=headers,
         ) as passive_client,
         httpx.AsyncClient(
+            transport=ProxyPoolTransport(proxy_routes),
             timeout=probe_timeout,
             follow_redirects=False,
             trust_env=False,
             headers=headers,
         ) as probe_client,
     ):
-        runtime_config = (
-            await repo.get_runtime_config()
-            if getattr(repo, "get_runtime_config", None) is not None
-            else {}
-        )
-        try:
-            from app.serverless_proxy import miit_proxy_urls
-            proxy_routes = miit_proxy_urls(runtime_config)
-        except Exception:  # noqa: BLE001 - proxy fallback is optional
-            proxy_routes = []
-        fallback_proxy = next((value for value in proxy_routes if value), "")
-        api_settings = runtime_config.get("subdomain_api") or {}
-        fofa_email = str(api_settings.get("fofa_email") or "").strip()
-        fofa_key = str(api_settings.get("fofa_key") or "").strip()
-        hunter_key = str(api_settings.get("hunter_key") or "").strip()
-        passive_proxy_client = (
-            httpx.AsyncClient(
-                proxy=fallback_proxy,
-                timeout=passive_timeout,
-                follow_redirects=False,
-                trust_env=False,
-                headers=headers,
-            )
-            if fallback_proxy
-            else None
-        )
-
         async def process_root(root: str) -> list[str]:
             root_warnings: list[str] = []
             async with root_semaphore:
@@ -1182,7 +1164,6 @@ async def collect_subdomains(
                                     globals()[function_name],
                                     passive_client,
                                     root,
-                                    fallback_client=passive_proxy_client,
                                 )
                             )
                         )
@@ -1195,7 +1176,6 @@ async def collect_subdomains(
                                     partial(collect_fofa, email=fofa_email, key=fofa_key),
                                     passive_client,
                                     root,
-                                    fallback_client=passive_proxy_client,
                                 )
                             )
                         )
@@ -1208,7 +1188,6 @@ async def collect_subdomains(
                                     partial(collect_hunter, key=hunter_key),
                                     passive_client,
                                     root,
-                                    fallback_client=passive_proxy_client,
                                 )
                             )
                         )
@@ -1452,23 +1431,19 @@ async def collect_subdomains(
                 await increment_processed()
                 await report_progress("collecting", force=True)
 
-        try:
-            async def collect_roots() -> None:
-                root_warnings = await gather_cancel_on_error(
-                    *(process_root_safely(root) for root in domains)
-                )
-                for values in root_warnings:
-                    warnings.extend(values)
+        async def collect_roots() -> None:
+            root_warnings = await gather_cancel_on_error(
+                *(process_root_safely(root) for root in domains)
+            )
+            for values in root_warnings:
+                warnings.extend(values)
 
-            async def keepalive() -> None:
-                while True:
-                    await asyncio.sleep(5)
-                    await report_progress("collecting", force=True)
+        async def keepalive() -> None:
+            while True:
+                await asyncio.sleep(5)
+                await report_progress("collecting", force=True)
 
-            await supervise(collect_roots(), [keepalive()])
-        finally:
-            if passive_proxy_client is not None:
-                await passive_proxy_client.aclose()
+        await supervise(collect_roots(), [keepalive()])
 
     await report_progress("completed", force=True)
     return list(dict.fromkeys(warnings))

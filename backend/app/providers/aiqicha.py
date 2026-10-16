@@ -22,12 +22,6 @@ PID_MAPS = {
     2: str.maketrans("0123456789", "0123689457"),
 }
 
-# One proxied AsyncClient keeps one CONNECT tunnel to aiqicha.baidu.com. Closing
-# it after 15 outbound requests makes the next request open a new SeaMoon
-# WebSocket invocation instead of continuing to reuse the current cloud route.
-AIQICHA_PROXY_REQUEST_LIMIT = 15
-
-
 def _decode_pid(value: str, ddw: Any) -> str:
     try:
         table = PID_MAPS.get(int(ddw or 0))
@@ -50,7 +44,6 @@ class AnonymousAiqicha:
         self._cookie = cookie
         self._proxy_routes = [proxy] if isinstance(proxy, str) and proxy else list(proxy or [])
         self._proxy_index = 0
-        self._proxy_request_count = 0
         self.client = self._make_client()
         self._client_lock = asyncio.Lock()
         self._client_users: dict[httpx.AsyncClient, int] = {}
@@ -67,7 +60,7 @@ class AnonymousAiqicha:
             timeout=self._timeout,
             follow_redirects=False,
             cookie=self._cookie,
-            proxy=self._proxy,
+            proxy=(self._proxy_routes[self._proxy_index:] + self._proxy_routes[:self._proxy_index]) if self._proxy_routes else "",
             headers={
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -90,7 +83,6 @@ class AnonymousAiqicha:
             previous = self.client
             self._proxy_index = (self._proxy_index + 1) % len(self._proxy_routes)
             self.client = self._make_client()
-            self._proxy_request_count = 0
             in_use = self._client_users.get(previous, 0) > 0
             if in_use:
                 self._retired_clients.add(previous)
@@ -102,11 +94,7 @@ class AnonymousAiqicha:
         url: str,
         params: dict[str, Any] | None = None,
     ) -> httpx.Response:
-        if self._proxy and self._proxy_request_count >= AIQICHA_PROXY_REQUEST_LIMIT:
-            await self._rotate_proxy_client()
         async with self._client_lock:
-            if self._proxy:
-                self._proxy_request_count += 1
             client = self.client
             self._client_users[client] = self._client_users.get(client, 0) + 1
         try:
@@ -135,12 +123,8 @@ class AnonymousAiqicha:
             or "tuxing" in location
             or "百度安全验证" in text_head
         ):
-            if self._proxy:
-                self._proxy_request_count = AIQICHA_PROXY_REQUEST_LIMIT
             raise ProviderError("爱企查需要安全验证，无法查询")
         if response.status_code in {401, 403, 429}:
-            if self._proxy:
-                self._proxy_request_count = AIQICHA_PROXY_REQUEST_LIMIT
             raise ProviderError(f"爱企查拒绝访问 (HTTP {response.status_code})")
 
     @bounded_request

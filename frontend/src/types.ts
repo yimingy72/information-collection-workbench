@@ -9,7 +9,6 @@ export const PROVIDER_OPTIONS = [
 
 export type ProviderId = typeof PROVIDER_OPTIONS[number]['value']
 
-export type ProxyPool = 'cloud' | 'manual' | 'direct'
 
 export type CollectionValues = {
   keyword: string
@@ -33,6 +32,7 @@ export type Run = {
   total?: number | null
   icp_cache_hits: number
   icp_live_queries: number
+  icp_retry_of?: string | null
   error?: string | null
   created_at: string
   started_at?: string | null
@@ -42,6 +42,24 @@ export type Run = {
 export type RunList = {
   items: Run[]
   total: number
+}
+
+export type IcpCompany = {
+  company_name: string
+  status: 'unknown' | 'pending' | 'running' | 'complete' | 'incomplete'
+  record_count: number
+  reported_total: number | null
+  attempts: number
+  page_requests: number
+  from_cache: boolean
+  reason: string
+  updated_at: string
+}
+
+export type IcpCompanies = {
+  items: IcpCompany[]
+  total: number
+  counts: { all_count: number; pending_count: number; empty_count: number; found_count: number }
 }
 
 export type HistoryKind = 'collection' | 'subdomain'
@@ -131,84 +149,15 @@ export type ProviderSession = {
   updated_at?: string | null
 }
 
-export type CloudProvider = 'aliyun' | 'tencent' | 'custom'
-
-export type ServerlessProxyNode = {
-  id: string
-  enabled: boolean
-  provider: CloudProvider
-  endpoint: string
-  region: string
-  function_name: string
-  image_uri: string
-  access_key_id: string
-  has_access_key_secret: boolean
-  insecure_skip_verify: boolean
-  deployment_id: string
-  status: string
-  last_error: string
-  latency_ms?: number | null
-  failure_count: number
-  auto_managed: boolean
-  updated_at?: string | null
-}
-
-export type ServerlessProxySettings = {
-  enabled: boolean
-  provider: CloudProvider
-  endpoint: string
-  region: string
-  function_name: string
-  image_uri: string
-  access_key_id: string
-  has_access_key_secret: boolean
-  insecure_skip_verify: boolean
-  deployment_id: string
-  status: string
-  last_error: string
-  local_proxy_url: string
-  updated_at?: string | null
-  nodes: ServerlessProxyNode[]
-}
-
-export type ServerlessProxyValues = {
-  enabled: boolean
-  provider: CloudProvider
-  endpoint: string
-  region: string
-  function_name: string
-  image_uri: string
-  access_key_id: string
-  access_key_secret?: string
-  insecure_skip_verify: boolean
-}
-
-export type ServerlessProxyTest = {
-  status: 'ok'
-  latency_ms: number
-  endpoint: string
-  target: string
-  tested_nodes?: number
-  successful_nodes?: number
-}
-
-export type ServerlessProxyEnableResult = {
-  settings: SettingsView
-  test: ServerlessProxyTest
-}
-
-export type ServerlessProxyDeployResult = {
-  settings: SettingsView
-  test: ServerlessProxyTest
-}
-
 export type ManualProxy = {
   id: string
-  scheme: 'http' | 'https'
+  scheme: 'http' | 'https' | 'socks5' | 'socks5h'
   host: string
   port: number
   username: string
   has_password: boolean
+  egress_ip?: string | null
+  egress_checked_at?: string | null
   enabled: boolean
   status: string
   latency_ms?: number | null
@@ -226,6 +175,13 @@ export type ManualProxyTest = {
   target: string
 }
 
+export type ManualProxyImport = {
+  added: number
+  duplicates: number
+  invalid: number
+  errors: { line: number; detail: string }[]
+}
+
 export type SubdomainApiSettings = {
   fofa_email: string
   has_fofa_key: boolean
@@ -241,9 +197,8 @@ export type SubdomainApiValues = {
 
 export type SettingsView = {
   sessions: ProviderSession[]
-  serverless_proxy: ServerlessProxySettings
   manual_proxies: ManualProxy[]
-  proxy_pool: ProxyPool
+  proxy_pool: 'manual'
   subdomain_api: SubdomainApiSettings
 }
 

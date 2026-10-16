@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react'
-import type { QueryView } from '../types'
+import type { QueryView, Run } from '../types'
 
 let modulePromise: Promise<typeof import('./QueryResultsPanel')> | undefined
 
@@ -15,9 +15,11 @@ const LazyQueryResultsPanel = lazy(() =>
 export function DeferredQueryResultsPanel({
   query,
   loading = false,
+  onRetryCreated,
 }: {
   query: QueryView
   loading?: boolean
+  onRetryCreated?: (run: Run) => void
 }) {
   return (
     <Suspense
@@ -27,7 +29,7 @@ export function DeferredQueryResultsPanel({
         </div>
       )}
     >
-      <LazyQueryResultsPanel query={query} loading={loading} />
+      <LazyQueryResultsPanel query={query} loading={loading} onRetryCreated={onRetryCreated} />
     </Suspense>
   )
 }

@@ -73,6 +73,7 @@ class RunSummary(BaseModel):
     total: int | None
     icp_cache_hits: int = 0
     icp_live_queries: int = 0
+    icp_retry_of: UUID | None = None
     error: str | None
     created_at: datetime
     started_at: datetime | None
@@ -164,6 +165,29 @@ class QueryResponse(BaseModel):
     source_errors: list[str]
     relationship_cursor: int = 0
     result_cursor: int = 0
+
+
+class IcpRetryRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    company_names: list[str] | None = Field(default=None, min_length=1, max_length=50000)
+
+
+class IcpCompanyRow(BaseModel):
+    company_name: str
+    status: Literal['unknown','pending','running','complete','incomplete']
+    record_count: int
+    reported_total: int | None
+    attempts: int
+    page_requests: int
+    from_cache: bool
+    reason: str
+    updated_at: datetime
+
+
+class IcpCompaniesResponse(BaseModel):
+    items: list[IcpCompanyRow]
+    total: int
+    counts: dict[str,int]
 
 
 class ResultsResponse(BaseModel):
@@ -320,11 +344,13 @@ class ServerlessProxyView(BaseModel):
 
 class ManualProxyView(BaseModel):
     id: UUID
-    scheme: Literal["http", "https"]
+    scheme: Literal["http", "https", "socks5", "socks5h"]
     host: str
     port: int
     username: str
     has_password: bool
+    egress_ip: str | None = None
+    egress_checked_at: datetime | None = None
     enabled: bool
     status: str
     latency_ms: int | None = None
@@ -364,16 +390,9 @@ class SubdomainApiSettingsRequest(BaseModel):
 
 class SettingsResponse(BaseModel):
     sessions: list[ProviderSessionView]
-    serverless_proxy: ServerlessProxyView
     manual_proxies: list[ManualProxyView] = Field(default_factory=list)
-    proxy_pool: Literal["cloud", "manual", "direct"] = "cloud"
+    proxy_pool: Literal["manual"] = "manual"
     subdomain_api: SubdomainApiSettingsView = Field(default_factory=SubdomainApiSettingsView)
-
-
-class ProxyPoolRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    proxy_pool: Literal["cloud", "manual", "direct"] = "cloud"
 
 
 class ManualProxyRequest(BaseModel):
@@ -386,6 +405,29 @@ class ManualProxyRequest(BaseModel):
     @classmethod
     def strip_proxy_url(cls, value: str) -> str:
         return str(value or "").strip()
+
+
+class ManualProxyImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(min_length=1, max_length=1_000_000)
+    enabled: bool = True
+
+
+class ManualProxyImportError(BaseModel):
+    line: int
+    detail: str
+
+
+class ManualProxyImportResponse(BaseModel):
+    added: int
+    duplicates: int
+    invalid: int
+    errors: list[ManualProxyImportError]
+
+
+class ManualProxyDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[UUID] = Field(min_length=1, max_length=1000)
 
 
 class ManualProxyTestResponse(BaseModel):

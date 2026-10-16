@@ -1,341 +1,182 @@
 # 信息收集工作台
 
-> 最后更新：2026-09-09
+通过企业数据源发现根企业与符合持股条件的投资主体，逐一核验工信部网站备案，再对授权主域名执行子域名发现。查询过程、完整性、来源、耗时和结果均保存为可追踪的任务记录。
 
-信息收集工作台是一个面向**已获授权的信息核验场景**的企业关联主体与 ICP 备案查询工作台。平台先通过企业数据源识别根企业及符合条件的对外投资企业，再按企业名称查询工信部备案信息，并把查询过程、结果、错误和耗时保存为可追踪的历史记录。
+> 当前版本：2026-10-16。业务查询统一使用自建 HTTP / SOCKS5 代理池，不再使用云函数。
 
-当前一级页面：
+## 功能
 
-- **ICP备案查询**：输入企业名称、数据源、查询深度和最低持股比例，查看“对外投资”和“ICP备案”两类结果。
-- **历史查询**：统一查看 ICP 备案查询和子域名查询记录，可按类型、关键词和状态筛选；点击记录后在当前页面查看详情，可返回列表。
-- **子域名查询**：支持单域名、批量域名及从历史 ICP 备案结果选取域名，查询结果实时输出。
-- **基础配置**：数据源登录、FOFA / Hunter API Key，以及云函数凭证和自定义 HTTP 代理列表。
+| 页面 | 能力 |
+| --- | --- |
+| ICP备案查询 | 天眼查 / 爱企查 / 快查 / 风鸟，1～5 层投资穿透、最低持股比例，根企业优先，边发现边查询 |
+| 主体查询状态 | 完整分页列出未查到的主体，区分待查询、待补查、明确无备案和历史状态待核验；逐条、跨页勾选或一键补查 |
+| 子域名查询 | 手动输入主域名或从 ICP 结果选择，被动来源、DNS 字典、智能变体、泛解析识别和可选 HTTP 探测 |
+| 历史查询 | 服务端分页与筛选，当前页打开详情，停止任务保留已有结果，支持 Excel 导出 |
+| 基础配置 | 自建代理的单条添加、TXT / JSON 批量导入、勾选批量删除、启停与检测；数据源扫码登录及可选 FOFA / Hunter 配置 |
 
-## 当前能力
+前端采用 React 19、TypeScript、Ant Design 6 和 Vite；后端采用 FastAPI、asyncio worker、PostgreSQL 16 和 YMICP。生产环境由 API 提供前端静态文件，只需运行 `postgres`、`ymicp`、`api`、`worker` 四个服务。
 
-- 数据源：天眼查、爱企查、快查、风鸟。
-  - 天眼查使用匿名接口。
-  - 爱企查、快查、风鸟需要在“基础配置 → 数据源配置”扫码登录。爱企查查询跟随 ICP 备案查询页的代理选择。
-- 按查询深度（1～5层）和最低持股比例过滤对外投资关系。
-- 根企业优先进入 ICP 查询；投资关系遍历过程中发现符合条件的关联企业后，会立即投递 ICP 查询，不必等待全部投资关系结束。
-- 投资关系按层并发，每层最多 20 家企业，保证共享子公司按最浅深度继续穿透。四个数据源统一校验分页总数与去重记录数，已知总数后最多 4 页并行；每个来源的全部请求共用进程上限 20。失败页定向重试，保留部分记录并继续查询已知子公司。
-- ICP 多页完整性校验、跨页去重、有限次数补全和明确的部分成功状态。
-- SeaMoon 云函数一键部署：阿里云函数计算 FC、腾讯云函数 SCF。
-- SeaMoon 支持按地域部署多个云函数节点，网关会对已验证节点轮询并在连接失败时尝试其他节点。
-- 查询结果导出为一个 Excel 兼容 `.xls` 文件，包含“对外投资”和“ICP备案”两张工作表。
-- 子域名任务支持刷新恢复：打开任务先加载一页已保存结果，运行中通过 SSE 增量接收 DNS 首次结果与后续 HTTP 丰富结果；多主域名默认同时处理 5 个根域名。
-- ICP 云函数节点池按任务规模自动扩容，任务完成后只回收平台自动创建的闲置节点，不删除主节点或手动节点。
-- 历史列表使用服务端分页；对外投资 / ICP 结果本地分页；子域名历史详情按页向服务端拉取，导出 Excel 时再拉全量。默认每页20条，可切换10/20/50/100条。
-- PostgreSQL 持久化任务、实体、关系、结果、运行配置和错误信息。
+## 快速启动
 
-## 子域名查询
-
-子域名模块参考 OneForAll 的处理流程重新实现，没有直接复制其 GPL-3.0 源代码。当前流程包括：
-
-- 并行调用 `crt.sh`、`CertSpotter`、`HackerTarget`、`urlscan.io`、`RapidDNS`、`Anubis`、`AlienVault OTX`、`Wayback`、`ThreatMiner`、阿里公共 DNS JSON、SRV 记录、站点元数据和 Common Crawl 等公开数据源；在“基础配置”填写 FOFA / Hunter API Key 后，还会按 OneForAll 同款查询接入这两个情报源。单个来源失败会按错误类型重试或进入限流冷却。短冷却会等待后继续，长冷却才跳过本轮。
-- 被动来源结果默认缓存 6 小时，重复查询同一主域名时优先复用缓存，减少外部限流和等待；429 不通过代理轮换硬绕过，而是遵守来源限速并暂停该来源。
-- 使用内置常见前缀字典补充 DNS 枚举；可选“智能变体”只对已观察到的名称做有限数字/词语变体，避免组合爆炸。纯字典命中的泛解析结果不探测 HTTP。
-- 对三个随机不存在域名做解析，合并轮询地址后识别泛解析；仅由字典命中的泛解析结果会过滤，被动来源命中的结果会保留并标记。
-- 使用离线 Public Suffix List 提取可注册主域名，避免把 `com.cn` 等公共后缀误当成主域名。
-- 通过系统 DNS 并发验证 A/AAAA 地址，仅保存可以解析的子域名。
-- 被动来源按接口全局串行并共享冷却，避免多个主域名同时打 CertSpotter 等公开接口触发 429；网络连接失败时可使用已验证代理兜底；429 只进入来源冷却。
-- 可选探测 HTTPS/HTTP 80/443，记录状态码、最终地址和页面标题，并从响应正文提取同主域名引用；每次重定向都会重新校验目标，私有、回环及链路本地地址不会发起 HTTP 请求。
-- PostgreSQL 保存任务、结果和被动来源缓存；DNS 命中与 HTTP 丰富按批写入。Worker 后台执行；前端通过 SSE 实时接收新增结果和节流后的进度，完成后按页继续加载，不再一次拉全量。API 使用一条共享的 PostgreSQL `LISTEN/NOTIFY` 连接按提交后的变更唤醒 SSE，并保留超时与监听不可用时的轮询兜底。
-- 单次最多 200 个主域名；已发现候选全部进入有界工作队列，不再按 10,000 个截断。来源请求额度仍保留，达到额度且未读完时保留候选并标记结果不完整。
-- 被动数据源局部失败会记录为提示，不影响 DNS 字典和其他数据源继续完成；已发现可解析结果且没有确认的完整性缺口时，任务可记为成功；达到来源额度仍有未读取结果或 DNS 持续暂时失败时则标记部分成功。
-
-入口支持两种方式：
-
-1. “输入域名”：输入一个或多个域名，支持换行、空格、逗号或分号分隔。
-2. “选择 ICP 结果”：选择一条或多条 ICP 查询记录，再勾选其中需要枚举的备案主域名。历史查询会显示为“中国烟草总公司 180 个主域名”这类任务名，而不是第一个域名。
-
-结果可实时分页查看，并导出 Excel。运行中先展示已推送结果；完成后翻页、搜索以及“网站可访问 / 泛解析”筛选均由服务端返回当前页和分类总数。页面使用延迟筛选、增量结果合并、实时用时和来源警告汇总，避免大结果集下每条 SSE 消息都触发完整数组扫描。
-
-### 与 OneForAll 的参考边界
-
-本模块参考了 OneForAll 的非破坏性核心工作流：多来源收集、DNS 字典、DNS 解析、泛解析识别、HTTP 丰富、页面引用发现和 AltDNS 风格变体；没有复制其 GPL-3.0 源码。需要 API Key 的 FOFA、Hunter 已作为可选情报源接入，密钥保存在基础配置中，未填写时不会请求。CDN 指纹、接管检查、端口扫描和 AXFR 等模块仍未默认接入：这些功能存在额外授权、限流或安全边界，不能把“发现结果更多”误认为“无条件安全”。当前平台会尽量合并公开数据源与可验证 DNS 结果，但不能保证覆盖未公开、已下线或仅内网可见的子域名。
-
-## 查询流程
-
-```text
-用户提交企业名称
-    ↓
-创建后台任务并立即返回，页面通过 SSE 接收实时结果
-    ↓
-所选企业数据源搜索根企业
-    ↓
-按深度和持股比例采集对外投资关系
-    ↓
-根企业及新增投资企业即时投递 ICP 查询（并发按所选路由预算调度）
-    ↓
-优先复用未过期且完整性校验通过的企业级缓存；未命中则实时分页查询
-    ↓
-保存结果并标记成功 / 部分成功 / 失败
-```
-
-ICP 备案查询页的“代理”下拉框决定本轮路由：云函数、自定义 HTTP 代理或直连。基础配置只保存云函数凭证和自定义代理列表，不选择本次走哪条路由。同一轮查询不会混用三种出口。
-
-- **云函数**：使用已部署并验证的 SeaMoon 节点池；ICP、爱企查和天眼查走网关。
-- **自定义代理**：使用已检测成功的手动 HTTP 代理；ICP、爱企查和天眼查走该代理池。
-- **直连**：不经过代理。ICP 使用固定出口节流，避免触发工信部 WAF。
-- 快查、风鸟及扫码登录链路始终直连，不受该下拉框影响。
-- 选择云函数但没有就绪节点，或选择自定义代理但没有可用入口时，本轮不会静默改走直连。
-
-## ICP 查询规则
-
-当前规则以 `/backend/app/miit.py` 为准：
-
-- 工信部单页大小：**26条**。
-- ICP 按企业全称缓存完整快照：非零结果默认 **24小时**，明确成功的零结果默认 **6小时**。只有算法版本一致、未过期、`saved_total = reported_total` 且缓存内容重新去重后数量仍完全一致时才命中。缓存命中按批写回当前任务，不再一家企业一次数据库往返。
-- 超时、WAF、业务异常、分页不完整和部分结果不会写入缓存；缓存读取或校验异常会自动回退实时查询，不会用旧结果冒充本轮成功。查询结果头会显示缓存命中企业数和实时查询企业数。
-- 单页请求：`httpx` 超时与 `asyncio.timeout` 双重硬超时，首页最多 **90秒**，热页面最多 **20秒**。
-- 单个企业每次 ICP 查询预算最多 **80秒**；失败企业默认执行 **2次企业级尝试**，轮次间按0.5秒退避。
-- ICP 与投资关系遍历并行：根企业或新增投资子企业持久化后立即进入 ICP 队列。企业名单在运行中按 stream 游标增量读取，生产者结束后全量核对一次，补齐提交顺序与游标顺序不一致的企业。数据源锁只覆盖投资遍历，ICP 查询可以和其他任务重叠执行。
-- 查询页面不再等待同步接口返回：提交后立即进入任务详情，通过 SSE 增量接收投资关系、ICP 记录和任务进度；刷新页面会先载入当前快照，再从游标位置继续接收。SSE 事件携带游标 ID，浏览器自动重连时通过 `Last-Event-ID` 从最后确认位置恢复，最终完成时重新校准完整结果。正常运行时由 PostgreSQL 变更通知触发增量读取，不再每 0.75 秒固定查询数据库。
-- ICP 企业调度使用滚动并发槽位：任一企业完成后立即补入下一家，不再等固定切片中最慢的企业超时结束后才启动下一组。
-- 运行中的任务可在结果卡右上角直接停止；停止后保留已写入的投资关系、ICP 结果和完整缓存，最长约5秒终止仍在执行的 ICP 协程。
-- 云函数模式按就绪节点数扩展，当前每节点5个逻辑槽位，最多40个逻辑并发；手动 HTTP 代理模式的总并发为 `min(40, max(8, 可用入口数))`。直连最多 5 个在途企业，发起请求时统一节流，避免固定出口触发 WAF。
-- “每5次”是**实际 ICP 页面请求**的轮换阈值，不是每批5家企业的调用次数；一个企业有多页时，页面请求会累计消耗阈值。
-- 云函数路由达到5次页面请求后进入下一代 YMICP/SeaMoon 会话；创宇盾拦截时对当前页最多重建2次隧道后重试。
-- 正常 `code=200 + total=0`，或唯一记录数严格等于已知 `total` 时结束；正数 `total` 但空列表仅执行1次快速恢复，再交给企业级重试，避免单企业重复9次慢请求。
-- 云函数批次不套用直连出口的全局冷却；不同企业使用独立分页会话和 SeaMoon 隧道。单个手动代理不会套用云函数代际轮换，会保持同一分页会话。
-- YMICP 只对无分页会话的兼容调用保留全局验证码锁；平台查询使用独立分页会话，因此不同手动代理节点和 SeaMoon 隧道可并行完成验证码流程。
-- 直连模式：请求间隔约0.4秒，每累计5次请求等待8秒。
-- 同一轮分页使用会话标识保持 YMICP 上游会话亲和。
-- 工信部偶发返回重叠分页时，平台按“域名 + 服务备案号”合并，最多执行1次初始分页和1次恢复分页；无域名记录改用主备案号/主ID识别，不再误报为0条。
-- 每轮结束后只把失败企业重新加入下一轮，已成功企业不会重复查询；每次企业级尝试使用新的分页会话。
-- 只有唯一记录数严格等于上游 `total` 时才标记完整并写入企业缓存；缺少 `total`、缺页或超时仍保存已获取记录，并标记不完整。投资与 ICP 不再以默认 50 页截断，ICP 仍遵守既有单企业超时预算。
-- ICP 返回 HTTP 429 时进入进程共享冷却，不重试当前企业或轮换会话，已获取记录继续保留。
-- 查询失败信息包含企业名、企业尝试次数、累计请求页面次数、最终错误和累计耗时。
-- ICP 阶段持续刷新任务心跳，避免长查询被误判为 worker 租约过期。
-
-## 爱企查代理规则
-
-- 爱企查与 ICP 共用 ICP 备案查询页的代理下拉框：云函数、自定义代理或直连。基础配置只维护云函数凭证和自定义代理列表，不选择本次查询走哪条路由。
-- 每个爱企查客户端最多复用同一条 HTTP CONNECT / WebSocket 隧道发送 **15次实际 HTTP 请求**，第16次请求前建立新隧道，旧客户端在其在途请求结束后关闭。
-- 网络连接重试会立即重建隧道；遇到安全验证、HTTP 401、403 时下一次请求会先轮换隧道；HTTP 429 按来源进入共享冷却，不轮换代理绕过。
-- 轮换隧道会创建新的云函数请求，但云平台仍可能复用同一实例，因此不能承诺公网出口IP一定变化。
-- 扫码登录链路保持直连，不计入15次请求。
-
-## 系统结构
-
-```text
-React 19 + Ant Design 6
-          │ /api
-          ▼
-FastAPI API ───────── PostgreSQL 16
-    │                        ▲
-    │ 同步查询 / 设置         │ 任务与结果
-    ▼                        │
-企业数据源                 Worker
-    │                        │
-    └──── 企业名称 ──────────┘
-                             │
-                             ▼
-                         YMICP 服务
-                             │
-              直连或 SeaMoon HTTP 代理
-                             │
-                             ▼
-                 阿里云 FC / 腾讯云 SCF
-                             │
-                             ▼
-                         工信部接口
-```
-
-详细说明见：
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
-- [`seamoon/README.md`](seamoon/README.md)
-
-## Docker 启动
-
-仓库目录名包含中文时，Docker Compose 可能无法自动生成项目名，建议始终显式指定：
+需要 Git、Docker 和 Docker Compose。首次构建会下载镜像及依赖。
 
 ```bash
+git clone https://github.com/yimingy72/information-collection-workbench.git
+cd information-collection-workbench
 cp .env.example .env
 docker compose -p asset-workbench up -d --build
 ```
 
-生产构建后的前端由 API 容器提供：
+- 工作台：[http://127.0.0.1:8000](http://127.0.0.1:8000)
+- 健康检查：[http://127.0.0.1:8000/api/health](http://127.0.0.1:8000/api/health)
 
-- 工作台：<http://127.0.0.1:8000>
-- 健康检查：<http://127.0.0.1:8000/api/health>
+首次使用：
 
-API 默认只绑定宿主机回环地址。当前没有平台登录和租户隔离，不要直接把8000端口暴露到公网。
+1. 在“基础配置 → 代理池配置”添加或导入代理，检测通过后才会用于查询。
+2. 按需登录爱企查、快查、风鸟；FOFA / Hunter 未配置 Key 时会跳过。
+3. 输入已获授权的企业全称，选择数据源、投资深度与最低持股比例，开始查询。
+4. 在结果中切换投资、备案和主体列表；对未完成或无备案的主体按需补查。
 
-### YMICP 服务
+`.env.example` 中的密码和内部令牌仅供本机使用。服务器首次部署应设置随机的 `POSTGRES_PASSWORD` 和 `ICP_PROXY_CONTROL_TOKEN`，并限制 `.env` 文件权限。平台目前没有账号体系，默认端口仅绑定回环地址，适合本机或 SSH 隧道私有访问。
 
-`docker compose -p asset-workbench up -d --build` 会一起构建并启动 YMICP。镜像基于上游 `HG-ha/ICP_Query` 的 Python Dockerfile，源码在 `third_party/ICP_Query/`，构建时再叠加入本仓库补丁：
+## 自建代理池
 
-- `scripts/ymicp_jsl.py`
-- `scripts/ymicp_patched.py`
-- `scripts/query_routes_patched.py`
-- `scripts/batch_routes_patched.py`
+支持以下地址格式，特殊字符使用 URL 百分号编码：
 
-Compose 默认把 API / Worker 的 `MIIT_API_URL` 设为 `http://ymicp:16181`，并把 YMICP Web UI 绑到宿主机 `127.0.0.1:16181`。本地直接跑后端时改用 `http://127.0.0.1:16181`。
-
-已有手启容器时，可用 `./scripts/apply_ymicp_patch.sh` 热更新补丁；没有容器时该脚本会走 Compose 构建。
-
-## 本地开发
-
-后端要求 Python 3.12+：
-
-```bash
-cd backend
-python3 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload
+```text
+http://proxy.example:8080
+http://user:password@proxy.example:8080
+https://proxy.example:8443
+socks5://user:password@proxy.example:1080
+socks5h://proxy.example:1080
+http://[2001:db8::1]:8080
 ```
 
-另开终端启动 worker：
+省略协议时默认 HTTP，`socks://` 是 SOCKS5 别名。批量导入可粘贴每行一个地址，或选择 TXT / JSON 文件；JSON 支持地址数组、含 `proxies` 数组的对象及常见代理地址字段。每批最多 1000 个，重复入口跳过且不覆盖密码或状态，无效行单独报告。代理密码不回传前端。
+
+检测只通过代理访问 `https://beian.miit.gov.cn/`，不认证、不查企业、不探测出口 IP。官网正常的 HTTP 521 JavaScript Cookie 验证页视为连通；**官网连通不等于备案业务查询已经解限**。
+
+所有业务 HTTP 请求，包括企业数据源、ICP、子域名被动来源、已配置的 FOFA / Hunter 和站点 HTTP 探测，均使用已启用且检测成功的入口。没有可用入口时阻止新查询，运行中故障也不会静默转为直连。扫码登录与登录续期保持直连，DNS 验证使用系统解析器。
+
+不同入口的独立出口由使用者确认，系统不自动识别共出口别名；同出口只启用一个入口。在 Docker Desktop 中访问宿主机代理可使用 `host.docker.internal`；容器内的 `127.0.0.1` 指向容器自身。
+
+### ICP 请求节奏
+
+| 项目 | 当前行为 |
+| --- | --- |
+| 共享预算 | PostgreSQL 按代理节点 UUID 跨任务、跨进程共享；同一入口最多一个在途页面，全局最多 40 个 |
+| 滚动窗口 | 每入口滚动 5 页 / 8 秒；认证、JS 验证、验证码、业务与检测的每次上游 HTTP 另受 5 次 / 8 秒限制 |
+| 最小间隔 | 操作完成后至少 0.4 秒；没有统一增加 3 秒等待。窗口已自然经过时不再额外停满 8 秒 |
+| 会话复用 | 同一代理在有效期内跨任务复用连接和认证；验证码认证最多复用 5 次，并预留 5 秒发送余量 |
+| WAF 拦截 | 按入口增加等待，8 / 16 / 24 秒起，当前最多 80 秒，并应用自适应平滑；真实业务成功后重置 |
+| 实际业务 429 | 隔离返回 429 的入口并写入全局冷却；无明确等待时按连续受限次数以 8 秒递增，明确的较长 `Retry-After` 优先 |
+| 任务恢复 | 保留待查队列，在共享冷却结束后最多恢复 2 轮；仍受限则保留未完成状态，支持后续定向补查 |
+
+冷却结束不代表入口自动恢复，需检测并按实际业务结果核验；官网检测成功不清零业务受限次数。重启、刷新认证和删除代理不会清空请求历史。仅收到共享冷却通知的其他入口不会被误隔离，也不会通过切换代理硬绕过 429。
+
+普通业务 HTTP 复用每入口连接池；连接失败的入口短暂冷却 15 秒，只在已配置池内恢复。增加本地槽位或 worker 数量不会增加同一入口的 ICP 数据库额度。API、worker 和 YMICP 必须使用同一数据库及相同的内部控制令牌。
+
+## 主体列表与备案补查
+
+“未查到的主体”使用服务端分页展示完整公司名单，区分：
+
+- **待查询 / 待补查**：尚未执行、受限、超时或分页不完整。
+- **查询完成，无备案**：已按当前公司全称查询，且上游明确返回 `total=0`。
+- **历史状态待核验**：旧任务未保存完整性证据，不能猜测为查询成功或无备案。
+
+可逐条、跨页勾选或一键重新查询。补查会另建后台任务，沿用原投资关系及未选主体的结果；只实时查询选中主体的 ICP，跳过投资发现和缓存读取。原任务、结果和耗时保留，补查仍遵守共享预算与完整性校验。公司查询未完成通过列表展示，不再铺成整页错误警告。
+
+## 完整性与性能
+
+ICP 单页大小为 26，按“域名 + 服务备案号”去重，无域名记录使用主体字段识别。只有唯一记录数严格等于工信部 `total` 才标记完整。缺少总数、数量不符、超时或限流时保留已获取结果及未完成状态，不按默认 50 页截断。
+
+投资关系按层并发处理，按最浅深度遍历共享企业；已知总数后定向恢复缺页。ICP 与投资发现重叠执行，入口释放会主动唤醒等待任务，不必等待整批最慢企业结束。
+
+ICP 每次企业尝试保留 80 秒预算，冷页面 / 热页面超时上限为 90 / 20 秒，更早到期的企业预算优先生效。默认最多 2 次企业尝试，退避 0.5 秒。完整快照缓存默认 24 小时，明确零结果缓存 6 小时；只有版本、有效期、去重数量和权威总数均匹配才复用，失败与部分结果不写完整缓存。
+
+子域名候选必须经过 DNS 验证才入库，不按 10,000 个截断。FOFA / Hunter 仅配置后启用，只贡献候选名。最多 200 个主域名，进程共享根域名 / DNS / HTTP 并发为 5 / 64 / 20；HTTP 仅探测 80 / 443，逐跳验证公共 IP。打开任务先加载一页，运行中靠 SSE 增量，完成后按页搜索、筛选，导出时再取全量。
+
+实际耗时须与查询完成情况一起评估。已有实测包含提前受限的部分完成任务，**尚不能据此宣称完整查询提速**；单入口一次在等待 80 秒后恢复，也不能视为通用解限阈值。测量条件和逐次数据见 [性能与完整性审计](docs/PERFORMANCE_AUDIT.md)。
+
+## 私有服务器部署
+
+在服务器准备代码并配置 `.env` 后，使用私有部署覆盖文件：
 
 ```bash
-cd backend
-. .venv/bin/activate
-python -m app.worker
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml up -d --build
 ```
 
-前端：
+API 与 YMICP 分别仅绑定服务器的 `127.0.0.1:8000`、`127.0.0.1:16181`。在本机建立隧道，将 `user@your-server` 替换为实际 SSH 用户与地址：
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L 127.0.0.1:18000:127.0.0.1:8000 user@your-server
+```
+
+随后打开 [http://127.0.0.1:18000](http://127.0.0.1:18000)。备份、数据迁移、离线镜像传输及排障见 [运行与部署说明](docs/OPERATIONS.md#私有服务器部署)。迁移后应停止使用独立数据库的旧实例，避免同一批代理被两份预算同时调度。
+
+## 启动、升级与本地开发
+
+升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算和主体状态迁移 `033`～`042`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
+
+标准构建：
+
+```bash
+git pull --ff-only
+docker compose -p asset-workbench up -d --build
+```
+
+宿主机构建前端，再使用 `Dockerfile.local`：
 
 ```bash
 cd frontend
 npm ci
-npm run dev
+npm run build
+cd ..
+mkdir -p .frontend-dist-local
+cp -R frontend/dist/. .frontend-dist-local/
+docker build -f Dockerfile.local -t asset-workbench-api:latest .
+docker build -f Dockerfile.ymicp -t asset-workbench-ymicp:latest .
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml up -d --no-build api worker ymicp
 ```
 
-Vite 开发地址默认是 <http://127.0.0.1:5173>，并把 `/api` 转发到 <http://127.0.0.1:8000>。
+后端本地开发要求 Python 3.12+：在 `backend/` 安装 `requirements.txt`，运行 `uvicorn app.main:app --reload` 和 `python -m app.worker`。前端使用 `npm ci && npm run dev`，Vite 将 `/api` 代理到本地 API。
+
+```bash
+python3 -m pytest backend/tests -q
+cd frontend
+npx tsc --noEmit -p tsconfig.json
+npm run build
+```
+
+测试使用模拟 I/O、本机协议服务和隔离 PostgreSQL，不向第三方刷量。跨进程数据库测试需设置 `WORKBENCH_TEST_DATABASE_URL`，且库名必须以 `_test` 结尾；未设置时跳过该组测试。详细环境和复现方法见 [运行与排障](docs/OPERATIONS.md)。
 
 ## 环境变量
 
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `DATABASE_URL` | 本地 PostgreSQL | 数据库连接串 |
-| `DATABASE_POOL_MIN_SIZE` | `2` | PostgreSQL 连接池最小连接数 |
-| `DATABASE_POOL_MAX_SIZE` | `20` | PostgreSQL 连接池最大连接数 |
-| `TIANYANCHA_BASE_URL` | `https://capi.tianyancha.com` | 天眼查接口地址 |
-| `MIIT_API_URL` | Compose：`http://ymicp:16181`；本地后端：`http://127.0.0.1:16181` | YMICP 服务地址 |
-| `ICP_COMPANY_MAX_ATTEMPTS` | `2` | 单企业 ICP 最大尝试次数，包含首次查询 |
-| `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | `0.5` | 企业级重试基础退避秒数 |
-| `ICP_CACHE_ENABLED` | `true` | 是否复用完整且未过期的企业级 ICP 快照 |
-| `ICP_CACHE_TTL_HOURS` | `24` | 非零 ICP 结果缓存小时数 |
-| `ICP_ZERO_CACHE_TTL_HOURS` | `6` | 明确成功的零结果缓存小时数 |
-| `ICP_TARGET_SECONDS` | `300` | 云函数自动扩容的目标时长（秒） |
-| `ICP_AUTO_SCALE_MAX_NODES` | `8` | 自动扩容云函数节点上限 |
-| `WORKER_POLL_SECONDS` | `1` | worker 队列轮询间隔 |
-| `WORKER_LEASE_SECONDS` | `120` | worker 任务租约秒数 |
-| `PROVIDER_REQUEST_CONCURRENCY` | `20` | 每个企业数据源的进程共享请求上限，1～64；所有企业与分页共用 |
-| `PROVIDER_PAGE_CONCURRENCY` | `4` | 单企业已知总数时的分页并发，1～8；仍受来源请求预算限制 |
-| `WORKER_CONCURRENCY` | `2` | 企业查询 worker 协程数量；同一 worker 内数据源抓取受锁控制，ICP 查询不再被该锁阻塞 |
-| `SUBDOMAIN_WORKER_CONCURRENCY` | `2` | 子域名查询 worker 协程数量，与企业查询独立执行 |
-| `SERVERLESS_PROXY_URL` | `http://127.0.0.1:19080` | API/Worker 访问本地 SeaMoon HTTP 代理的地址 |
-| `SERVERLESS_PROXY_ADMIN_URL` | `http://127.0.0.1:19081` | SeaMoon 网关管理地址 |
-| `SERVERLESS_PROXY_MIIT_URL` | `http://seamoon-gateway:19080` | 传给 YMICP 的白名单代理地址 |
-| `SEAMOON_CORE_BINARY` | `/usr/local/bin/seamoon-core` | 云平台部署适配器路径 |
+| 变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `DATABASE_URL` | 本地 PostgreSQL；Compose 指向 `postgres` | 数据库连接 |
+| `POSTGRES_PASSWORD` | `workbench`，仅供本机 | Compose 数据库密码；首次服务器部署应生成随机值 |
+| `DATABASE_POOL_MIN_SIZE` / `DATABASE_POOL_MAX_SIZE` | 2 / 20 | 每进程数据库连接池 |
+| `TIANYANCHA_BASE_URL` | `https://capi.tianyancha.com` | 企业接口 |
+| `MIIT_API_URL` | Compose：`http://ymicp:16181` | 内部 ICP 适配器 |
+| `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | API / worker 与 YMICP 的内部令牌，三者须一致 |
+| `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | 本地调度槽位，同入口仍共享一份数据库预算 |
+| `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
+| `ICP_CACHE_ENABLED` | true | 复用经完整性验证的缓存 |
+| `ICP_CACHE_TTL_HOURS` / `ICP_ZERO_CACHE_TTL_HOURS` | 24 / 6 | 非零 / 零结果缓存小时数 |
+| `WORKER_POLL_SECONDS` / `WORKER_LEASE_SECONDS` | 1 / 120 | 任务轮询秒数 / 租约秒数 |
+| `WORKER_CONCURRENCY` / `SUBDOMAIN_WORKER_CONCURRENCY` | 2 / 2 | 工作协程数量 |
+| `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 20 / 4 | 每来源总请求 / 单企业分页并发 |
 
-## SeaMoon 云函数配置
+## 文档与使用范围
 
-“基础配置 → 代理池配置”只维护云函数凭证和自定义代理；查询时在 ICP 备案查询页选择云函数、自定义代理或直连。云函数支持平台托管的一键部署：
+- [产品说明](PRODUCT.md)：页面、状态和结果口径。
+- [系统架构](docs/ARCHITECTURE.md)：数据流、共享预算和数据表。
+- [运行与排障](docs/OPERATIONS.md)：部署、备份、迁移、日志和验证。
+- [性能与完整性审计](docs/PERFORMANCE_AUDIT.md)：历史条件、实测数据及结论边界。
+- [设计规范](DESIGN.md)：界面与交互约定。
 
-1. 选择阿里云 FC 或腾讯云 SCF。
-2. 填写云账户 AccessKey ID / AccessKey Secret。地域和函数名称由平台自动使用默认值（阿里云杭州 / 腾讯云广州，`asset-workbench-seamoon`）。
-3. 点击“一键部署”。平台会创建或复用函数、创建或复用触发器、验证代理并自动启用。
+仅在明确授权范围执行非破坏性核验，不默认开启端口扫描、AXFR 或接管检查，不通过代理轮换硬绕过 429。平台不提供公共免费代理池、云函数路由、账号体系或租户隔离。API 不回传代理密码、Cookie 或情报 Key；`.env`、备份、真实代理配置和登录会话均不应提交到 Git。
 
-操作含义：
-
-- **保存**：只保存云平台凭证，不改变查询页当前选择的代理。
-- **一键部署**：部署或更新函数，测试成功后标记为已就绪。
-- **测试**：只验证链路，不切换查询页代理。
-- **删除**：删除由平台托管的云函数。查询页若仍选择云函数，会因没有就绪节点而不可用。
-
-托管规格：**0.1 vCPU、128 MB内存、512 MB磁盘、单实例并发6、最小实例0**。最小实例为 0 时，没有请求不会保留预置实例，通常也不会产生函数调用费和计算时长费。云平台仍可能按各自规则收取镜像仓库、日志、公网出网或其他账户级费用，具体以阿里云/腾讯云账单为准。
-
-### 云函数节点池
-
-- 在“基础配置 → 代理池配置”中填写云账户后一键部署。ICP 查询会按任务规模自动启用多个地域节点，不必在页面上查看节点池。
-- SeaMoon 网关按新 HTTP 代理连接轮询节点，连接失败时会尝试其他已配置节点。
-- ICP 每个节点按 **5 个逻辑并发槽位**计入容量；爱企查每个节点按 **15 次实际 HTTP 请求**计数。
-- ICP 会根据本轮已发现的企业数量自动扩容云函数节点：默认以 5 分钟目标、每节点 160 家企业的保守容量估算，最多 8 个函数节点。优先使用不同大陆地域；地域用尽后会在健康地域追加副本函数（`asset-workbench-seamoon-r2`）。单个函数内部仍由阿里云按并发自动拉起多个容器，不保证出口 IP 不同。新增节点先探活，批次开始前会对就绪节点做 `/_health` 预热。
-- 5 分钟是健康云节点和上游正常响应下的目标，不是对第三方 WAF、云平台配额、网络故障的绝对保证；超过目标时任务会保留已完成结果并标记部分成功。
-- 多地域只能增加出口候选，不能保证每个节点公网 IP 一定不同。需要固定且互不相同的出口时，应在云平台为节点配置独立 NAT/EIP。
-- 香港节点不纳入中国大陆 ICP 代理池。
-- 官方 SeaMoon 镜像入口是 `/app/seamoon`。阿里云会显式写入 Entrypoint；腾讯云会写入 `Command=/app/seamoon` 和 `Args=server -p 9000 -t websocket`。已存在的同名函数会同时更新配置和镜像，已存在的 HTTP 触发器会复用其公网地址。
-
-### 手动代理
-
-HTTP 代理池支持手动添加 `http://用户名:密码@主机:端口`，也支持省略 `http://`。快代理这类入口每次请求都会分配新 IP，因此 ICP 不会粘滞同一出口，也不套用云函数的 5 次 / 8 秒窗口；总并发为 `min(40, max(8, 可用入口数))`。
-
-SeaMoon 每个上游 HTTP 代理连接建立一个 WebSocket 隧道。使用同一个函数地址不保证每次请求获得固定出口 IP；多节点网关只负责轮换候选出口，不承诺运营商层面的 IP 唯一性。
-
-## API 示例
-
-同步执行一次查询并返回完整视图：
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/v1/queries \
-  -H 'content-type: application/json' \
-  -d '{
-    "keyword":"小米科技有限责任公司",
-    "providers":["tianyancha"],
-    "depth":3,
-    "holding_percent":100,
-    "fields":["invest"],
-    "include_branches":false
-  }'
-```
-
-创建异步任务：
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/v1/collection-runs \
-  -H 'content-type: application/json' \
-  -d '{
-    "keyword":"小米科技有限责任公司",
-    "providers":["tianyancha"],
-    "depth":3,
-    "holding_percent":100,
-    "fields":["invest"],
-    "include_branches":false
-  }'
-```
-
-读取任务与结果：
-
-```bash
-curl 'http://127.0.0.1:8000/api/v1/collection-runs?limit=20&offset=0'
-curl http://127.0.0.1:8000/api/v1/queries/{run_id}
-curl 'http://127.0.0.1:8000/api/v1/collection-runs/{run_id}/results?limit=20&offset=0&relationship_limit=20&relationship_offset=0'
-```
-
-## 测试与构建
-
-```bash
-cd backend
-pytest -q
-
-cd ../frontend
-npm run typecheck
-npm run build
-
-cd ../seamoon
-go test ./...
-```
-
-前端生产构建将 React、Ant Design 公共运行时和结果表拆成独立缓存块。空白 ICP 查询页不会下载 `Table` 结果模块；任务开始或打开历史结果时会提前加载，导出代码只在点击导出后加载。
-
-## 数据、安全与范围
-
-- PostgreSQL 是任务队列和结果事实源；原始数据源响应保存在 `raw_payload`。
-- worker 使用 `FOR UPDATE SKIP LOCKED` 和 `lease_id` 防止重复领取与旧租约覆盖。
-- 云账户 Secret 保存在后端数据库中；API 只返回“是否已配置”，不会把 Secret 返回前端。
-- SeaMoon 或手动代理仅用于 ICP、爱企查和天眼查业务查询；快查、风鸟以及数据源登录流程保持直连。
-- 天眼查匿名接口可能返回“请登录以使用完整功能”；这属于上游权限限制，不能通过代理轮换解决。
-- 已删除的免费代理池模块不再读取、验证、轮换或展示；旧表和迁移仅作为历史结构保留。
-- 当前不支持分支机构、平台账号体系、租户隔离、固定云函数出口IP和永久 HTML/PDF 证据归档。
-- 仅允许在已授权范围内进行非破坏性查询，禁止数据破坏、持久化攻击或越权扩散。
-
-## 性能与完整性审计
-
-本次并发预算、完整性修复、离线对比方法和适用边界见 [性能审计报告](docs/PERFORMANCE_AUDIT.md)。执行 `python3 scripts/benchmark_query_pipeline.py --baseline 0b18e24 --repeats 3` 可复现仅使用模拟 I/O 的对比，不向第三方发送查询。
+YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)；[seamoon/](seamoon/) 与旧云函数模块保留为历史实现，不参与当前部署。子域名工作流参考 OneForAll，未复制其 GPL-3.0 源码。

@@ -1,0 +1,85 @@
+{
+  "date": "2026-10-16",
+  "target": "中国烟草总公司",
+  "scope": "single entry, single page; no full tree and no exit-IP probes",
+  "status": "recovered",
+  "attempts": [
+    {
+      "step": 1,
+      "wait_seconds": 8,
+      "code": 429,
+      "elapsed_seconds": 9.02
+    },
+    {
+      "step": 2,
+      "wait_seconds": 16,
+      "code": 429,
+      "elapsed_seconds": 1.413
+    },
+    {
+      "step": 3,
+      "wait_seconds": 24,
+      "code": 429,
+      "elapsed_seconds": 1.455
+    },
+    {
+      "step": 4,
+      "wait_seconds": 32,
+      "code": 429,
+      "elapsed_seconds": 1.501
+    },
+    {
+      "step": 5,
+      "wait_seconds": 40,
+      "code": 429,
+      "elapsed_seconds": 1.427
+    },
+    {
+      "step": 6,
+      "wait_seconds": 48,
+      "code": 429,
+      "elapsed_seconds": 2.052
+    },
+    {
+      "step": 7,
+      "wait_seconds": 56,
+      "code": 429,
+      "elapsed_seconds": 1.475
+    },
+    {
+      "step": 8,
+      "wait_seconds": 64,
+      "code": 429,
+      "elapsed_seconds": 2.113
+    },
+    {
+      "step": 9,
+      "wait_seconds": 72,
+      "elapsed_seconds": 9.141,
+      "quiet_since_last_429_seconds": 311.77,
+      "code": 429,
+      "total": null,
+      "rows": 0,
+      "retry_after": 72,
+      "message": "HTTP 429：ICP 共享冷却中"
+    },
+    {
+      "step": 10,
+      "wait_seconds": 80,
+      "elapsed_seconds": 1.235,
+      "quiet_since_last_429_seconds": 80.077,
+      "code": 200,
+      "total": 0,
+      "rows": 0,
+      "retry_after": null,
+      "message": "操作成功"
+    }
+  ],
+  "observed_first_success_wait_seconds": 80,
+  "notes": [
+    "第 9 步跨越了服务迁移；数据库记录的实际静默时间为 311.77 秒，并非只静默 72 秒。",
+    "第 10 步实际静默 80.077 秒后返回 code=200,total=0。",
+    "单次恢复不能证明固定限流窗口；80 秒不是已确认的通用解限阈值。",
+    "保留请求历史和共享预算，失败始终使用同一代理入口，没有切换出口绕过 429。"
+  ]
+}

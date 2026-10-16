@@ -6,6 +6,7 @@ import asyncio
 import pytest
 
 from app import miit
+from proxy_helpers import proxy_config
 
 
 @pytest.mark.asyncio
@@ -28,8 +29,8 @@ async def test_icp_reads_beyond_fifty_pages_within_existing_budget(monkeypatch):
         return {"rows": [icp_row(f"p{page}.example.com", str(page))], "pages": 51, "total": 51}
 
     monkeypatch.setattr(miit, "_fetch_page", fetch)
-    monkeypatch.setattr(miit, "ICP_DIRECT_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     repo = CacheRepo()
     assert await miit._collect_icp(repo, uuid4(), ["示例公司"]) == []
     assert len(repo.results) == 51
@@ -60,12 +61,12 @@ async def test_icp_cancellation_stops_all_page_workers(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_icp_429_does_not_rotate_or_retry_and_pauses_other_companies(monkeypatch):
+async def test_icp_429_stops_without_rotating_when_pause_budget_is_exhausted(monkeypatch):
     calls = []
 
     class Repo(CacheRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config()
 
     async def fetch(client, keyword, page, **kwargs):
         calls.append(keyword)
@@ -76,11 +77,49 @@ async def test_icp_429_does_not_rotate_or_retry_and_pauses_other_companies(monke
 
     monkeypatch.setattr(miit, "_fetch_page", fetch)
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
+    monkeypatch.setattr(miit, "ICP_RATE_LIMIT_MAX_PAUSES", 0)
     monkeypatch.setattr(miit._IcpProxyPoolScheduler, "rotate", rotate)
     errors = await asyncio.wait_for(miit._collect_icp(Repo(), uuid4(), ["A", "B"]), 1)
     assert calls == ["A"]
     assert "HTTP 429" in errors[0]
     assert "企业尝试 1 次" in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_icp_preserves_pending_companies_and_resumes_only_after_shared_cooldown(monkeypatch):
+    calls = []
+    class Repo(CacheRepo):
+        async def get_runtime_config(self):
+            return proxy_config(2)
+    async def fetch(client, keyword, page, **kwargs):
+        calls.append((keyword, kwargs['route_proxy'], asyncio.get_running_loop().time()))
+        if len(calls) == 1:
+            raise miit.IcpRateLimited(1, upstream=True)
+        return {'rows': [], 'pages': 1, 'total': 0}
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_PROXY_REQUEST_GAP_SECONDS', 0)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_BACKOFF_SECONDS', 0)
+    errors = await asyncio.wait_for(miit._collect_icp(Repo(), uuid4(), ['A', 'B', 'C']), 4)
+    assert errors == []
+    assert sorted(row[0] for row in calls) == ['A', 'A', 'B', 'C']
+    assert all(row[2]-calls[0][2] >= 0.99 for row in calls[1:])
+    assert all(row[1] != calls[0][1] for row in calls[1:])
+
+
+@pytest.mark.asyncio
+async def test_icp_repeated_rate_limits_have_bounded_task_resumption(monkeypatch):
+    calls = []
+    async def fetch(*args, **kwargs):
+        calls.append(asyncio.get_running_loop().time())
+        raise miit.IcpRateLimited(1)
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_RATE_LIMIT_MAX_PAUSES', 1)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_BACKOFF_SECONDS', 0)
+    errors = await asyncio.wait_for(miit._collect_icp(CacheRepo(), uuid4(), ['A', 'B', 'C']), 4)
+    assert len(calls) == 2 and calls[1]-calls[0] >= 0.99
+    assert '上限' in errors[0] and '429' in errors[0]
 
 
 def icp_row(domain: str = "example.com", licence: str = "京ICP备1号") -> dict:
@@ -119,7 +158,7 @@ class CacheRepo:
         self.cache_writes.append((name, rows, total, version, ttl_seconds))
 
     async def get_runtime_config(self):
-        return {}
+        return proxy_config()
 
 
 @pytest.mark.asyncio

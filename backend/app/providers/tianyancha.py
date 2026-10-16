@@ -103,11 +103,11 @@ class AnonymousTianyancha:
         return self._proxy_routes[self._proxy_index % len(self._proxy_routes)] if self._proxy_routes else ""
 
     def _make_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
+        from app.runtime import make_client
+        return make_client(
             base_url=self._base_url,
             timeout=self._timeout,
-            trust_env=False,
-            proxy=self.current_proxy or None,
+            proxy=(self._proxy_routes[self._proxy_index:] + self._proxy_routes[:self._proxy_index]) if self._proxy_routes else "",
             headers=self._headers,
         )
 

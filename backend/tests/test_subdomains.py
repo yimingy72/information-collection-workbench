@@ -1,4 +1,5 @@
 from __future__ import annotations
+from proxy_helpers import ProxyRepo, proxy_config
 
 from uuid import uuid4
 
@@ -107,6 +108,7 @@ async def test_collection_uses_configured_fofa_and_hunter(monkeypatch):
     class Repo(FakeRepo):
         async def get_runtime_config(self):
             return {
+                **proxy_config(),
                 "subdomain_api": {
                     "fofa_email": "user@example.com",
                     "fofa_key": "fofa-key",
@@ -148,7 +150,7 @@ async def test_additional_passive_sources_parse_and_filter_results():
         assert await subdomains.collect_dns_records(client, "example.com") == {"mail.example.com"}
 
 
-class FakeRepo:
+class FakeRepo(ProxyRepo):
     def __init__(self):
         self.progress = []
         self.results = []
@@ -809,7 +811,7 @@ async def test_multiple_roots_are_processed_with_a_bounded_pool(monkeypatch):
     monkeypatch.setattr(subdomains, "resolve_hostname", resolve)
     monkeypatch.setattr(subdomains, "_wildcard_ips", lambda _root: asyncio.sleep(0, result=set()))
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def subdomain_result_count(self, _run_id):
             return 0
 
@@ -870,7 +872,7 @@ async def test_passive_source_uses_proxy_fallback_after_direct_connect_failure()
         proxy_calls += 1
         return httpx.Response(200, json=[{"dns_names": ["api.example.com"]}])
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_subdomain_source_cache(self, _domain, _source):
             return None
 

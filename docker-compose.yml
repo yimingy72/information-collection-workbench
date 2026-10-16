@@ -1,21 +1,21 @@
 name: asset-workbench
-
 services:
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: workbench
       POSTGRES_USER: workbench
-      POSTGRES_PASSWORD: workbench
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-workbench}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+    - postgres_data:/var/lib/postgresql/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U workbench -d workbench"]
+      test:
+      - CMD-SHELL
+      - pg_isready -U workbench -d workbench
       interval: 5s
       timeout: 5s
       retries: 20
-
   ymicp:
     image: asset-workbench-ymicp:latest
     container_name: ymicp
@@ -23,19 +23,26 @@ services:
       context: .
       dockerfile: Dockerfile.ymicp
     ports:
-      - "127.0.0.1:16181:16181"
+    - 127.0.0.1:16181:16181
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:16181/')\""]
+      test:
+      - CMD-SHELL
+      - python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:16181/')"
       interval: 10s
       timeout: 5s
       retries: 12
-
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
+      ICP_PROXY_CONTROL_TOKEN: ${ICP_PROXY_CONTROL_TOKEN:-asset-workbench-local}
   api:
     image: asset-workbench-api:latest
     build: .
     environment:
-      DATABASE_URL: postgresql://workbench:workbench@postgres:5432/workbench
+      DATABASE_URL: postgresql://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
       DATABASE_POOL_MIN_SIZE: ${DATABASE_POOL_MIN_SIZE:-2}
       DATABASE_POOL_MAX_SIZE: ${DATABASE_POOL_MAX_SIZE:-20}
       PROVIDER_REQUEST_CONCURRENCY: ${PROVIDER_REQUEST_CONCURRENCY:-20}
@@ -48,36 +55,30 @@ services:
       ICP_CACHE_ENABLED: ${ICP_CACHE_ENABLED:-true}
       ICP_CACHE_TTL_HOURS: ${ICP_CACHE_TTL_HOURS:-24}
       ICP_ZERO_CACHE_TTL_HOURS: ${ICP_ZERO_CACHE_TTL_HOURS:-6}
-      ICP_TARGET_SECONDS: ${ICP_TARGET_SECONDS:-300}
-      ICP_AUTO_SCALE_MAX_NODES: ${ICP_AUTO_SCALE_MAX_NODES:-8}
-      ICP_AUTO_SCALE_COMPANIES_PER_NODE: ${ICP_AUTO_SCALE_COMPANIES_PER_NODE:-160}
-      ICP_AUTO_SCALE_REGIONS: ${ICP_AUTO_SCALE_REGIONS:-cn-hangzhou,cn-shanghai,cn-beijing,cn-shenzhen,cn-qingdao,cn-zhangjiakou,cn-huhehaote}
-      ICP_AUTO_SCALE_TENCENT_REGIONS: ${ICP_AUTO_SCALE_TENCENT_REGIONS:-ap-guangzhou,ap-shanghai,ap-beijing,ap-chengdu,ap-nanjing}
-      ICP_AUTO_SCALE_EXCLUDED_REGIONS: ${ICP_AUTO_SCALE_EXCLUDED_REGIONS:-cn-chengdu}
-      SERVERLESS_PROXY_URL: http://seamoon-gateway:19080
-      SERVERLESS_PROXY_ADMIN_URL: http://seamoon-gateway:19081
-      SERVERLESS_PROXY_MIIT_URL: http://seamoon-gateway:19080
+      ICP_PROXY_CONCURRENCY_PER_NODE: ${ICP_PROXY_CONCURRENCY_PER_NODE:-1}
     ports:
-      - "127.0.0.1:8000:8000"
+    - 127.0.0.1:8000:8000
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       ymicp:
         condition: service_healthy
-      seamoon-gateway:
-        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')\""]
+      test:
+      - CMD-SHELL
+      - python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"
       interval: 10s
       timeout: 5s
       retries: 10
-
   worker:
     image: asset-workbench-api:latest
-    command: ["python", "-m", "app.worker"]
+    command:
+    - python
+    - -m
+    - app.worker
     environment:
-      DATABASE_URL: postgresql://workbench:workbench@postgres:5432/workbench
+      DATABASE_URL: postgresql://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
       DATABASE_POOL_MIN_SIZE: ${DATABASE_POOL_MIN_SIZE:-2}
       DATABASE_POOL_MAX_SIZE: ${DATABASE_POOL_MAX_SIZE:-20}
       PROVIDER_REQUEST_CONCURRENCY: ${PROVIDER_REQUEST_CONCURRENCY:-20}
@@ -90,37 +91,16 @@ services:
       ICP_CACHE_ENABLED: ${ICP_CACHE_ENABLED:-true}
       ICP_CACHE_TTL_HOURS: ${ICP_CACHE_TTL_HOURS:-24}
       ICP_ZERO_CACHE_TTL_HOURS: ${ICP_ZERO_CACHE_TTL_HOURS:-6}
-      ICP_TARGET_SECONDS: ${ICP_TARGET_SECONDS:-300}
-      ICP_AUTO_SCALE_MAX_NODES: ${ICP_AUTO_SCALE_MAX_NODES:-8}
-      ICP_AUTO_SCALE_COMPANIES_PER_NODE: ${ICP_AUTO_SCALE_COMPANIES_PER_NODE:-160}
-      ICP_AUTO_SCALE_REGIONS: ${ICP_AUTO_SCALE_REGIONS:-cn-hangzhou,cn-shanghai,cn-beijing,cn-shenzhen,cn-qingdao,cn-zhangjiakou,cn-huhehaote}
-      ICP_AUTO_SCALE_TENCENT_REGIONS: ${ICP_AUTO_SCALE_TENCENT_REGIONS:-ap-guangzhou,ap-shanghai,ap-beijing,ap-chengdu,ap-nanjing}
-      ICP_AUTO_SCALE_EXCLUDED_REGIONS: ${ICP_AUTO_SCALE_EXCLUDED_REGIONS:-cn-chengdu}
-      SERVERLESS_PROXY_URL: http://seamoon-gateway:19080
-      SERVERLESS_PROXY_ADMIN_URL: http://seamoon-gateway:19081
-      SERVERLESS_PROXY_MIIT_URL: http://seamoon-gateway:19080
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       SUBDOMAIN_WORKER_CONCURRENCY: ${SUBDOMAIN_WORKER_CONCURRENCY:-2}
       WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-120}
       WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-1}
+      ICP_PROXY_CONCURRENCY_PER_NODE: ${ICP_PROXY_CONCURRENCY_PER_NODE:-1}
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       ymicp:
         condition: service_healthy
-      seamoon-gateway:
-        condition: service_healthy
-
-  seamoon-gateway:
-    image: asset-workbench-api:latest
-    command: ["seamoon-core", "gateway", "-proxy", "0.0.0.0:19080", "-admin", "0.0.0.0:19081"]
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:19081/health')\""]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-
 volumes:
-  postgres_data:
+  postgres_data: null

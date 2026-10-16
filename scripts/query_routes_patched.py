@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Single-query routes with an allow-listed internal SeaMoon proxy option."""
+"""Single-query routes accepting only authenticated backend proxy routes."""
 import asyncio
 import os
 import re
@@ -10,17 +10,18 @@ from aiohttp import web
 from load_config import config
 from middlewares import jsondump, wj
 from mlog import logger
+from icp_budget import IcpProxyCooling, IcpSharedRateLimited
+from ymicp_icp_budget import close_budget, execute_with_budget, start_budget
 
 
 routes = web.RouteTableDef()
-ALLOWED_PROXY = os.getenv("SEAMOON_PROXY_URL", "http://seamoon-gateway:19080").strip()
-PROXY_CONTROL_TOKEN = os.getenv("SEAMOON_PROXY_CONTROL_TOKEN", "asset-workbench-local").strip()
+PROXY_CONTROL_TOKEN = os.getenv("ICP_PROXY_CONTROL_TOKEN", "asset-workbench-local").strip()
 SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 # Keep the YMICP handler just below the backend cold-page timeout (90s).
-# Cold SeaMoon sessions need JSL + captcha + query; 48s still 504ed the first
+# Cold proxy sessions need JSL + captcha + query; 48s still 504ed the first
 # handshake and forced every lane into a timeout/retry storm.
 QUERY_HARD_TIMEOUT_SECONDS = float(os.getenv("YMICP_QUERY_HARD_TIMEOUT_SECONDS", "88"))
-_INFLIGHT_QUERIES: dict[tuple[str, str, str, int], asyncio.Task] = {}
+_INFLIGHT_QUERIES: dict[tuple[str, str, str, str, int], asyncio.Task] = {}
 _INFLIGHT_LOCK = asyncio.Lock()
 
 
@@ -29,7 +30,12 @@ def _valid_proxy_url(value: str) -> bool:
         parsed = urlsplit(value)
     except ValueError:
         return False
-    return parsed.scheme.lower() in {"http", "https", "socks4", "socks5", "socks"} and bool(parsed.hostname) and bool(parsed.port)
+    try:
+        return (parsed.scheme.lower() in {"http", "https", "socks5", "socks5h"}
+                and bool(parsed.hostname) and bool(parsed.port)
+                and parsed.path in {"", "/"} and not parsed.query and not parsed.fragment)
+    except ValueError:
+        return False
 
 
 @jsondump
@@ -69,29 +75,35 @@ async def geturl(request):
     if session_key and not SESSION_KEY_RE.fullmatch(session_key):
         return wj({"code": 101, "msg": "分页会话标识无效"})
 
-    proxy = request.query.get("proxy", "").strip()
-    if proxy:
-        if not _valid_proxy_url(proxy):
-            return wj({"code": 101, "msg": "代理地址无效"})
-        # The backend may pass a tested manual proxy. Keep the existing
-        # SeaMoon allow-list for ordinary callers, while requiring an
-        # internal control token for manually configured routes.
-        allowed_host = urlsplit(ALLOWED_PROXY).hostname
-        proxy_host = urlsplit(proxy).hostname
-        same_gateway = bool(allowed_host) and proxy_host == allowed_host and urlsplit(proxy).port == urlsplit(ALLOWED_PROXY).port
-        if proxy != ALLOWED_PROXY and not same_gateway and request.headers.get("X-Workbench-Proxy-Token", "") != PROXY_CONTROL_TOKEN:
-            return wj({"code": 101, "msg": "不允许的代理地址"})
+    proxy = (request.headers.get("X-Workbench-Proxy-Url") or request.query.get("proxy", "")).strip()
+    if not proxy or not _valid_proxy_url(proxy):
+        return wj({"code": 101, "msg": "必须指定有效的 HTTP / SOCKS5 代理"})
+    if not PROXY_CONTROL_TOKEN or request.headers.get("X-Workbench-Proxy-Token", "") != PROXY_CONTROL_TOKEN:
+        return wj({"code": 101, "msg": "不允许的代理请求"})
 
-    async def run_query():
+    async def run_query_attempts():
         result = None
         for _ in range(config.captcha.retry_times):
-            if path in appth:
-                kwargs = {"proxy": proxy}
-                if path == "web" and session_key:
-                    kwargs["session_key"] = session_key
-                result = await appth[path](appname, page_num, page_size, **kwargs)
-            else:
-                result = await bappth[path](appname, proxy=proxy)
+            async def operation():
+                if path in appth:
+                    kwargs = {"proxy": proxy}
+                    if path == "web" and session_key:
+                        kwargs["session_key"] = session_key
+                    return await appth[path](appname, page_num, page_size, **kwargs)
+                return await bappth[path](appname, proxy=proxy)
+
+            try:
+                result = await execute_with_budget(request, proxy, session_key, operation)
+            except IcpSharedRateLimited as exc:
+                return {"code": 429, "message": str(exc), "retry_after": exc.delay,
+                        "upstream_rate_limited": exc.upstream}
+            except IcpProxyCooling as exc:
+                return {"code": 503, "proxy_cooling": True, "retry_after": exc.delay, "message": str(exc)}
+            except Exception:
+                logger.exception("ICP 代理配置或共享限流失败")
+                return {"code": 503, "message": "代理配置或共享限流不可用，请检查代理和数据库"}
+            if result.get("code") == 429:
+                return result
 
             if result.get("code", 500) == 200:
                 save_history = (
@@ -111,13 +123,22 @@ async def geturl(request):
             if result.get("message", "") == "当前访问已被创宇盾拦截":
                 logger.warning("当前访问已被创宇盾拦截")
                 return result
+            message = str(result.get("message") or result.get("msg") or "").casefold()
+            network_error = any(word in message for word in ("连接", "超时", "timeout", "connect", "proxy", "ssl", "断开"))
+            if network_error or not any(word in message for word in ("验证码", "captcha", "打码")):
+                # Route/network recovery belongs to the backend scheduler.
+                return result
             await asyncio.sleep(1)
         return result
+
+    async def run_query():
+        async with asyncio.timeout(max(0.1, QUERY_HARD_TIMEOUT_SECONDS)):
+            return await run_query_attempts()
 
     # Do not cancel an in-flight JSL/captcha handshake just because the HTTP
     # caller hit 34s. A later retry for the same lane/company/page waits on
     # that task instead of starting a second query that trips 创宇盾.
-    inflight_key = (session_key or "", path, str(appname), int(page_num or 1) if path in appth else 1)
+    inflight_key = (proxy, session_key or "", path, str(appname), int(page_num or 1) if path in appth else 1)
     async with _INFLIGHT_LOCK:
         task = _INFLIGHT_QUERIES.get(inflight_key)
         if task is None or task.done():
@@ -127,7 +148,7 @@ async def geturl(request):
         result = await asyncio.wait_for(asyncio.shield(task), timeout=max(0.1, QUERY_HARD_TIMEOUT_SECONDS))
     except TimeoutError:
         logger.warning(
-            "ICP page timed out after %.1fs: %s page=%s; handshake continues on %s",
+            "ICP page budget exhausted after %.1fs: %s page=%s; request cleanup on %s",
             QUERY_HARD_TIMEOUT_SECONDS,
             appname,
             page_num,
@@ -148,3 +169,14 @@ async def geturl(request):
 
 def setup_query_routes(app):
     app.add_routes(routes)
+    app.on_startup.append(start_budget)
+
+    async def cleanup(application):
+        tasks = list(_INFLIGHT_QUERIES.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        _INFLIGHT_QUERIES.clear()
+        await close_budget(application)
+
+    app.on_cleanup.append(cleanup)

@@ -5,6 +5,8 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from proxy_helpers import ProxyRepo, proxy_config
+
 from app.collector import RunSpec, _prioritize_root_name, collect_run
 from app.models import CollectionRequest
 from app.providers.tianyancha import AnonymousTianyancha, Company, Investment, ProviderError, Shareholder
@@ -83,7 +85,7 @@ def test_holding_filter_and_depth_with_fake_provider(monkeypatch):
         def client(self):
             return httpx.AsyncClient(base_url="https://example.test")
 
-    class FakeRepo:
+    class FakeRepo(ProxyRepo):
         def __init__(self):
             self.entities = {}
             self.relationships = []
@@ -171,7 +173,7 @@ async def test_investment_traversal_visits_siblings_concurrently(monkeypatch):
             overlap = True
             return [], 0
 
-    class FakeRepo:
+    class FakeRepo(ProxyRepo):
         def __init__(self):
             self.entities = {}
             self.relationships = []
@@ -245,7 +247,7 @@ def test_failed_child_company_is_retried_without_requerying_parent(monkeypatch):
         async def reset_after_failure(self):
             self.resets += 1
 
-    class FakeRepo:
+    class FakeRepo(ProxyRepo):
         def __init__(self):
             self.entities = {}
             self.relationships = []
@@ -337,7 +339,7 @@ async def test_icp_starts_while_investment_traversal_is_running(monkeypatch):
         def client(self):
             return httpx.AsyncClient(base_url="https://example.test")
 
-    class FakeRepo:
+    class FakeRepo(ProxyRepo):
         def __init__(self):
             self.results = []
 
@@ -406,7 +408,7 @@ def test_collect_run_queries_providers_in_parallel(monkeypatch):
         def client(self):
             return httpx.AsyncClient(base_url="https://example.test")
 
-    class FakeRepo:
+    class FakeRepo(ProxyRepo):
         def __init__(self):
             self.results = []
             self.relationships = []
@@ -430,12 +432,11 @@ def test_collect_run_queries_providers_in_parallel(monkeypatch):
             return ["root"]
 
     first, second = SlowProvider("tianyancha", 0.25), SlowProvider("kuaicha", 0.25)
-    started = time.perf_counter()
     asyncio.run(collect_run(FakeRepo(), [first, second], RunSpec(uuid4(), "root", 1, 100, ["invest"])))
-    elapsed = time.perf_counter() - started
-    assert elapsed < 0.45
     assert first.started is not None and second.started is not None
-    assert abs(first.started - second.started) < 0.1
+    assert first.finished is not None and second.finished is not None
+    # Verify overlap directly; TLS/client setup and host load affect wall time.
+    assert max(first.started, second.started) < min(first.finished, second.finished)
 
 
 @pytest.mark.asyncio
@@ -444,7 +445,7 @@ async def test_icp_keepalive_refreshes_run_lease(monkeypatch):
 
     touches = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def touch_run(self, run_id, lease_id=None):
             touches.append((run_id, lease_id))
 
@@ -469,7 +470,7 @@ async def test_icp_keepalive_refreshes_run_lease(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [403, 429, 500, 502, 521])
-async def test_icp_direct_page_status_errors(status):
+async def test_icp_pool_page_status_errors(status):
     import app.miit as miit
 
     class Client:
@@ -481,7 +482,7 @@ async def test_icp_direct_page_status_errors(status):
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_page_sets_timeout_and_omits_proxy_parameter():
+async def test_icp_pool_page_sets_timeout_and_omits_proxy_parameter():
     import app.miit as miit
 
     calls = []
@@ -509,7 +510,7 @@ async def test_icp_direct_page_sets_timeout_and_omits_proxy_parameter():
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_page_hard_timeout(monkeypatch):
+async def test_icp_pool_page_hard_timeout(monkeypatch):
     import app.miit as miit
 
     class HangingClient:
@@ -521,10 +522,10 @@ async def test_icp_direct_page_hard_timeout(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_company_total_timeout_has_details(monkeypatch):
+async def test_icp_pool_company_total_timeout_has_details(monkeypatch):
     import app.miit as miit
 
-    class Repo:
+    class Repo(ProxyRepo):
         pass
 
     async def hangs(*_args, **_kwargs):
@@ -538,24 +539,23 @@ async def test_icp_direct_company_total_timeout_has_details(monkeypatch):
 
     assert len(errors) == 1
     assert "请求页面 1 次" in errors[0]
-    assert "直连查询总预算达到 0.01 秒" in errors[0]
+    assert "代理池查询总预算达到 0.01 秒" in errors[0]
     assert "实际耗时：" in errors[0]
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_multi_page_saves_each_page_without_proxy_lookup(monkeypatch):
+async def test_icp_pool_multi_page_saves_each_page_without_proxy_lookup(monkeypatch):
     import app.miit as miit
 
     fetch_calls = []
     saved_pages = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def next_query_proxy(self, *_args, **_kwargs):
             raise AssertionError("直连模式不应读取代理池")
 
     async def fake_fetch(
-        _client, keyword, page, timeout_seconds=10, session_key=""
-    ):
+        _client, keyword, page, timeout_seconds=10, session_key="", **_proxy_options):
         fetch_calls.append((keyword, page, timeout_seconds, session_key))
         return {
             "rows": [{"domain": f"{page}.example", "serviceLicence": str(page)}],
@@ -568,6 +568,7 @@ async def test_icp_direct_multi_page_saves_each_page_without_proxy_lookup(monkey
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "_save_icp_page", fake_save)
 
@@ -586,12 +587,12 @@ async def test_icp_direct_multi_page_saves_each_page_without_proxy_lookup(monkey
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_failure_retries_company_until_exhausted(monkeypatch):
+async def test_icp_pool_failure_retries_company_until_exhausted(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def next_query_proxy(self, *_args, **_kwargs):
             raise AssertionError("直连模式不应读取代理池")
 
@@ -599,13 +600,13 @@ async def test_icp_direct_failure_retries_company_until_exhausted(monkeypatch):
             raise AssertionError("直连失败不应更新代理状态")
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, session_key="", **_proxy_options):
         calls.append((page, timeout_seconds, session_key))
         raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
@@ -614,25 +615,24 @@ async def test_icp_direct_failure_retries_company_until_exhausted(monkeypatch):
     assert len(errors) == 1
     assert "HTTP 521" in errors[0]
     assert "企业尝试 3 次" in errors[0]
-    assert "请求页面 3 次" in errors[0]
+    assert "请求页面 6 次" in errors[0]
     assert "企业级自动重试 2 次后仍失败" in errors[0]
-    assert len(calls) == 3
-    assert all(call[0:2] == (1, miit.ICP_PAGE_TIMEOUT_SECONDS) for call in calls)
-    assert len({call[2] for call in calls}) == 3
+    assert len(calls) == 6
+    assert [call[0:2] for call in calls] == [(1, miit.ICP_PAGE_TIMEOUT_SECONDS), (1, miit.ICP_WARM_PAGE_TIMEOUT_SECONDS)] * 3
+    assert len({call[2] for call in calls}) == 6
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_failure_recovers_on_later_company_attempt(monkeypatch):
+async def test_icp_pool_failure_recovers_on_later_company_attempt(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         pass
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, session_key="", **_proxy_options):
         calls.append((page, timeout_seconds, session_key))
         if len(calls) < 3:
             raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
@@ -640,6 +640,7 @@ async def test_icp_direct_failure_recovers_on_later_company_attempt(monkeypatch)
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
@@ -656,12 +657,11 @@ async def test_icp_company_retry_only_requeues_failed_names(monkeypatch):
     calls = []
     counts = {"失败企业": 0, "成功企业": 0}
 
-    class Repo:
+    class Repo(ProxyRepo):
         pass
 
     async def fake_fetch(
-        _client, keyword, page, timeout_seconds=10, session_key=""
-    ):
+        _client, keyword, page, timeout_seconds=10, session_key="", **_proxy_options):
         calls.append((keyword, page, session_key))
         counts[keyword] += 1
         if keyword == "失败企业" and counts[keyword] == 1:
@@ -670,7 +670,7 @@ async def test_icp_company_retry_only_requeues_failed_names(monkeypatch):
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 2)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_DIRECT_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
@@ -692,12 +692,11 @@ async def test_icp_retries_an_incomplete_pagination_with_a_new_affinity_session(
     calls = []
     saved = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         pass
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, session_key="", **_proxy_options):
         calls.append((session_key, page))
         pass_index = len({key for key, _page in calls})
         if pass_index == 1:
@@ -728,7 +727,7 @@ async def test_icp_retries_an_incomplete_pagination_with_a_new_affinity_session(
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_DIRECT_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "_save_icp_page", fake_save)
 
@@ -752,12 +751,11 @@ async def test_icp_incomplete_pagination_is_reported_and_partial_rows_are_saved(
     calls = []
     saved = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         pass
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, session_key="", **_proxy_options):
         calls.append((session_key, page))
         return {
             "rows": [{"domain": "same.example", "serviceLicence": "A"}],
@@ -772,7 +770,7 @@ async def test_icp_incomplete_pagination_is_reported_and_partial_rows_are_saved(
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_DIRECT_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "_save_icp_page", fake_save)
 
@@ -792,12 +790,11 @@ async def test_icp_accepts_valid_record_without_domain(monkeypatch):
 
     saved = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         pass
 
     async def fake_fetch(
-        _client, _keyword, _page, timeout_seconds=10, session_key=""
-    ):
+        _client, _keyword, _page, timeout_seconds=10, session_key="", **_proxy_options):
         return {
             "rows": [{
                 "domain": "",
@@ -827,12 +824,11 @@ async def test_icp_positive_total_empty_page_uses_fast_recovery_budget(monkeypat
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         pass
 
     async def fake_fetch(
-        _client, _keyword, _page, timeout_seconds=10, session_key=""
-    ):
+        _client, _keyword, _page, timeout_seconds=10, session_key="", **_proxy_options):
         calls.append(session_key)
         return {"rows": [], "pages": 1, "total": 1}
 
@@ -840,7 +836,7 @@ async def test_icp_positive_total_empty_page_uses_fast_recovery_budget(monkeypat
     monkeypatch.setattr(miit, "ICP_EMPTY_RESULT_RECOVERY_PASSES", 1)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_DIRECT_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     errors = await miit.collect_icp(Repo(), uuid4(), ["测试企业"])
@@ -851,62 +847,54 @@ async def test_icp_positive_total_empty_page_uses_fast_recovery_budget(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_icp_serverless_proxy_is_forwarded_to_local_icp_service(monkeypatch):
+async def test_icp_manual_proxy_is_forwarded_to_local_icp_service(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {
-                "serverless_proxy": {
-                    "enabled": True,
-                    "endpoint": "https://example.test",
-                }
-            }
+            return proxy_config()
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((page, timeout_seconds, route_proxy, session_key))
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
     assert len(calls) == 1
-    assert calls[0][0:3] == (1, miit.ICP_PAGE_TIMEOUT_SECONDS, miit.settings.serverless_proxy_miit_url)
+    assert calls[0][0:3] == (1, miit.ICP_PAGE_TIMEOUT_SECONDS, "http://proxy0.test:8080")
     assert calls[0][3]
 
 
-def test_cloud_proxy_is_used_by_tianyancha_when_configured():
+def test_manual_proxy_is_used_by_tianyancha_when_configured():
     import app.providers.registry as registry
 
     config = {
         "sessions": {},
-        "serverless_proxy": {
-            "enabled": True,
-            "endpoint": "https://example.test",
-        },
+        **proxy_config(),
     }
     providers = registry.build_providers(["tianyancha"], config)
     try:
         assert len(providers) == 1
-        assert providers[0].client._mounts
+        assert providers[0].client._transport.transports
     finally:
         asyncio.run(providers[0].close())
 
 
 @pytest.mark.asyncio
-async def test_icp_single_manual_proxy_uses_fresh_session_per_page(monkeypatch):
+async def test_icp_single_manual_proxy_reuses_session_across_pages(monkeypatch):
     import app.miit as miit
 
     calls = []
     manual = "http://user:pass@manual.example:8080"
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
             return {
                 "proxy_pool": "manual",
@@ -926,8 +914,7 @@ async def test_icp_single_manual_proxy_uses_fresh_session_per_page(monkeypatch):
             }
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((page, timeout_seconds, route_proxy, session_key))
         return {"rows": [{"domain": f"{page}.example", "serviceLicence": str(page)}], "pages": 2, "total": 2}
 
@@ -938,18 +925,18 @@ async def test_icp_single_manual_proxy_uses_fresh_session_per_page(monkeypatch):
     assert len(calls) == 2
     assert all(call[2] == manual for call in calls)
     assert calls[0][3] and calls[1][3]
-    assert calls[0][3] != calls[1][3]
+    assert calls[0][3] == calls[1][3]
 
 
 @pytest.mark.asyncio
-async def test_icp_single_manual_proxy_runs_companies_in_parallel(monkeypatch):
+async def test_icp_fixed_proxy_limits_concurrency_per_node(monkeypatch):
     import app.miit as miit
 
     active = 0
     maximum = 0
     routes = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
             return {
                 "proxy_pool": "manual",
@@ -965,8 +952,7 @@ async def test_icp_single_manual_proxy_runs_companies_in_parallel(monkeypatch):
             }
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         nonlocal active, maximum
         active += 1
         maximum = max(maximum, active)
@@ -980,7 +966,7 @@ async def test_icp_single_manual_proxy_runs_companies_in_parallel(monkeypatch):
     assert await miit.collect_icp(
         Repo(), uuid4(), [f"企业{i}" for i in range(4)]
     ) == []
-    assert maximum == 4
+    assert maximum == 1
     assert routes == ["http://user:pass@manual.example:8080"] * 4
 
 
@@ -992,7 +978,7 @@ async def test_icp_manual_proxy_pool_parallelism_matches_ready_nodes(monkeypatch
     maximum = 0
     routes = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
             return {
                 "proxy_pool": "manual",
@@ -1011,8 +997,7 @@ async def test_icp_manual_proxy_pool_parallelism_matches_ready_nodes(monkeypatch
             }
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         nonlocal active, maximum
         active += 1
         maximum = max(maximum, active)
@@ -1026,7 +1011,7 @@ async def test_icp_manual_proxy_pool_parallelism_matches_ready_nodes(monkeypatch
     assert await miit.collect_icp(
         Repo(), uuid4(), [f"企业{i}" for i in range(4)]
     ) == []
-    assert maximum == 4
+    assert maximum == 2
     assert set(routes) == {
         "http://manual0.example:8080",
         "http://manual1.example:8080",
@@ -1035,13 +1020,12 @@ async def test_icp_manual_proxy_pool_parallelism_matches_ready_nodes(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_icp_manual_proxy_rotates_every_request_without_waf_pause(monkeypatch):
+async def test_icp_manual_proxy_reuses_authentication_after_request_window(monkeypatch):
     import app.miit as miit
 
-    sleeps: list[float] = []
     sessions: list[str] = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
             return {
                 "proxy_pool": "manual",
@@ -1056,52 +1040,33 @@ async def test_icp_manual_proxy_rotates_every_request_without_waf_pause(monkeypa
                 }],
             }
 
-    async def fake_fetch(_client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""):
+    async def fake_fetch(_client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         sessions.append(session_key)
         return {"rows": [], "pages": 1, "total": 0}
 
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
-    monkeypatch.setattr(miit.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0.01)
 
     assert await miit.collect_icp(
         Repo(), uuid4(), [f"企业{i}" for i in range(6)]
     ) == []
     assert len(sessions) == 6
-    assert len(set(sessions)) == 6
-    assert not any(value >= 7.9 for value in sleeps)
+    assert len(set(sessions)) == 1
 
 @pytest.mark.asyncio
-async def test_icp_cloud_scheduler_does_not_apply_direct_ip_cooldown(monkeypatch):
-    import app.miit as miit
-
-    async def unexpected_sleep(_seconds):
-        raise AssertionError("云函数请求不应使用直连出口的全局冷却")
-
-    monkeypatch.setattr(miit.asyncio, "sleep", unexpected_sleep)
-    scheduler = miit._IcpRequestScheduler(5, direct=False)
-    for _ in range(12):
-        await scheduler.before_request()
-    assert scheduler.used == 0
-
-
-@pytest.mark.asyncio
-async def test_icp_cloud_queries_use_five_slots_per_node(monkeypatch):
+async def test_icp_pool_queries_use_five_slots_per_node(monkeypatch):
     import app.miit as miit
 
     active = 0
     maximum = 0
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config()
 
     async def fake_fetch(
-        _client, keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         nonlocal active, maximum
         active += 1
         maximum = max(maximum, active)
@@ -1111,6 +1076,7 @@ async def test_icp_cloud_queries_use_five_slots_per_node(monkeypatch):
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     errors = await miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(12)])
@@ -1118,27 +1084,26 @@ async def test_icp_cloud_queries_use_five_slots_per_node(monkeypatch):
     assert errors == []
     assert maximum == 5
     assert len(calls) == 12
-    assert all(call[2] == miit.settings.serverless_proxy_miit_url for call in calls)
+    assert {call[2] for call in calls} == {f"http://proxy{i}.test:8080" for i in range(5)}
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_queries_keep_five_request_burst_and_gap(monkeypatch):
+async def test_icp_pool_queries_keep_five_request_burst_and_gap(monkeypatch):
     import app.miit as miit
 
     started = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": False, "endpoint": ""}}
+            return proxy_config()
 
     async def fake_fetch(
-        _client, keyword, page, timeout_seconds=10, session_key=""
-    ):
+        _client, keyword, page, timeout_seconds=10, session_key="", **_proxy_options):
         started.append(keyword)
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_DIRECT_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(12)]) == []
@@ -1146,19 +1111,18 @@ async def test_icp_direct_queries_keep_five_request_burst_and_gap(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_icp_direct_queries_pipeline_independent_companies(monkeypatch):
+async def test_icp_pool_queries_pipeline_independent_companies(monkeypatch):
     import app.miit as miit
 
     active = 0
     maximum = 0
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": False, "endpoint": ""}}
+            return proxy_config()
 
     async def fake_fetch(
-        _client, _keyword, _page, timeout_seconds=10, session_key=""
-    ):
+        _client, _keyword, _page, timeout_seconds=10, session_key="", **_proxy_options):
         nonlocal active, maximum
         active += 1
         maximum = max(maximum, active)
@@ -1167,7 +1131,7 @@ async def test_icp_direct_queries_pipeline_independent_companies(monkeypatch):
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_DIRECT_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(
@@ -1177,93 +1141,90 @@ async def test_icp_direct_queries_pipeline_independent_companies(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_rotation_scheduler_pauses_without_changing_generation():
+async def test_icp_pool_rotation_scheduler_pauses_without_changing_generation():
     import app.miit as miit
 
-    scheduler = miit._IcpCloudRotationScheduler(5, pause_seconds=0)
+    scheduler = miit._IcpProxyPoolScheduler(["http://proxy.test:8080"], 5, pause_seconds=0)
     generations = []
     for _ in range(6):
         generation = await scheduler.acquire()
-        generations.append(generation)
+        generations.append(generation[2])
         await scheduler.release()
 
     assert generations == [0, 0, 0, 0, 0, 0]
-    assert scheduler.used == 1
+    assert scheduler.used == [1]
     assert scheduler.active == 0
-    assert scheduler.generation == 0
+    assert scheduler.generations == [0]
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_reuses_session_key_after_five_actual_requests(monkeypatch):
+async def test_icp_pool_reuses_session_key_after_five_actual_requests(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config()
 
     async def fake_fetch(
-        _client, keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((keyword, page, route_proxy, session_key))
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(6)]) == []
     assert len(calls) == 6
-    assert {item[3] for item in calls} == {"lane_0_0"}
+    assert len({item[3] for item in calls}) == 1
+    await miit.collect_icp(Repo(), uuid4(), ["下一轮企业"])
+    assert calls[-1][3] == calls[0][3]
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_waf_retries_current_page_after_rotating_session(monkeypatch):
+async def test_icp_pool_waf_retries_current_page_after_rotating_session(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config(1)
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((page, route_proxy, session_key))
         if len(calls) == 1:
             raise miit.IcpPageError("当前访问已被创宇盾拦截")
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
+    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
     assert len(calls) == 2
     assert calls[0][0] == calls[1][0] == 1
-    assert calls[0][1] == calls[1][1] == miit.settings.serverless_proxy_miit_url
+    assert calls[0][1] == calls[1][1] == "http://proxy0.test:8080"
     assert calls[0][2] != calls[1][2]
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_waf_exhaustion_enters_company_retry(monkeypatch):
+async def test_icp_pool_waf_exhaustion_enters_company_retry(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {
-                "serverless_proxy": {
-                    "enabled": True,
-                    "endpoint": "https://example.test",
-                }
-            }
+            return proxy_config(1)
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((page, route_proxy, session_key))
         if len(calls) <= 3:
             raise miit.IcpPageError("当前访问已被创宇盾拦截")
@@ -1272,28 +1233,29 @@ async def test_icp_cloud_waf_exhaustion_enters_company_retry(monkeypatch):
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 2)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
     assert len(calls) == 4
     assert all(call[0] == 1 for call in calls)
-    assert all(call[1] == miit.settings.serverless_proxy_miit_url for call in calls)
-    assert [call[2] for call in calls] == ["lane_0_0", "lane_0_1", "lane_0_2", "lane_0_2"]
+    assert all(call[1] == "http://proxy0.test:8080" for call in calls)
+    assert [call[2].rsplit("_", 2)[-1] for call in calls] == ["0", "1", "2", "3"]
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_concurrent_waf_failover_does_not_deadlock(monkeypatch):
+async def test_icp_pool_concurrent_waf_failover_does_not_deadlock(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config(1)
 
     async def fake_fetch(
-        _client, keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((keyword, session_key))
         if session_key.endswith("_0"):
             raise miit.IcpPageError("当前访问已被创宇盾拦截")
@@ -1302,6 +1264,7 @@ async def test_icp_cloud_concurrent_waf_failover_does_not_deadlock(monkeypatch):
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
     errors = await asyncio.wait_for(
         miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(5)]),
         timeout=2,
@@ -1332,10 +1295,10 @@ async def test_icp_proxy_pool_skips_pause_when_burst_already_covers_waf_window()
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_scheduler_only_pauses_remaining_waf_window():
+async def test_icp_pool_scheduler_only_pauses_remaining_waf_window():
     import app.miit as miit
 
-    scheduler = miit._IcpCloudRotationScheduler(2, pause_seconds=0.05)
+    scheduler = miit._IcpProxyPoolScheduler(["http://proxy.test:8080"], 2, pause_seconds=0.05)
     first = await scheduler.acquire()
     await scheduler.release()
     await asyncio.sleep(0.02)
@@ -1345,23 +1308,22 @@ async def test_icp_cloud_scheduler_only_pauses_remaining_waf_window():
     third = await scheduler.acquire()
     await scheduler.release()
     elapsed = asyncio.get_running_loop().time() - started
-    assert [first, second, third] == [0, 0, 0]
+    assert [first[2], second[2], third[2]] == [0, 0, 0]
     assert 0.02 <= elapsed < 0.05
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_timeout_keeps_same_lane(monkeypatch):
+async def test_icp_pool_timeout_keeps_same_lane(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config()
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((page, session_key))
         if len(calls) == 1:
             raise miit.IcpPageError("请求硬超时（不超过 36 秒）")
@@ -1371,22 +1333,21 @@ async def test_icp_cloud_timeout_keeps_same_lane(monkeypatch):
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
-    assert [item[1] for item in calls] == ["lane_0_0", "lane_0_0"]
+    assert len(calls) == 2 and calls[0][1] == calls[1][1]
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_timeout_does_not_start_company_budget(monkeypatch):
+async def test_icp_pool_timeout_does_not_start_company_budget(monkeypatch):
     import app.miit as miit
 
     calls = []
 
-    class Repo:
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config()
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         calls.append((page, session_key, timeout_seconds))
         if len(calls) <= 2:
             raise miit.IcpPageError("请求硬超时（不超过 36 秒）")
@@ -1397,13 +1358,13 @@ async def test_icp_cloud_timeout_does_not_start_company_budget(monkeypatch):
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
-    assert [item[1] for item in calls] == ["lane_0_0", "lane_0_0", "lane_0_0"]
+    assert len(calls) == 3 and len({item[1] for item in calls}) == 1
     assert calls[0][2] == miit.ICP_PAGE_TIMEOUT_SECONDS
     assert all(item[2] == miit.ICP_WARM_PAGE_TIMEOUT_SECONDS for item in calls[1:])
 
 
 @pytest.mark.asyncio
-async def test_icp_cloud_timeout_does_not_reacquire_lane(monkeypatch):
+async def test_icp_pool_timeout_does_not_reacquire_lane(monkeypatch):
     import app.miit as miit
 
     acquire_calls = []
@@ -1421,19 +1382,21 @@ async def test_icp_cloud_timeout_does_not_reacquire_lane(monkeypatch):
             self.used[0] += 1
             return "http://seamoon-gateway:19080", 0, 0
 
-        async def release(self):
+        async def release(self, index=None):
             self.active = max(0, self.active - 1)
 
         async def rotate(self, index, generation):
             self.generations[index] += 1
 
-    class Repo:
+        async def mark_success(self, index):
+            pass
+
+    class Repo(ProxyRepo):
         async def get_runtime_config(self):
-            return {"serverless_proxy": {"enabled": True, "endpoint": "https://example.test"}}
+            return proxy_config()
 
     async def fake_fetch(
-        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key=""
-    ):
+        _client, _keyword, page, timeout_seconds=10, route_proxy="", session_key="", **_proxy_options):
         fetch_calls.append(session_key)
         if len(fetch_calls) == 1:
             raise miit.IcpPageError("请求硬超时（不超过 36 秒）")
@@ -1444,4 +1407,96 @@ async def test_icp_cloud_timeout_does_not_reacquire_lane(monkeypatch):
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
     assert acquire_calls == [None]
-    assert fetch_calls == ["lane_0_0", "lane_0_0"]
+    assert len(fetch_calls) == 2 and fetch_calls[0] == fetch_calls[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('keyword, early', [('测试并行科技有限公司', True), ('测试并行', False)])
+async def test_full_company_icp_overlaps_search_without_probing_abbreviations(monkeypatch, keyword, early):
+    import app.collector as collector
+
+    icp_started = asyncio.Event()
+    seen = []
+    class Repo(ProxyRepo):
+        names = []
+        async def upsert_entity(self, provider, external_id, name, payload):
+            return uuid4()
+        async def add_result(self, *args):
+            self.names = [keyword]
+        async def heartbeat(self, *args, **kwargs):
+            pass
+        async def has_results(self, *args):
+            return True
+        async def entity_names_for_run(self, *args):
+            return self.names
+    class Provider:
+        id = 'tianyancha'
+        async def search(self, name):
+            if early:
+                await asyncio.wait_for(icp_started.wait(), 1)
+            else:
+                assert not icp_started.is_set()
+            value = Company('root', name, {'name': name})
+            return value, [value]
+    async def collect(_repo, _run_id, queue):
+        while (name := await queue.get()) is not None:
+            seen.append(name)
+            icp_started.set()
+        return []
+    monkeypatch.setattr(collector, 'collect_icp_from_queue', collect)
+    errors = await asyncio.wait_for(collector.collect_run(
+        Repo(), [Provider()], RunSpec(uuid4(), keyword, 1, 100, ['partner'])
+    ), 2)
+    assert errors == []
+    assert seen == [keyword]
+
+
+@pytest.mark.asyncio
+async def test_icp_scheduler_prefers_proven_working_route_and_does_not_wait_for_busy_preference():
+    from app.miit import _IcpProxyPoolScheduler
+    scheduler = _IcpProxyPoolScheduler(['http://slow.test:80', 'http://warm.test:80'], 5)
+    await scheduler.mark_success(1)
+    _, selected, _ = await scheduler.acquire()
+    assert selected == 1
+    _, other, _ = await asyncio.wait_for(scheduler.acquire(preferred_index=1), 0.1)
+    assert other == 0
+    await scheduler.release(other)
+    await scheduler.release(selected)
+
+
+@pytest.mark.asyncio
+async def test_icp_cooling_rejection_does_not_spend_page_retry_budget(monkeypatch):
+    import app.miit as miit
+    class Repo(ProxyRepo):
+        async def get_runtime_config(self):
+            return proxy_config(2)
+    calls = []
+    async def fetch(client, keyword, page, **kwargs):
+        calls.append(kwargs['route_proxy'])
+        if len(calls) == 1:
+            raise miit.IcpEntryCooling(30)
+        return {'rows': [], 'pages': 1, 'total': 0}
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_PROXY_REQUEST_GAP_SECONDS', 0)
+    assert await miit.collect_icp(Repo(), uuid4(), ['测试企业']) == []
+    assert calls == ['http://proxy0.test:8080', 'http://proxy1.test:8080']
+
+
+@pytest.mark.asyncio
+async def test_icp_waiting_for_cooling_route_wakes_when_healthy_route_is_released():
+    from app.miit import _IcpProxyPoolScheduler
+    scheduler = _IcpProxyPoolScheduler(['http://healthy.test:80','http://cooling.test:80'],5)
+    await scheduler.defer(1,60)
+    _, index, _ = await scheduler.acquire(0)
+    waiting = asyncio.create_task(scheduler.acquire())
+    try:
+        await asyncio.sleep(0.01)
+        assert not waiting.done()
+        await scheduler.release(index)
+        _, resumed, _ = await asyncio.wait_for(waiting,0.2)
+        assert resumed == 0
+        await scheduler.release(resumed)
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting,return_exceptions=True)

@@ -28,6 +28,7 @@ from load_config import config
 from cachetools import TTLCache
 from urllib.parse import urlsplit, urlunsplit, quote
 import ymicp_jsl
+from icp_budget import IcpSharedRateLimited, retry_after_seconds, icp_http_request
 
 ssl._create_default_https_context = ssl._create_unverified_context()
 
@@ -103,27 +104,38 @@ def get_local_ipv6_addresses():
 
 
 def _proxy_with_lane(proxy, session_key=""):
-    """Pin SeaMoon CONNECT tunnels to one cloud function via proxy user."""
-    if not proxy or not session_key:
-        return proxy
-    try:
-        parsed = urlsplit(proxy)
-    except ValueError:
-        return proxy
-    if parsed.username:
-        return proxy
-    if parsed.hostname not in {"seamoon-gateway", "127.0.0.1", "localhost"}:
-        return proxy
-    lane = quote(str(session_key), safe="-_")
-    host = parsed.hostname
-    if parsed.port:
-        host = f"{host}:{parsed.port}"
-    netloc = f"{lane}:{lane}@{host}"
-    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    # A manual proxy's authentication must never be replaced by a session ID.
+    return proxy
+
+
+def _guard_proxy_session(session, socks=False):
+    original_request = session._request
+
+    async def request(*args, **kwargs):
+        if socks:
+            kwargs.pop("proxy", None)
+        kwargs.setdefault("allow_redirects", False)
+        method = args[0] if args else kwargs.get("method", "GET")
+        url = args[1] if len(args)>1 else kwargs.get("str_or_url", "")
+        async with icp_http_request(method, url):
+            response = await original_request(*args, **kwargs)
+        if response.status == 429:
+            delay = retry_after_seconds(response.headers.get("Retry-After", "8"))
+            url = getattr(response, "url", None)
+            logger.warning("icp_http_429 host=%s path=%s retry_after=%s",
+                           getattr(url, "host", "unknown"), getattr(url, "path", ""), delay)
+            response.release()
+            raise IcpSharedRateLimited(delay, upstream=True)
+        return response
+
+    session._request = request
+    return session
 
 
 class beian:
     def __init__(self):
+        self._auth_start_lock = asyncio.Lock()
+        self._next_auth_start = 0.0
         self.typj = {
             0: ujson.dumps(
                 {"pageNum": "", "pageSize": "", "unitName": "", "serviceType": 1}
@@ -265,9 +277,13 @@ class beian:
 
     @asynccontextmanager
     async def get_session(self, proxy=""):
-        if proxy and proxy.startswith(("socks4://", "socks5://", "socks://")) and ProxyConnector:
+        if proxy and proxy.startswith(("socks5://", "socks5h://", "socks://")):
+            if ProxyConnector is None:
+                raise RuntimeError("SOCKS5 代理需要安装 aiohttp-socks")
+            proxy = proxy.replace("socks5h://", "socks5://", 1).replace("socks://", "socks5://", 1)
             connector = ProxyConnector.from_url(
                 proxy,
+                rdns=True,
                 ssl=False,
                 keepalive_timeout=15,
                 enable_cleanup_closed=True,
@@ -277,13 +293,7 @@ class beian:
                 connector=connector,
                 headers={'Connection': 'keep-alive'}
             )
-            original_request = session._request
-
-            async def _request_without_proxy(*args, **kwargs):
-                kwargs.pop("proxy", None)
-                return await original_request(*args, **kwargs)
-
-            session._request = _request_without_proxy
+            _guard_proxy_session(session, socks=True)
             try:
                 yield session
             finally:
@@ -312,6 +322,7 @@ class beian:
             headers={'Connection': 'keep-alive'}
         )
 
+        _guard_proxy_session(session)
         try:
             yield session
         finally:
@@ -401,9 +412,9 @@ class beian:
         }
 
         cached = self._token_cache.get(cache_key)
-        if cached and cached[1] > int(time.time() * 1000):
+        if cached and cached[1] > int((time.time() + 5) * 1000):
             return True, cached[0], base_header
-        if not session_key and self.token_expire > int(time.time() * 1000):
+        if not session_key and self.token_expire > int((time.time() + 5) * 1000):
             return True, self.token, base_header
 
         timeStamp = round(time.time() * 1000)
@@ -441,6 +452,8 @@ class beian:
                 return await request_token(session)
             async with self.get_session(proxy) as owned_session:
                 return await request_token(owned_session)
+        except IcpSharedRateLimited:
+            raise
         except Exception as e:
             logger.warning(f"get_token Faile : {e}")
             return False, str(e), ""
@@ -536,7 +549,7 @@ class beian:
         now = time.time()
         cache_key = session_key or proxy or "direct"
         cached = self.check_img_cache.get(cache_key)
-        if cached and now - cached["time"] < 20:
+        if cached and now - cached["time"] < 15:
             return True, cached["uuid"], cached["token"], cached["sign"], cached["base_header"]
 
         # Page sessions already have their own state lock. Do not funnel
@@ -550,7 +563,7 @@ class beian:
         async with self.check_img_lock:
             now = time.time()
             cached = self.check_img_cache.get(cache_key)
-            if cached and now - cached["time"] < 20:
+            if cached and now - cached["time"] < 15:
                 return True, cached["uuid"], cached["token"], cached["sign"], cached["base_header"]
             return await self._check_img_solve(proxy, session_key, session)
 
@@ -576,6 +589,8 @@ class beian:
                 else:
                     async with self.get_session(proxy) as owned_session:
                         res = await request_check_image(owned_session)
+            except IcpSharedRateLimited:
+                raise
             except Exception as e:
                 logger.info(f"请求验证码时失败：{e}")
                 return False, f"请求验证码时失败：{e}", '', '', ''
@@ -631,6 +646,8 @@ class beian:
                 "base_header": base_header,
             }
             return True, p_uuid, token, sign, base_header
+        except IcpSharedRateLimited:
+            raise
         except Exception as e:
             logger.info(f"验证码处理失败：{e}")
             return False, str(e), '', '', ''
@@ -664,6 +681,14 @@ class beian:
 
         return True, ujson.loads(res)
 
+    async def _pace_auth_start(self):
+        async with self._auth_start_lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next_auth_start - now)
+            self._next_auth_start = max(now, self._next_auth_start) + 0.25
+        if delay:
+            await asyncio.sleep(delay)
+
     async def getbeian(self, name, sp, pageNum, pageSize, proxy="", session_key=""):
         info = ujson.loads(self.typj.get(sp))
         info["pageNum"] = pageNum
@@ -675,8 +700,13 @@ class beian:
 
         async def query_with_session(session, cached_auth=None):
             if use_captcha:
-                auth = cached_auth if cached_auth and cached_auth.get("mode") == "captcha" else None
+                auth = cached_auth if (cached_auth and cached_auth.get("mode") == "captcha"
+                                       and cached_auth.get("expires_at", 0) > time.time() + 5
+                                       and cached_auth.get("uses", 0) < 5) else None
                 if auth is None:
+                    if cached_auth and cached_auth.get("uses", 0) >= 5:
+                        self.check_img_cache.pop(session_key or proxy or "direct", None)
+                    await self._pace_auth_start()
                     success, p_uuid, token, sign, auth_header = await self.check_img(proxy, session_key, session)
                     if not success:
                         logger.info(f"打码失败：{p_uuid}")
@@ -687,6 +717,14 @@ class beian:
                         "token": token,
                         "sign": sign,
                         "base_header": auth_header.copy(),
+                        # A reusable TCP session must not extend the existing 20s captcha cache.
+                        "expires_at": self.check_img_cache.get(
+                            session_key or proxy or "direct", {}
+                        ).get("time", time.time()) + 20,
+                        "created_at": self.check_img_cache.get(
+                            session_key or proxy or "direct", {}
+                        ).get("time", time.time()),
+                        "uses": 0,
                     }
                 p_uuid = auth["uuid"]
                 token = auth["token"]
@@ -699,6 +737,7 @@ class beian:
                     "token": token,
                     "sign": sign,
                 })
+                auth["uses"] = auth.get("uses", 0) + 1
                 async with session.post(
                     self.queryByCondition,
                     data=body,
@@ -707,8 +746,10 @@ class beian:
                 ) as req:
                     return True, await req.text(), auth
 
-            auth = cached_auth if cached_auth and cached_auth.get("mode") == "token" else None
+            auth = cached_auth if (cached_auth and cached_auth.get("mode") == "token"
+                                   and cached_auth.get("expires_at", 0) > time.time() + 5) else None
             if auth is None:
+                await self._pace_auth_start()
                 success, token, auth_header = await self.get_token(proxy, session_key, session)
                 if not success:
                     logger.info("获取 token 失败")
@@ -718,12 +759,18 @@ class beian:
                     "token": token,
                     "sign": self.sign,
                     "base_header": auth_header.copy(),
+                    "expires_at": self._token_cache.get(
+                        session_key or proxy or "direct", (None, 0)
+                    )[1] / 1000,
+                    "created_at": time.time(),
+                    "uses": 0,
                 }
             p_uuid = ""
             token = auth["token"]
             sign = auth["sign"]
             base_header = auth["base_header"].copy()
             base_header.update({"token": token, "sign": sign})
+            auth["uses"] = auth.get("uses", 0) + 1
             async with session.post(
                 f"{self.queryByCondition}/",
                 json=info,
@@ -772,6 +819,12 @@ class beian:
                 return False, "当前访问已被创宇盾拦截"
 
             result = ujson.loads(res)
+            result["_workbench_auth"] = {
+                "mode": auth.get("mode"),
+                "age_seconds": round(time.time() - auth.get("created_at", time.time()), 3),
+                "remaining_seconds": round(auth.get("expires_at", 0) - time.time(), 3),
+                "uses": auth.get("uses", 0),
+            }
         except asyncio.CancelledError:
             # Outer HTTP timeout should not destroy a still-warming lane.
             raise
@@ -920,6 +973,8 @@ class beian:
                 return {"code": 500, "message": data}
             if data.get("code") == 500 or not success:
                 return {"code": 122, "message": "工信部服务器异常"}
+        except IcpSharedRateLimited:
+            raise
         except Exception as e:
             return {"code": 122, "message": "查询失败", "error": str(e)}
 
@@ -940,6 +995,8 @@ class beian:
             if data.get("code") == 500:
                 return {"code": 122, "message": "工信部服务器异常"}
             return data
+        except IcpSharedRateLimited:
+            raise
         except Exception as exc:
             return {"code": 122, "message": "查询失败", "error": str(exc)}
 

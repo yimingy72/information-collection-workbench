@@ -25,7 +25,7 @@ class AnonymousRiskbird:
     label = "风鸟"
     page_size = 100
 
-    def __init__(self, timeout: float = 20.0, cookie: str = "", proxy: str = "") -> None:
+    def __init__(self, timeout: float = 20.0, cookie: str = "", proxy: str | list[str] = "") -> None:
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

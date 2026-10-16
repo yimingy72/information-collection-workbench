@@ -5,14 +5,12 @@ import type {
   QrPoll,
   QrStart,
   QueryView,
+  IcpCompanies,
   Run,
   RunList,
-  ServerlessProxyDeployResult,
-  ServerlessProxyEnableResult,
   ManualProxy,
   ManualProxyTest,
-  ServerlessProxyTest,
-  ServerlessProxyValues,
+  ManualProxyImport,
   SessionProviderId,
   SettingsView,
   SubdomainApiValues,
@@ -135,6 +133,16 @@ export const collectionEventUrl = (
 export const getQuery = (runId: string) =>
   api<QueryView>(`/api/v1/queries/${runId}`)
 
+export const getIcpCompanies = (runId: string, view: string, page: number, pageSize: number) =>
+  api<IcpCompanies>(`/api/v1/collection-runs/${runId}/icp-companies?${new URLSearchParams({
+    view, limit: String(pageSize), offset: String((page - 1) * pageSize),
+  })}`)
+
+export const retryIcpCompanies = (runId: string, companyNames?: string[]) =>
+  api<Run>(`/api/v1/collection-runs/${runId}/retry-icp`, {
+    method: 'POST', body: JSON.stringify({ company_names: companyNames }),
+  })
+
 export const deleteRuns = (ids: string[]) =>
   api<{ deleted: number }>('/api/v1/collection-runs/batch-delete', {
     method: 'POST',
@@ -150,39 +158,6 @@ export const saveSubdomainApi = (values: SubdomainApiValues) =>
     body: JSON.stringify(values),
   })
 
-export const saveProxyPool = (proxyPool: 'cloud' | 'manual' | 'direct') =>
-  api<SettingsView>('/api/v1/settings/proxy-pool', {
-    method: 'PUT',
-    body: JSON.stringify({ proxy_pool: proxyPool }),
-  })
-
-export const saveServerlessProxy = (values: ServerlessProxyValues) =>
-  api<SettingsView>('/api/v1/settings/serverless-proxy', {
-    method: 'PUT',
-    body: JSON.stringify(values),
-  })
-
-export const deployServerlessProxy = (values: ServerlessProxyValues) =>
-  api<ServerlessProxyDeployResult>('/api/v1/settings/serverless-proxy/deploy', {
-    method: 'POST',
-    body: JSON.stringify(values),
-  })
-
-export const testServerlessProxy = () =>
-  api<ServerlessProxyTest>('/api/v1/settings/serverless-proxy/test', { method: 'POST' })
-
-export const enableServerlessProxy = () =>
-  api<ServerlessProxyEnableResult>('/api/v1/settings/serverless-proxy/enable', { method: 'POST' })
-
-export const disableServerlessProxy = () =>
-  api<SettingsView>('/api/v1/settings/serverless-proxy/disable', { method: 'POST' })
-
-export const deleteServerlessProxyDeployment = () =>
-  api<SettingsView>('/api/v1/settings/serverless-proxy/deployment', { method: 'DELETE' })
-
-export const deleteServerlessProxyNode = (nodeId: string) =>
-  api<SettingsView>(`/api/v1/settings/serverless-proxy/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE' })
-
 export const createManualProxy = (proxyUrl: string, enabled = true) =>
   api<ManualProxy>('/api/v1/settings/manual-proxies', {
     method: 'POST',
@@ -197,6 +172,16 @@ export const updateManualProxy = (proxyId: string, proxyUrl: string, enabled = t
 
 export const deleteManualProxy = (proxyId: string) =>
   api<{ deleted: number }>(`/api/v1/settings/manual-proxies/${proxyId}`, { method: 'DELETE' })
+
+export const importManualProxies = (content: string) =>
+  api<ManualProxyImport>('/api/v1/settings/manual-proxies/batch-import', {
+    method: 'POST', body: JSON.stringify({ content }),
+  })
+
+export const deleteManualProxies = (ids: string[]) =>
+  api<{ deleted: number }>('/api/v1/settings/manual-proxies/batch-delete', {
+    method: 'POST', body: JSON.stringify({ ids }),
+  })
 
 export const toggleManualProxy = (proxyId: string) =>
   api<ManualProxy>(`/api/v1/settings/manual-proxies/${proxyId}/toggle`, { method: 'POST' })

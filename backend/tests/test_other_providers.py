@@ -2,6 +2,8 @@ import asyncio
 import httpx
 import pytest
 
+from proxy_helpers import proxy_config
+
 from app.providers.aiqicha import AnonymousAiqicha
 from app.providers.kuaicha import AnonymousKuaicha
 from app.providers.riskbird import AnonymousRiskbird
@@ -211,7 +213,7 @@ def test_build_providers_applies_session_only_to_login_sources():
     providers = build_providers(
         ["tianyancha", "kuaicha", "riskbird"],
         {
-            "proxy_mode": "none",
+            **proxy_config(),
             "sessions": {
                 "kuaicha": {"cookie": "kc=1", "expires_at": None},
                 "riskbird": {"cookie": "rb=2", "expires_at": None},
@@ -231,12 +233,13 @@ def test_build_providers_applies_session_only_to_login_sources():
         asyncio.run(_close())
 
 
-def test_build_providers_ignore_legacy_proxy_settings_and_connect_directly():
+def test_build_providers_ignore_legacy_proxy_settings_and_use_manual_pool():
     from app.providers.registry import build_providers
 
     providers = build_providers(
         ["kuaicha"],
         {
+            **proxy_config(),
             "proxy_mode": "socks",
             "proxy_url": "127.0.0.1:7891",
             "sessions": {"kuaicha": {"cookie": "kc=1", "expires_at": None}},
@@ -257,7 +260,7 @@ def test_unauthenticated_session_providers_are_skipped():
 
     errors = login_required_errors(["tianyancha", "aiqicha", "kuaicha"], {"sessions": {}})
     assert errors == ["请先登录爱企查", "请先登录快查"]
-    providers = build_providers(["tianyancha", "aiqicha", "kuaicha"], {"sessions": {}})
+    providers = build_providers(["tianyancha", "aiqicha", "kuaicha"], {**proxy_config(), "sessions": {}})
     try:
         assert len(providers) == 1
         assert isinstance(providers[0], AnonymousTianyancha)
@@ -266,8 +269,7 @@ def test_unauthenticated_session_providers_are_skipped():
 
 
 @pytest.mark.asyncio
-async def test_aiqicha_proxy_rotates_tunnel_after_fifteen_requests(monkeypatch):
-    from app.providers.aiqicha import AIQICHA_PROXY_REQUEST_LIMIT
+async def test_aiqicha_proxy_keeps_connections_after_fifteen_requests(monkeypatch):
 
     provider = AnonymousAiqicha(proxy="http://proxy.test:19080")
     await provider.client.aclose()
@@ -292,16 +294,16 @@ async def test_aiqicha_proxy_rotates_tunnel_after_fifteen_requests(monkeypatch):
     monkeypatch.setattr(provider, "_make_client", make_client)
     provider.client = make_client()
 
-    for _ in range(AIQICHA_PROXY_REQUEST_LIMIT + 1):
+    for _ in range(16):
         await provider._get("https://aiqicha.baidu.com/test")
 
-    assert generations == [1] * AIQICHA_PROXY_REQUEST_LIMIT + [2]
-    assert clients[0].is_closed is True
-    assert clients[1].is_closed is False
+    assert generations == [1] * 16
+    assert len(clients) == 1
+    assert clients[0].is_closed is False
     await provider.close()
 
 
-def test_build_providers_routes_aiqicha_through_active_seamoon():
+def test_build_providers_routes_aiqicha_through_manual_pool():
     from app.providers.registry import build_providers
     from app.settings import settings
 
@@ -309,15 +311,12 @@ def test_build_providers_routes_aiqicha_through_active_seamoon():
         ["aiqicha"],
         {
             "sessions": {"aiqicha": {"cookie": "aqc=1", "expires_at": None}},
-            "serverless_proxy": {
-                "enabled": True,
-                "endpoint": "https://example.test",
-            },
+            **proxy_config(),
         },
     )
     try:
         assert len(providers) == 1
-        assert providers[0]._proxy == settings.serverless_proxy_url
+        assert providers[0]._proxy == "http://proxy0.test:8080"
         assert providers[0].client.headers.get("cookie") == "aqc=1"
     finally:
         asyncio.run(providers[0].close())

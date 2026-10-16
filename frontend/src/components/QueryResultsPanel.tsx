@@ -4,8 +4,9 @@ import type { TableProps } from 'antd'
 import { SourceTag } from './SourceTag'
 import { formatPercent, sourceTags } from '../formatters'
 import { TableFrame } from './TableFrame'
+import { IcpCompaniesPanel } from './IcpCompaniesPanel'
 import { usePagedData } from '../pagination'
-import type { IcpRow, InvestmentRow, QueryView } from '../types'
+import type { IcpRow, InvestmentRow, QueryView, Run } from '../types'
 
 const Sources = memo(function Sources({ value }: { value: string }) {
   return (
@@ -60,11 +61,13 @@ const icpRowKey = (row: IcpRow) =>
 function QueryResultsPanelView({
   query,
   loading = false,
+  onRetryCreated,
 }: {
   query: QueryView
   loading?: boolean
+  onRetryCreated?: (run: Run) => void
 }) {
-  const [view, setView] = useState<'invest' | 'icp'>('invest')
+  const [view, setView] = useState<'invest' | 'icp' | 'companies'>('invest')
   const running = query.run.status === 'queued' || query.run.status === 'running'
   const investments = query.investments ?? []
   const icpRecords = query.icp_records ?? []
@@ -82,10 +85,12 @@ function QueryResultsPanelView({
         options={[
           { label: `对外投资 ${investments.length}`, value: 'invest' },
           { label: `ICP备案 ${icpRecords.length}`, value: 'icp' },
+          { label: '未查到的主体', value: 'companies' },
         ]}
         value={view}
-        onChange={(value) => setView(value as 'invest' | 'icp')}
+        onChange={(value) => setView(value as 'invest' | 'icp' | 'companies')}
       />
+      {view === 'companies' ? <IcpCompaniesPanel key={query.run.id} run={query.run} onRetryCreated={onRetryCreated} /> : (
       <TableFrame pagination={view === 'icp' ? icpPage.pagination : investPage.pagination}>
         {view === 'icp' ? (
           <Table
@@ -127,6 +132,7 @@ function QueryResultsPanelView({
           />
         )}
       </TableFrame>
+      )}
     </Flex>
   )
 }
@@ -135,6 +141,7 @@ export const QueryResultsPanel = memo(
   QueryResultsPanelView,
   (previous, next) =>
     previous.loading === next.loading
+    && previous.onRetryCreated === next.onRetryCreated
     && previous.query.run.id === next.query.run.id
     && previous.query.run.status === next.query.run.status
     && previous.query.investments === next.query.investments

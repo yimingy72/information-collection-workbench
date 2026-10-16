@@ -111,6 +111,112 @@ class Repository:
             run_id,
         )
 
+    async def register_icp_companies(self, run_id: UUID, names: list[str]) -> None:
+        await self.pool.execute(
+            """INSERT INTO icp_company_queries(run_id,company_name)
+               SELECT $1,unnest($2::text[]) ON CONFLICT DO NOTHING""", run_id, names,
+        )
+
+    async def update_icp_company(
+        self, run_id: UUID, name: str, status: str, *, record_count: int | None = None,
+        reported_total: int | None = None, attempts: int = 0, page_requests: int = 0,
+        reason: str = '', from_cache: bool = False,
+    ) -> None:
+        await self.pool.execute(
+            """INSERT INTO icp_company_queries
+                   (run_id,company_name,status,record_count,reported_total,attempts,page_requests,reason,from_cache)
+               VALUES($1,$2,$3,COALESCE($4,0),$5,$6,$7,$8,$9)
+               ON CONFLICT(run_id,company_name) DO UPDATE SET
+                   status=EXCLUDED.status,record_count=COALESCE($4,icp_company_queries.record_count),
+                   reported_total=COALESCE($5,icp_company_queries.reported_total),
+                   attempts=icp_company_queries.attempts+$6,
+                   page_requests=icp_company_queries.page_requests+$7,
+                   reason=$8,from_cache=$9,updated_at=clock_timestamp()""",
+            run_id,name,status,record_count,reported_total,attempts,page_requests,reason,from_cache,
+        )
+
+    async def icp_companies(self, run_id: UUID, view: str, limit: int, offset: int) -> dict:
+        names = await self.entity_names_for_run(run_id)
+        await self.pool.execute(
+            """INSERT INTO icp_company_queries(run_id,company_name,status)
+               SELECT $1,unnest($2::text[]),'unknown' ON CONFLICT DO NOTHING""",run_id,names,
+        )
+        async with self.pool.acquire() as connection:
+            async with connection.transaction(isolation='repeatable_read', readonly=True):
+                counts = await connection.fetchrow(
+                    """SELECT count(*) all_count,
+                              count(*) FILTER(WHERE status<>'complete') pending_count,
+                              count(*) FILTER(WHERE status='complete' AND record_count=0) empty_count,
+                              count(*) FILTER(WHERE status='complete' AND record_count>0) found_count
+                         FROM icp_company_queries WHERE run_id=$1""", run_id,
+                )
+                rows = await connection.fetch(
+                    """SELECT * FROM icp_company_queries WHERE run_id=$1 AND
+                         ($2='all' OR ($2='pending' AND status<>'complete')
+                           OR ($2='empty' AND status='complete' AND record_count=0)
+                           OR ($2='missing' AND (status<>'complete' OR record_count=0)))
+                         ORDER BY company_name LIMIT $3 OFFSET $4""", run_id,view,limit,offset,
+                )
+        values = dict(counts)
+        total = (values['all_count'] if view=='all' else values['pending_count'] if view=='pending'
+                 else values['empty_count'] if view=='empty' else values['pending_count']+values['empty_count'])
+        return {'items':[dict(row) for row in rows], 'total':total, 'counts':values}
+
+    async def create_icp_retry(self, run_id: UUID, names: list[str] | None = None) -> UUID:
+        async with self.pool.acquire() as connection:
+            async with connection.transaction():
+                original = await connection.fetchrow('SELECT * FROM collection_runs WHERE id=$1 FOR UPDATE',run_id)
+                if original is None:
+                    raise ValueError('任务不存在')
+                if original['status'] in ('queued','running'):
+                    raise ValueError('请等待本轮查询结束后再补查')
+                available = await connection.fetch(
+                    "SELECT company_name,status,record_count FROM icp_company_queries WHERE run_id=$1",run_id,
+                )
+                allowed = {row['company_name'] for row in available}
+                selected = list(dict.fromkeys(names)) if names is not None else [
+                    row['company_name'] for row in available if row['status']!='complete' or row['record_count']==0
+                ]
+                if not selected or not set(selected).issubset(allowed):
+                    raise ValueError('请选择本任务中需要重新查询的主体')
+                active = await connection.fetchrow(
+                    "SELECT id,icp_retry_names FROM collection_runs WHERE icp_retry_of=$1 AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1",run_id,
+                )
+                if active:
+                    if set(active['icp_retry_names']) == set(selected):
+                        return active['id']
+                    raise ValueError('已有备案补查任务进行中，请等待完成后再选择其它主体')
+                child = await connection.fetchval(
+                    """INSERT INTO collection_runs
+                        (kind,keyword,provider,providers,depth,holding_percent,include_branches,fields,request,icp_retry_of,icp_retry_names)
+                       SELECT kind,keyword,provider,providers,depth,holding_percent,include_branches,fields,request,id,$2
+                         FROM collection_runs WHERE id=$1 RETURNING id""",run_id,selected,
+                )
+                await connection.execute(
+                    """INSERT INTO relationships
+                         (run_id,parent_entity_id,child_entity_id,relation_type,holding_percent,depth,reference,source_url,captured_at,raw_payload)
+                       SELECT $2,parent_entity_id,child_entity_id,relation_type,holding_percent,depth,reference,source_url,captured_at,raw_payload
+                         FROM relationships WHERE run_id=$1""",run_id,child,
+                )
+                await connection.execute(
+                    """INSERT INTO icp_company_queries
+                        (run_id,company_name,status,record_count,reported_total,attempts,page_requests,from_cache,reason)
+                       SELECT $2,company_name,CASE WHEN company_name=ANY($3) THEN 'pending' ELSE status END,
+                              CASE WHEN company_name=ANY($3) THEN 0 ELSE record_count END,
+                              CASE WHEN company_name=ANY($3) THEN NULL ELSE reported_total END,
+                              0,0,from_cache,CASE WHEN company_name=ANY($3) THEN '' ELSE reason END
+                         FROM icp_company_queries WHERE run_id=$1""",run_id,child,selected,
+                )
+                await connection.execute(
+                    """INSERT INTO results(run_id,entity_id,category,payload,source_url,captured_at,raw_payload)
+                       SELECT $2,r.entity_id,r.category,r.payload,r.source_url,r.captured_at,r.raw_payload
+                         FROM results r JOIN entities e ON e.id=r.entity_id
+                        WHERE r.run_id=$1 AND (r.category<>'icp' OR NOT
+                          COALESCE(r.payload->>'requested_company_name',r.payload->>'unit_name',e.name)=ANY($3))
+                       ON CONFLICT DO NOTHING""",run_id,child,selected,
+                )
+                return child
+
     async def list_runs(
         self, limit: int, offset: int, keyword: str = "", status: str = ""
     ) -> tuple[list[asyncpg.Record], int]:
@@ -293,8 +399,17 @@ class Repository:
         if lease_id is not None and result == "UPDATE 0":
             raise LeaseLost(str(run_id))
 
+        await self.close_icp_companies(run_id)
+
+    async def close_icp_companies(self, run_id: UUID) -> None:
+        await self.pool.execute(
+            """UPDATE icp_company_queries SET status=CASE WHEN page_requests>0 THEN 'incomplete' ELSE 'pending' END,
+                       reason=COALESCE(NULLIF(reason,''),'本轮未完成，可重新查询'),updated_at=clock_timestamp()
+                 WHERE run_id=$1 AND status IN ('pending','running')""",run_id,
+        )
+
     async def cancel_run(self, run_id: UUID) -> asyncpg.Record | None:
-        return await self.pool.fetchrow(
+        row = await self.pool.fetchrow(
             """
             UPDATE collection_runs
                SET status='cancelled', error='用户主动停止查询', finished_at=now(),
@@ -304,6 +419,9 @@ class Repository:
             """,
             run_id,
         )
+        if row is not None:
+            await self.close_icp_companies(run_id)
+        return row
 
     async def has_results(self, run_id: UUID) -> bool:
         return bool(
@@ -1079,19 +1197,14 @@ class Repository:
 
     async def get_runtime_config(self) -> dict[str, Any]:
         sessions = await self.pool.fetch("SELECT provider, cookie, expires_at, updated_at FROM provider_sessions")
-        serverless_proxy = await self.pool.fetchrow(
-            "SELECT * FROM serverless_proxy_settings WHERE id=1"
-        )
         manual_proxies = await self.pool.fetch("SELECT * FROM manual_proxy_nodes ORDER BY created_at, id")
         subdomain_api = await self.pool.fetchrow(
             "SELECT * FROM subdomain_api_settings WHERE id=1"
         )
-        serverless = dict(serverless_proxy) if serverless_proxy else {}
         return {
             "sessions": {row["provider"]: dict(row) for row in sessions},
-            "serverless_proxy": serverless,
             "manual_proxies": [dict(row) for row in manual_proxies],
-            "proxy_pool": str(serverless.get("proxy_pool") or "cloud"),
+            "proxy_pool": "manual",
             "subdomain_api": dict(subdomain_api) if subdomain_api else {},
         }
 
@@ -1193,6 +1306,27 @@ class Repository:
             proxy_id,
         )
 
+    async def import_manual_proxies(self, values: list[dict[str, Any]], enabled: bool) -> int:
+        if not values:
+            return 0
+        inserted = await self.pool.fetch(
+            """INSERT INTO manual_proxy_nodes
+                 (scheme,host,port,username,password,enabled,status,updated_at)
+               SELECT scheme,host,port,username,password,$2,
+                      CASE WHEN $2 THEN 'configured' ELSE 'disabled' END,clock_timestamp()
+                 FROM jsonb_to_recordset($1::jsonb) AS p(
+                   scheme TEXT,host TEXT,port INTEGER,username TEXT,password TEXT)
+               ON CONFLICT (scheme,host,port,username) DO NOTHING RETURNING id""",
+            json.dumps(values), enabled,
+        )
+        return len(inserted)
+
+    async def delete_manual_proxies(self, proxy_ids: list[UUID]) -> int:
+        result = await self.pool.execute(
+            "DELETE FROM manual_proxy_nodes WHERE id=ANY($1::uuid[])", proxy_ids,
+        )
+        return int(result.split()[-1])
+
     async def create_manual_proxy(
         self,
         *,
@@ -1232,8 +1366,15 @@ class Repository:
                    port=$4,
                    username=$5,
                    password=COALESCE($6, password),
+                   egress_ip=CASE WHEN scheme=$2 AND host=$3 AND port=$4 AND username=$5
+                                      AND ($6 IS NULL OR password=$6) THEN egress_ip ELSE NULL END,
+                   egress_checked_at=CASE WHEN scheme=$2 AND host=$3 AND port=$4 AND username=$5
+                                      AND ($6 IS NULL OR password=$6) THEN egress_checked_at ELSE NULL END,
                    enabled=$7,
-                   status=CASE WHEN $7 THEN CASE WHEN status='ready' THEN status ELSE 'configured' END ELSE 'disabled' END,
+                   status=CASE WHEN NOT $7 THEN 'disabled'
+                               WHEN status='ready' AND scheme=$2 AND host=$3 AND port=$4
+                                    AND username=$5 AND ($6 IS NULL OR password=$6) THEN 'ready'
+                               ELSE 'configured' END,
                    last_error=CASE WHEN $7 THEN '' ELSE last_error END,
                    updated_at=now()
              WHERE id=$1
@@ -1254,6 +1395,8 @@ class Repository:
         latency_ms: int | None = None,
         error: str = "",
         enabled: bool | None = None,
+        egress_ip: str | None = None,
+        expected_updated_at: Any = None,
     ) -> asyncpg.Record | None:
         return await self.pool.fetchrow(
             """
@@ -1262,13 +1405,15 @@ class Repository:
                    latency_ms=$3,
                    last_error=$4,
                    enabled=COALESCE($5, enabled),
-                   failure_count=CASE WHEN $2='ready' THEN 0 ELSE failure_count + 1 END,
+                   egress_ip=$6::inet,
+                   egress_checked_at=CASE WHEN $2='ready' AND $6::inet IS NOT NULL THEN clock_timestamp() ELSE NULL END,
+                   failure_count=CASE WHEN $2='ready' THEN 0 WHEN $2='error' THEN failure_count + 1 ELSE failure_count END,
                    last_tested_at=now(),
                    updated_at=now()
-             WHERE id=$1
+             WHERE id=$1 AND ($7::timestamptz IS NULL OR updated_at=$7)
             RETURNING *
             """,
-            proxy_id, status, latency_ms, error, enabled,
+            proxy_id, status, latency_ms, error, enabled, egress_ip, expected_updated_at,
         )
 
     async def update_subdomain_api_settings(
