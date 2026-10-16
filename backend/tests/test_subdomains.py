@@ -833,6 +833,83 @@ async def test_multiple_roots_are_processed_with_a_bounded_pool(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_wildcard_dns_failure_is_isolated_to_one_root(monkeypatch):
+    import asyncio
+
+    roots = ["broken.example", *[f"healthy{i}.example" for i in range(7)]]
+    checked = set()
+
+    async def wildcard(root):
+        checked.add(root)
+        if root == "broken.example":
+            raise subdomains.DNSLookupError(f"of-random.{root} DNS 暂时失败")
+        await asyncio.sleep(0)
+        return set()
+
+    async def resolve(host):
+        return ResolvedHost(host, ["93.184.216.34"])
+
+    monkeypatch.setattr(subdomains, "COMMON_PREFIXES", ("www",))
+    monkeypatch.setattr(subdomains, "_wildcard_ips", wildcard)
+    monkeypatch.setattr(subdomains, "resolve_hostname", resolve)
+    repo = FakeRepo()
+    warnings = await asyncio.wait_for(subdomains.collect_subdomains(
+        repo, uuid4(), roots,
+        {"passive": False, "brute_force": True, "http_probe": False}, lease_id=uuid4(),
+    ), 2)
+
+    assert checked == set(roots)
+    assert {row["hostname"] for _, row in repo.results} == {f"www.{root}" for root in roots[1:]}
+    assert len(warnings) == 1 and "[结果不完整]" in warnings[0] and "broken.example" in warnings[0]
+    assert repo.progress[-1][0][1:3] == (len(roots), len(roots))
+
+
+@pytest.mark.asyncio
+async def test_cancelled_roots_are_not_counted_as_processed(monkeypatch):
+    import asyncio
+
+    entered = asyncio.Event()
+
+    async def wildcard(root):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(subdomains, "ROOT_CONCURRENCY", 1)
+    monkeypatch.setattr(subdomains, "_wildcard_ips", wildcard)
+    repo = FakeRepo()
+    task = asyncio.create_task(subdomains.collect_subdomains(
+        repo, uuid4(), ["one.example", "two.example", "three.example"],
+        {"passive": False, "brute_force": True, "http_probe": False}, lease_id=uuid4(),
+    ))
+    await asyncio.wait_for(entered.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert repo.progress and all(args[1] == 0 for args, _ in repo.progress)
+
+
+@pytest.mark.asyncio
+async def test_storage_failure_is_not_downgraded_to_a_dns_warning(monkeypatch):
+    import asyncio
+
+    async def resolve(host):
+        return ResolvedHost(host, ["93.184.216.34"])
+
+    class BrokenRepo(FakeRepo):
+        async def add_subdomain_results(self, run_id, rows):
+            raise RuntimeError("database write failed")
+
+    monkeypatch.setattr(subdomains, "COMMON_PREFIXES", ("www",))
+    monkeypatch.setattr(subdomains, "_wildcard_ips", lambda root: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(subdomains, "resolve_hostname", resolve)
+    with pytest.raises(RuntimeError, match="database write failed"):
+        await asyncio.wait_for(subdomains.collect_subdomains(
+            BrokenRepo(), uuid4(), ["one.example"],
+            {"passive": False, "brute_force": True, "http_probe": False}, lease_id=uuid4(),
+        ), 2)
+
+
+@pytest.mark.asyncio
 async def test_certspotter_resolves_relative_next_link():
     import asyncio
 

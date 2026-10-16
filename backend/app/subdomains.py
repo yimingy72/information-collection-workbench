@@ -1424,12 +1424,12 @@ async def collect_subdomains(
 
         async def process_root_safely(root: str) -> list[str]:
             try:
-                return await process_root(root)
-            except (asyncio.CancelledError, LeaseLost):
-                raise
-            finally:
-                await increment_processed()
-                await report_progress("collecting", force=True)
+                root_warnings = await process_root(root)
+            except DNSLookupError as exc:
+                root_warnings = [f"[结果不完整] {root}：DNS 预检未完成，已暂停该主域名；{exc}"]
+            await increment_processed()
+            await report_progress("collecting", force=True)
+            return root_warnings
 
         async def collect_roots() -> None:
             root_warnings = await gather_cancel_on_error(
