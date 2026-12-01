@@ -91,13 +91,32 @@ async def execute_with_budget(request, proxy, session_key, operation):
                 exc.delay = await rate_limited(exc.delay)
             raise
         auth = result.pop("_workbench_auth", None)
+        elapsed_seconds = round(time.time() - started_at, 3)
+        page_kind = (auth or {}).get("page_kind")
+        if not page_kind and auth is not None:
+            page_kind = "cold" if auth.get("renewed") or auth.get("uses", 0) <= 1 else "warm"
         logger.info("icp_page_result=%s", json.dumps({
             "node": str(proxy_id), "started_at": started_at,
-            "elapsed_seconds": round(time.time() - started_at, 3),
+            "elapsed_seconds": elapsed_seconds,
+            "page_kind": page_kind,
             "code": result.get("code"), "auth": auth,
             "company": getattr(request, "query", {}).get("search"),
             "page": getattr(request, "query", {}).get("pageNum"),
         }, ensure_ascii=False))
+        diagnostics = None
+        if auth is not None:
+            # Safe diagnostics only (no cookie / token / proxy secrets) for task UI / logs.
+            diagnostics = {
+                "page_kind": page_kind,
+                "auth_mode": auth.get("mode"),
+                "auth_age_seconds": auth.get("age_seconds"),
+                "auth_remaining_seconds": auth.get("remaining_seconds"),
+                "auth_uses": auth.get("uses"),
+                "auth_renewed": bool(auth.get("renewed")),
+                "elapsed_seconds": elapsed_seconds,
+                "timings_ms": auth.get("timings_ms"),
+            }
+            result["diagnostics"] = diagnostics
         if result.get("code") in (0, 200):
             await request.app["icp_budget_pool"].execute(
                 "UPDATE icp_egress_budgets SET consecutive_failures=0,rate_limit_strikes=0,pace_seconds=0 WHERE budget_key=$1", scope,
@@ -105,8 +124,11 @@ async def execute_with_budget(request, proxy, session_key, operation):
         delay = rate_limit_delay(result)
         if delay is not None:
             delay = await rate_limited(delay, result)
-            return {"code": 429, "message": "HTTP 429：ICP 共享冷却中", "retry_after": delay,
-                    "upstream_rate_limited": True}
+            limited = {"code": 429, "message": "HTTP 429：ICP 共享冷却中", "retry_after": delay,
+                       "upstream_rate_limited": True}
+            if diagnostics is not None:
+                limited["diagnostics"] = diagnostics
+            return limited
         if "创宇盾" in str(result.get("message") or result.get("msg") or ""):
             failures = await request.app["icp_budget_pool"].fetchval(
                 """UPDATE icp_egress_budgets

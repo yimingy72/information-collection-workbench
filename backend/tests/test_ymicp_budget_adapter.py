@@ -203,10 +203,17 @@ async def test_rate_limit_diagnostics_keep_original_reason_without_proxy_credent
     req, _ = request()
     async def limited():
         return {'code': 429, 'msg': '请求频繁 socks5://user:secret@first.test:8080',
-                '_workbench_auth': {'mode': 'captcha', 'age_seconds': 7, 'uses': 5}}
+                '_workbench_auth': {
+                    'mode': 'captcha', 'age_seconds': 7, 'uses': 5,
+                    'page_kind': 'warm', 'renewed': False,
+                    'timings_ms': {'auth_ms': 0, 'query_ms': 1200, 'total_ms': 1200},
+                }}
     with caplog.at_level(logging.INFO):
         result = await adapter.execute_with_budget(req, 'http://first.test:8080', 'lane', limited)
     assert '_workbench_auth' not in result
+    assert result['diagnostics']['page_kind'] == 'warm'
+    assert result['diagnostics']['auth_uses'] == 5
+    assert result['diagnostics']['auth_age_seconds'] == 7
     detail = next(json.loads(record.message.split('=', 1)[1]) for record in caplog.records
                   if record.message.startswith('icp_rate_limit_detail='))
     assert detail['origin'] == 'business' and detail['upstream_code'] == 429
@@ -215,6 +222,7 @@ async def test_rate_limit_diagnostics_keep_original_reason_without_proxy_credent
     page = next(json.loads(record.message.split('=', 1)[1]) for record in caplog.records
                 if record.message.startswith('icp_page_result='))
     assert page['auth']['uses'] == 5 and page['auth']['age_seconds'] == 7
+    assert page['page_kind'] == 'warm'
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Single-query routes accepting only authenticated backend proxy routes."""
 import asyncio
+import hashlib
 import os
 import re
 from urllib.parse import urlsplit
@@ -21,8 +22,11 @@ SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 # Cold proxy sessions need JSL + captcha + query; 48s still 504ed the first
 # handshake and forced every lane into a timeout/retry storm.
 QUERY_HARD_TIMEOUT_SECONDS = float(os.getenv("YMICP_QUERY_HARD_TIMEOUT_SECONDS", "88"))
+WARMUP_HARD_TIMEOUT_SECONDS = float(os.getenv("YMICP_WARMUP_HARD_TIMEOUT_SECONDS", "60"))
 _INFLIGHT_QUERIES: dict[tuple[str, str, str, str, int], asyncio.Task] = {}
 _INFLIGHT_LOCK = asyncio.Lock()
+_INFLIGHT_WARMUPS: dict[tuple[str, str], asyncio.Task] = {}
+_INFLIGHT_WARMUP_LOCK = asyncio.Lock()
 
 
 def _valid_proxy_url(value: str) -> bool:
@@ -36,6 +40,109 @@ def _valid_proxy_url(value: str) -> bool:
                 and parsed.path in {"", "/"} and not parsed.query and not parsed.fragment)
     except ValueError:
         return False
+
+
+def _beian_client(request):
+    web_handler = request.app.get("appth", {}).get("web")
+    client = getattr(web_handler, "__self__", None)
+    if client is None or not hasattr(client, "warmup_session"):
+        raise RuntimeError("YMICP 预热客户端不可用")
+    return client
+
+
+def _default_warmup_session_key(proxy: str) -> str:
+    route_key = hashlib.sha256(proxy.encode()).hexdigest()[:24]
+    return f"pool_{route_key}_0"
+
+
+@jsondump
+@routes.view(r"/internal/warmup")
+async def warmup_proxy(request):
+    """Pre-solve JSL + captcha for a ready proxy into the existing session pool.
+
+    Respects SharedIcpLimiter page + HTTP budgets when upstream work is needed.
+    Already-warm sessions return immediately without claiming a page lease.
+    """
+    if request.method != "POST":
+        return wj({"code": 101, "msg": "预热仅支持 POST"})
+
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+
+    proxy = (
+        request.headers.get("X-Workbench-Proxy-Url")
+        or data.get("proxy_url")
+        or data.get("proxy")
+        or ""
+    ).strip()
+    session_key = str(data.get("session_key") or data.get("sessionKey") or "").strip()
+    if not session_key:
+        session_key = _default_warmup_session_key(proxy) if proxy else ""
+
+    if not proxy or not _valid_proxy_url(proxy):
+        return wj({"code": 101, "msg": "必须指定有效的 HTTP / SOCKS5 代理"})
+    if not PROXY_CONTROL_TOKEN or request.headers.get("X-Workbench-Proxy-Token", "") != PROXY_CONTROL_TOKEN:
+        return wj({"code": 101, "msg": "不允许的代理请求"})
+    if not session_key or not SESSION_KEY_RE.fullmatch(session_key):
+        return wj({"code": 101, "msg": "分页会话标识无效"})
+
+    try:
+        client = _beian_client(request)
+    except RuntimeError as exc:
+        return wj({"code": 503, "message": str(exc)})
+
+    async def run_warmup():
+        async def operation():
+            # Warm reuse returns inside the page lease without upstream HTTP when
+            # auth is still within the renew lead; otherwise JSL/captcha runs
+            # under the same SharedIcpLimiter / HTTP budget as live queries.
+            return await client.warmup_session(proxy=proxy, session_key=session_key)
+
+        try:
+            async with asyncio.timeout(max(0.1, WARMUP_HARD_TIMEOUT_SECONDS)):
+                return await execute_with_budget(request, proxy, session_key, operation)
+        except IcpSharedRateLimited as exc:
+            return {
+                "code": 429,
+                "message": str(exc),
+                "retry_after": exc.delay,
+                "upstream_rate_limited": exc.upstream,
+            }
+        except IcpProxyCooling as exc:
+            return {
+                "code": 503,
+                "proxy_cooling": True,
+                "retry_after": exc.delay,
+                "message": str(exc),
+            }
+        except TimeoutError:
+            return {"code": 504, "message": "ICP 入口预热超时"}
+        except Exception:
+            logger.exception("ICP 入口预热失败")
+            return {"code": 503, "message": "代理配置或共享限流不可用，请检查代理和数据库"}
+
+    inflight_key = (proxy, session_key)
+    async with _INFLIGHT_WARMUP_LOCK:
+        task = _INFLIGHT_WARMUPS.get(inflight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(run_warmup())
+            _INFLIGHT_WARMUPS[inflight_key] = task
+    try:
+        result = await asyncio.wait_for(
+            asyncio.shield(task), timeout=max(0.1, WARMUP_HARD_TIMEOUT_SECONDS)
+        )
+    except TimeoutError:
+        return wj({"code": 504, "message": "ICP 入口预热超时"})
+    finally:
+        async with _INFLIGHT_WARMUP_LOCK:
+            current = _INFLIGHT_WARMUPS.get(inflight_key)
+            if current is task and task.done():
+                _INFLIGHT_WARMUPS.pop(inflight_key, None)
+    return wj(result)
 
 
 @jsondump
@@ -172,11 +279,12 @@ def setup_query_routes(app):
     app.on_startup.append(start_budget)
 
     async def cleanup(application):
-        tasks = list(_INFLIGHT_QUERIES.values())
+        tasks = list(_INFLIGHT_QUERIES.values()) + list(_INFLIGHT_WARMUPS.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         _INFLIGHT_QUERIES.clear()
+        _INFLIGHT_WARMUPS.clear()
         await close_budget(application)
 
     app.on_cleanup.append(cleanup)

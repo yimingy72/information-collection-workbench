@@ -496,7 +496,8 @@ async def test_icp_pool_page_sets_timeout_and_omits_proxy_parameter():
         Client(), "测试企业", 2, 0.5, session_key="same-company"
     )
 
-    assert result == {"rows": [], "pages": 1, "total": None}
+    assert result["rows"] == [] and result["pages"] == 1 and result["total"] is None
+    assert result["diagnostics"]["page_kind"] in {"cold", "warm"}
     assert calls[0][1]["params"] == {
         "search": "测试企业",
         "pageNum": 2,
