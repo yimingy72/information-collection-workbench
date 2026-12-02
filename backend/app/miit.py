@@ -75,6 +75,10 @@ ICP_COMPANY_TIMEOUT_SECONDS = 80
 ICP_COMPANY_MAX_ATTEMPTS = max(1, settings.icp_company_max_attempts)
 ICP_COMPANY_RETRY_BACKOFF_SECONDS = max(0.0, settings.icp_company_retry_backoff_seconds)
 ICP_RATE_LIMIT_MAX_PAUSES = 2
+# Bounded re-entry for enterprises that only met the run-wide cooldown.
+# Without this a 429 wave permanently dropped every queued enterprise that
+# happened to be between two awaits when the cooldown was armed.
+ICP_COOLDOWN_MAX_REQUEUES = max(0, int(settings.icp_cooldown_max_requeues))
 # Five queries share one warm YMICP session (one egress IP) by default;
 # settings.icp_proxy_request_limit controls the per-lane burst. Rebuild only
 # happens after a WAF/transport failure.
@@ -297,6 +301,20 @@ class CompanyFailure:
     elapsed_seconds: float
     company_attempts: int = 1
     retryable: bool = True
+
+
+@dataclass(frozen=True)
+class CooldownDeferral:
+    """An enterprise pushed back into the queue by the shared ICP cooldown.
+
+    No page was requested, so this is not a result failure: the lane hit the
+    run-wide 429 cooldown (usually set by another lane a moment earlier) in the
+    window between ``_record_company('running')`` and the first page request.
+    """
+
+    name: str
+    error: str
+    requeues: int = 1
 
 
 def _clean(value: Any) -> str:
@@ -868,13 +886,31 @@ async def _collect_icp_from_queue(
     pause_until = 0.0
     pause_exhausted = False
 
-    async def collect_company_once(name: str, client: httpx.AsyncClient) -> CompanyFailure | None:
+    async def collect_company_once(
+        name: str, client: httpx.AsyncClient, *, requeues: int = 0,
+    ) -> CompanyFailure | CooldownDeferral | None:
         nonlocal pause_count, pause_until, pause_exhausted
         started = asyncio.get_running_loop().time()
+
+        def cooling_hold(reason: str) -> CompanyFailure | CooldownDeferral:
+            """Hand the enterprise back instead of killing it on a throttle."""
+            if requeues >= ICP_COOLDOWN_MAX_REQUEUES:
+                return _failure(
+                    name, started, 0,
+                    f"全局冷却重试 {ICP_COOLDOWN_MAX_REQUEUES} 次后仍失败：{reason}",
+                    retryable=False,
+                )
+            return CooldownDeferral(name=name, error=reason, requeues=requeues + 1)
+
         if pause_exhausted:
-            return _failure(name, started, 0, f"HTTP 429：共享冷却恢复已达到 {ICP_RATE_LIMIT_MAX_PAUSES} 次上限", retryable=False)
+            return cooling_hold(
+                f"HTTP 429：共享冷却恢复已达到 {ICP_RATE_LIMIT_MAX_PAUSES} 次上限"
+            )
         if _icp_cooldowns.get(asyncio.get_running_loop(), 0.0) > started:
-            return _failure(name, started, 0, str(IcpRateLimited()), retryable=False)
+            # The lane already waited out the cooldown it saw in worker(), but
+            # another lane armed a new one while this enterprise was being
+            # marked running. That is not this enterprise's fault.
+            return cooling_hold(str(IcpRateLimited()))
         budget_started: float | None = None
         attempted_pages = 0
         expected_total: int | None = None
@@ -1167,6 +1203,7 @@ async def _collect_icp_from_queue(
             # independent request windows let the remaining nodes continue.
             last_failures: dict[str, CompanyFailure] = {}
             attempt_counts: dict[str, int] = {}
+            cooldown_requeues: dict[str, int] = {}
             attempted_pages: dict[str, int] = {}
             elapsed_seconds: dict[str, float] = {}
             live_names: list[str] = []
@@ -1199,7 +1236,25 @@ async def _collect_icp_from_queue(
                                 break
                             await asyncio.sleep(remaining)
                         await _record_company(repo, run_id, name, 'running', attempts=1)
-                        outcome = await collect_company_once(name, client)
+                        outcome = await collect_company_once(
+                            name, client, requeues=cooldown_requeues.get(name, 0)
+                        )
+                        if isinstance(outcome, CooldownDeferral):
+                            # Global throttle: put the enterprise back in the
+                            # queue (it may be picked up by another lane) and
+                            # stay pending. Bounded by ICP_COOLDOWN_MAX_REQUEUES
+                            # so a broken cooldown cannot loop forever.
+                            cooldown_requeues[name] = outcome.requeues
+                            log.warning("icp_cooldown_requeue=%s", json.dumps({
+                                "run_id": str(run_id), "name": name,
+                                "requeues": outcome.requeues,
+                            }, ensure_ascii=False))
+                            await _record_company(
+                                repo, run_id, name, 'pending',
+                                reason=redact_proxy_error(ValueError(outcome.error)),
+                            )
+                            await queue.put(name)
+                            continue
                         attempt_counts[name] = attempt_counts.get(name, 0) + 1
                         if outcome is None:
                             last_failures.pop(name, None)
@@ -1265,6 +1320,8 @@ async def _collect_icp_from_queue(
                 detail = last_failure.error
                 if retries:
                     detail = f"{detail}（企业级自动重试 {retries} 次后仍失败）"
+                if cooldown_requeues.get(name):
+                    detail = f"{detail}（因全局冷却重新入队 {cooldown_requeues[name]} 次）"
                 failed.append(
                     CompanyFailure(
                         name=name,

@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     icp_batch_pause_seconds: float = Field(default=8.0, ge=0.5, le=120.0)
     icp_company_max_attempts: int = 2
     icp_company_retry_backoff_seconds: float = 0.5
+    # A global (shared) ICP cooldown is a throttle, not an enterprise failure.
+    # One enterprise may be pushed back into the queue this many times before
+    # the deferred attempt is reported as a real failure.
+    icp_cooldown_max_requeues: int = Field(default=3, ge=0, le=10)
     icp_cache_enabled: bool = True
     icp_cache_ttl_hours: int = 24
     icp_zero_cache_ttl_hours: int = 6
