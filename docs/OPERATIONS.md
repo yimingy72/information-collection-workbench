@@ -158,7 +158,8 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `TIANYANCHA_MAX_PAGES` | 50（1～500） | 单次投资穿透的绝对分页上限；到顶按“结果不完整”报错，不静默截断 |
 | `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；按 50 次预留余量，超预算主动等待 |
 | `TIANYANCHA_INVEST_QUOTA_RETRIES` | 3（1～10） | 单出口 302004 后，每个投资页额外换出口重试的次数；被冷却的出口不会复用，只有全部出口冷却才报“所有出口投资配额均已用尽，N 秒后重试” |
-| 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 enabled 且 ready 的行数；每个独立出口增加容量 |
+| 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 `enabled` 且 `status <> 'dead'` 的行数；每个独立出口增加容量 |
+| `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败达到该值才置 `dead` 并退出选路；1～4 次失败只置 `error`，仍参与选路但排到队尾。探测不修改 `enabled` |
 
 投资接口的 `302004` 是出口级配额，不是账号登录失效：程序会冷却命中出口，并立刻换一个未被冷却的出口重试当前页，默认最多额外重试 3 次（`TIANYANCHA_INVEST_QUOTA_RETRIES`）。同一出口在恢复窗口后再次 `302004` 会按 51 / 102 / 204 … 秒加倍冷却，收到正常响应即清零连击；`state=mustlogin` 才是真正的登录墙，不重试也不换出口。只有所有出口同时处于冷却时才报“所有出口投资配额均已用尽，N 秒后重试”，此时任务会保留其余结果并标记 partial，待冷却结束后补查即可。
 
@@ -221,7 +222,24 @@ sudo systemctl daemon-reload
 
 在“基础配置 → 代理池配置”添加 `http://[用户:密码@]主机:端口`、`https://...` 或 `socks5://...` / `socks5h://...`。支持省略 HTTP 协议与 IPv6 主机。特殊字符请百分号编码，例如密码中的 `@` 用 `%40`。
 
-批量导入支持每行一个 URL 的 TXT，或代理 URL 数组 / 含 proxies 数组的 JSON（支持 socks5 / proxy_url 等地址字段）。最多 1000 个，重复不改密码或状态，无效行单独报告；新增入口需检测。表格勾选后可批量删除，删除不清空历史限流额度。检测通过代理访问备案官网，正常 521 Cookie 验证页属于连通；不测出口 IP，不跳过 TLS 校验，真实 429 时暂停检测 / 查询并隔离返回 429 的入口，保留配置供冷却后复测；共享冷却拒绝不误停用其他入口。
+批量导入支持每行一个 URL 的 TXT，或代理 URL 数组 / 含 proxies 数组的 JSON（支持 socks5 / proxy_url 等地址字段）。最多 1000 个，重复不改密码或状态，无效行单独报告；新增入口需检测。表格勾选后可批量删除，删除不清空历史限流额度。检测通过代理访问备案官网，正常 521 Cookie 验证页属于连通；不测出口 IP，不跳过 TLS 校验。真实 429 只写共享冷却和提示，**不把入口判为 `error`，也不改 `enabled`**，保留配置供冷却后复测；共享冷却拒绝不误停用其他入口。
+
+### 代理健康语义（迁移 046）
+
+`enabled` 与 `status` 是两套独立状态：
+
+- `enabled`：用户意图。只有手动启停、编辑、删除会改变它。任何检测（单个检测、检测全部、批量探测、入库检测、调度器探测）都不得修改它。
+- `status`：健康。`configured`（新增 / 改过地址，待检测）、`testing`（检测中）、`ok`（最近一次检测成功）、`error`（连续失败 1～N-1 次，**仍参与选路**，排在 `ok` 之后）、`dead`（连续失败达到 `PROXY_DISABLE_AFTER_FAILURES`，不参与选路，但 `enabled` 保持用户设定）。
+
+检测成功一次即 `ok` 并清零 `failure_count`。`dead` 时写入该入口 60 秒共享冷却，界面提示“最近一次 N 秒后可重试”；重新检测期间仍保持 `dead`、不参与选路，检测成功后才会复活。共享 429 / 入口冷却只更新 `last_error` 提示，不改 `status`、`failure_count` 或 `enabled`。选路条件是 `enabled = true AND status <> 'dead'`；冷却中的入口仍留在池里，由 ICP 调度器等待，不会把整池判空。
+
+旧版本会因一次限流把入口写成 `enabled = false`（错误文本固定为“备案查询受限，入口已隔离；按 8 秒递增冷却后可验证”，来自 YMICP 的 429 处理）。迁移 046 只对同时匹配该文本、`failure_count <= 1` 且 `status='error'/'dead'` 的行做一次性修复：恢复 `enabled`，保留 `status='error'`（可再次选路），不会碰用户手动停用的其他行。修复是“撤销以前的自动写入”，不是新的自动修改；此后只有用户操作能改 `enabled`。旧 API 检测端点因超时等错误停用的行错误文本不同，不会被自动恢复，按下面的查询人工核对后手动启用：
+
+```sql
+SELECT id, host, port, failure_count, status, last_error
+  FROM manual_proxy_nodes
+ WHERE NOT enabled AND status = 'error' AND failure_count <= 1;
+```
 
 Docker 内 `localhost` / `127.0.0.1` 是当前容器。宿主机代理使用 `host.docker.internal`，并确认代理监听地址允许容器访问。不要向日志、Git 或排障 SQL 输出密码、Cookie 或 Key。
 
@@ -234,7 +252,7 @@ FROM manual_proxy_nodes
 ORDER BY created_at;
 ```
 
-修改地址或认证后需重新检测。关闭节点后重新启用也需要检测；检测成功会启用该节点。
+修改地址或认证后需重新检测。停用 / 启用只改变 `enabled`，检测结果只改变 `status`；重新启用一个 `dead` 入口会清空隔离计数、回到 `configured`，检测成功后才会重新排到选路前部。
 
 ## Hunter 自动代理池
 
@@ -309,7 +327,7 @@ ORDER BY budget_key;
 3. 在 ymicp / worker 日志中对比：预热后首查或同会话续页应为 `page_kind=warm` 且耗时接近热页量级；冷握手（未预热或认证刚过期）为 `page_kind=cold`，可接近冷页超时上限。
 4. 确认预热与续期请求出现在同一入口的 `icp_http_request` / 预算历史中，且未绕过共享限流；上游业务 429 时不要把较短 partial 耗时当作吞吐提升。
 
-当前预算行为 `proxy:节点UUID`，global 保存 429 冷却，历史 IP 行不再领取。迁移 035 / 036 / 037 / 038 / 039 / 040 / 041 / 042 / 043 / 044 必须在新代码前应用；不删除、清零预算来规避限速。
+当前预算行为 `proxy:节点UUID`，global 保存 429 冷却，历史 IP 行不再领取。迁移 035 / 036 / 037 / 038 / 039 / 040 / 041 / 042 / 043 / 044 / 045 / 046 必须在新代码前应用；不删除、清零预算来规避限速。
 
 在途租约默认 120 秒，20 秒续租。进程死亡后等待租约自然过期，旧持有者无法释放新租约；浏览器断线时仍执行的请求继续持有租约。数据库不可用时明确失败，检查 DATABASE_URL、迁移 033～044 与数据库连接。
 

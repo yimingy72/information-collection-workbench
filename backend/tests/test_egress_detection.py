@@ -65,21 +65,30 @@ async def test_rotating_egress_is_rejected():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fails", [False, True])
-async def test_manual_detection_persists_icp_latency_or_disables_failed_proxy(monkeypatch, fails):
+async def test_manual_detection_records_health_without_touching_enabled(monkeypatch, fails):
+    """A probe may only move status/failure_count; enabled is user intent."""
     from contextlib import asynccontextmanager
     @asynccontextmanager
     async def http_budget(method, url):
         assert method == 'GET' and url == proxy_pool.ICP_PROBE_URL
         yield
     revision = datetime.now(UTC)
-    updates = []
+    status_updates, outcomes = [], []
+
     class Repo:
         pool = object()
         async def get_manual_proxy(self, proxy_id):
-            return {"scheme": "http", "host": "proxy.test", "port": 8080}
+            return {"scheme": "http", "host": "proxy.test", "port": 8080,
+                    "enabled": False, "status": "ok", "failure_count": 2}
         async def set_manual_proxy_result(self, proxy_id, **kwargs):
-            updates.append(kwargs)
+            status_updates.append(kwargs)
             return {"updated_at": revision}
+        async def record_manual_proxy_probe(self, proxy_id, **kwargs):
+            outcomes.append(kwargs)
+            return {"updated_at": revision,
+                    "status": "ok" if kwargs["success"] else "error",
+                    "failure_count": 0 if kwargs["success"] else 3}
+
     class Limiter:
         def __init__(self, pool):
             pass
@@ -88,24 +97,72 @@ async def test_manual_detection_persists_icp_latency_or_disables_failed_proxy(mo
         async def run(self, ip, operation):
             assert ip.startswith("proxy:")
             return await operation()
+
     async def probe(*args):
         if fails:
             raise IcpBudgetError("工信部无法连接")
         return 123
+
     monkeypatch.setattr(main, "repo", Repo())
     monkeypatch.setattr(main, "SharedIcpLimiter", Limiter)
     monkeypatch.setattr(main, "probe_icp_proxy", probe)
     monkeypatch.setattr(main, "icp_http_request", http_budget)
     if fails:
-        with pytest.raises(HTTPException):
+        with pytest.raises(HTTPException) as error:
             await main.test_manual_proxy(uuid4())
-        assert updates[-1]["enabled"] is False and updates[-1]["status"] == "error"
+        assert error.value.status_code == 502
+        assert "仍参与选路" in error.value.detail
+        assert outcomes[-1]["success"] is False
+        assert outcomes[-1]["disable_after_failures"] == main.settings.proxy_disable_after_failures
     else:
         result = await main.test_manual_proxy(uuid4())
         assert result.latency_ms == 123
         assert result.target == proxy_pool.ICP_PROBE_URL
-        assert updates[-1].get("egress_ip") is None
-    assert updates[-1]["expected_updated_at"] == revision
+        assert outcomes[-1]["success"] is True and outcomes[-1]["latency_ms"] == 123
+    # Neither the informational update nor the probe outcome may flip enabled.
+    assert all("enabled" not in kwargs for kwargs in status_updates)
+    assert all("enabled" not in kwargs for kwargs in outcomes)
+    assert outcomes[-1]["expected_updated_at"] == revision
+
+
+@pytest.mark.asyncio
+async def test_reaching_failure_threshold_quarantines_without_disabling(monkeypatch):
+    revision = datetime.now(UTC)
+    cooldowns = []
+    proxy_id = uuid4()
+
+    class Repo:
+        pool = object()
+        async def get_manual_proxy(self, proxy_id):
+            return {"scheme": "http", "host": "proxy.test", "port": 80,
+                    "enabled": False, "status": "error", "failure_count": 4}
+        async def set_manual_proxy_result(self, proxy_id, **kwargs):
+            return {"updated_at": revision}
+        async def record_manual_proxy_probe(self, proxy_id, **kwargs):
+            assert kwargs["disable_after_failures"] == 5
+            return {"updated_at": revision, "status": "dead", "failure_count": 5}
+
+    class Limiter:
+        def __init__(self, pool):
+            pass
+        async def check_global(self):
+            pass
+        async def run(self, scope, operation):
+            raise IcpBudgetError("工信部无法连接")
+        async def cooldown(self, scope, seconds):
+            cooldowns.append((scope, seconds))
+
+    async def forbidden(*args):
+        pytest.fail("dead gateway must not issue a homepage request")
+
+    monkeypatch.setattr(main, "repo", Repo())
+    monkeypatch.setattr(main, "SharedIcpLimiter", Limiter)
+    monkeypatch.setattr(main, "probe_icp_proxy", forbidden)
+    with pytest.raises(HTTPException) as error:
+        await main.test_manual_proxy(proxy_id)
+    assert error.value.status_code == 502
+    assert "已隔离" in error.value.detail and "启用状态未改变" in error.value.detail
+    assert cooldowns == [(f"proxy:{proxy_id}", proxy_pool.PROXY_DEAD_RECOVERY_SECONDS)]
 
 
 @pytest.mark.asyncio
@@ -139,7 +196,8 @@ async def test_icp_probe_rejects_limits_proxy_auth_and_actual_errors(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('limited_at', ['page', 'http', 'probe'])
-async def test_global_cooldown_only_disables_entry_that_received_actual_429(monkeypatch, limited_at):
+async def test_shared_429_keeps_status_and_enabled_unchanged(monkeypatch, limited_at):
+    """A throttle is not a broken proxy: only record cooldown, never health."""
     from contextlib import asynccontextmanager
     @asynccontextmanager
     async def http_budget(*args):
@@ -147,14 +205,19 @@ async def test_global_cooldown_only_disables_entry_that_received_actual_429(monk
             raise proxy_pool.IcpSharedRateLimited(60)
         yield
     revision = datetime.now(UTC)
-    updates = []
+    notes, outcomes, status_updates = [], [], []
     class Repo:
         pool = object()
         async def get_manual_proxy(self, proxy_id):
-            return {'scheme':'http','host':'proxy.test','port':80,'enabled':True,'status':'ready','latency_ms':10}
+            return {'scheme':'http','host':'proxy.test','port':80,'enabled':True,'status':'ok','latency_ms':10}
         async def set_manual_proxy_result(self, proxy_id, **values):
-            updates.append(values)
+            status_updates.append(values)
+            if values['status'] != 'testing':
+                notes.append(values)
             return {'updated_at':revision}
+        async def record_manual_proxy_probe(self, proxy_id, **values):
+            outcomes.append(values)
+            raise AssertionError("a shared 429 must not count as a proxy failure")
     class Limiter:
         def __init__(self,pool):
             pass
@@ -175,21 +238,76 @@ async def test_global_cooldown_only_disables_entry_that_received_actual_429(monk
     with pytest.raises(HTTPException) as error:
         await main.test_manual_proxy(uuid4())
     assert error.value.status_code == 429
-    assert updates[-1]['enabled'] is (limited_at != 'probe')
-    assert updates[-1]['status'] == ('error' if limited_at == 'probe' else 'ready')
+    # The pre-probe `testing` marker is restored to the previous health state;
+    # no health outcome is recorded.
+    assert [values['status'] for values in status_updates] == ['testing', 'ok']
+    assert status_updates[-1]['latency_ms'] == 10
+    assert outcomes == []
+    assert notes and "限流" in notes[-1]['error']
+    assert all('enabled' not in values for values in status_updates + notes)
 
 
 @pytest.mark.asyncio
-async def test_homepage_probe_cannot_undo_active_business_quarantine(monkeypatch):
-    updates = []
+async def test_dead_entry_stays_out_of_routing_while_retested(monkeypatch):
     revision = datetime.now(UTC)
+    status_updates, outcomes = [], []
+
     class Repo:
         pool = object()
         async def get_manual_proxy(self, proxy_id):
-            return {'scheme':'socks5','host':'proxy.test','port':1080,'enabled':False,'status':'error'}
+            return {'scheme': 'http', 'host': 'proxy.test', 'port': 80,
+                    'enabled': True, 'status': 'dead', 'failure_count': 5,
+                    'updated_at': revision, 'latency_ms': None}
         async def set_manual_proxy_result(self, proxy_id, **values):
-            updates.append(values)
+            status_updates.append(values)
             return {'updated_at': revision}
+        async def record_manual_proxy_probe(self, proxy_id, **values):
+            outcomes.append(values)
+            return {'updated_at': revision, 'status': 'ok', 'failure_count': 0}
+
+    class Limiter:
+        def __init__(self, pool):
+            pass
+        async def check_global(self):
+            pass
+        async def run(self, scope, operation):
+            return await operation()
+
+    async def probe(*args):
+        return 55
+
+    from contextlib import asynccontextmanager
+    @asynccontextmanager
+    async def http_budget(*args):
+        yield
+
+    monkeypatch.setattr(main, 'repo', Repo())
+    monkeypatch.setattr(main, 'SharedIcpLimiter', Limiter)
+    monkeypatch.setattr(main, 'probe_icp_proxy', probe)
+    monkeypatch.setattr(main, 'icp_http_request', http_budget)
+    result = await main.test_manual_proxy(uuid4())
+    assert result.latency_ms == 55
+    # No ``testing`` marker for a dead row: it never re-enters routing while
+    # the probe is in flight. A successful probe then revives it.
+    assert status_updates == []
+    assert outcomes[-1]['success'] is True
+    assert 'enabled' not in outcomes[-1]
+
+
+@pytest.mark.asyncio
+async def test_entry_cooling_keeps_health_and_enabled(monkeypatch):
+    revision = datetime.now(UTC)
+    notes = []
+    class Repo:
+        pool = object()
+        async def get_manual_proxy(self, proxy_id):
+            return {'scheme':'socks5','host':'proxy.test','port':1080,'enabled':False,
+                    'status':'error','latency_ms':33}
+        async def set_manual_proxy_result(self, proxy_id, **values):
+            notes.append(values)
+            return {'updated_at': revision}
+        async def record_manual_proxy_probe(self, proxy_id, **values):
+            raise AssertionError('cooling must not count as a failure')
     class Limiter:
         def __init__(self, pool):
             pass
@@ -205,4 +323,6 @@ async def test_homepage_probe_cannot_undo_active_business_quarantine(monkeypatch
     with pytest.raises(HTTPException) as error:
         await main.test_manual_proxy(uuid4())
     assert error.value.status_code == 409
-    assert updates[-1]['enabled'] is False and updates[-1]['status'] == 'error'
+    assert notes[-1]['status'] == 'error' and notes[-1]['latency_ms'] == 33
+    assert '1800' in notes[-1]['error']
+    assert all('enabled' not in values for values in notes)

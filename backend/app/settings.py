@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     icp_probe_enabled: bool = True
     icp_probe_connect_timeout_seconds: float = Field(default=3.0, ge=1.0, le=15.0)
     icp_probe_http_timeout_seconds: float = Field(default=8.0, ge=1.0, le=60.0)
+    # A probe failure is transient: the proxy keeps routing until this many
+    # *consecutive* failures quarantine it (status=dead). ``enabled`` is the
+    # user's intent and is never changed by a probe.
+    proxy_disable_after_failures: int = Field(default=5, ge=1, le=20)
     icp_company_max_attempts: int = Field(default=2, ge=1, le=10)
     icp_company_retry_backoff_seconds: float = Field(default=0.5, ge=0.0, le=60.0)
     # Extra full retry rounds for companies that still failed after the rolling

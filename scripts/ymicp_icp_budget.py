@@ -36,12 +36,12 @@ async def configured_proxy(request, proxy):
     row = await pool.fetchrow(
         """SELECT id FROM manual_proxy_nodes
             WHERE scheme=$1 AND host=$2 AND port=$3 AND username=$4 AND password=$5
-              AND enabled AND status='ready'""",
+              AND enabled AND status <> 'dead'""",
         parsed.scheme, parsed.hostname, parsed.port,
         unquote(parsed.username or ""), unquote(parsed.password or ""),
     )
     if row is None:
-        raise IcpBudgetError("代理未启用或未通过工信部连通性检测")
+        raise IcpBudgetError("代理未启用，或连续失败已达到隔离阈值")
     return row["id"]
 
 
@@ -69,10 +69,13 @@ async def execute_with_budget(request, proxy, session_key, operation):
         await limiter.cooldown(None, delay)
         await limiter.cooldown(scope, delay)
         parsed = urlsplit(proxy)
+        # A business 429 is an upstream throttle, not a broken proxy: record
+        # the cooldown note only. ``enabled``, ``status`` and ``failure_count``
+        # are health/user-intent state owned by the health checks.
         await request.app["icp_budget_pool"].execute(
-            """UPDATE manual_proxy_nodes SET enabled=FALSE,status='error',
-                      last_error='备案查询受限，入口已隔离；按 8 秒递增冷却后可验证',
-                      failure_count=failure_count+1,updated_at=clock_timestamp()
+            """UPDATE manual_proxy_nodes
+                  SET last_error='备案查询返回 429；入口已冷却，冷却后可重试',
+                      updated_at=clock_timestamp()
                 WHERE id=$1 AND scheme=$2 AND host=$3 AND port=$4 AND username=$5 AND password=$6""",
             proxy_id, parsed.scheme, parsed.hostname, parsed.port,
             unquote(parsed.username or ""), unquote(parsed.password or ""),

@@ -80,8 +80,10 @@ from app.providers.tianyancha import configure_investment_budget
 from app.repository import Repository, create_pool
 from app.proxy_pool import (
     ProxyPoolError, manual_proxy_url, parse_proxy_batch, parse_proxy_url, redact_proxy_error,
-    redact_proxy_url, require_proxy_urls,
+    redact_proxy_url, require_proxy_urls, proxy_pool_notice,
     ICP_PROBE_URL,
+    PROXY_DEAD_RECOVERY_SECONDS,
+    PROXY_STATUS_DEAD,
     probe_icp_proxy,
 )
 from app.hunter import mask_hunter_key
@@ -150,6 +152,7 @@ def _manual_proxy_view(row: dict) -> ManualProxyView:
         status=str(row.get("status") or "configured"),
         latency_ms=int(row["latency_ms"]) if row.get("latency_ms") is not None else None,
         failure_count=int(row.get("failure_count") or 0),
+        cooldown_seconds=float(row.get("cooldown_seconds") or 0.0),
         last_error=redact_proxy_error(ValueError(str(row.get("last_error") or ""))) if row.get("last_error") else "",
         last_tested_at=row.get("last_tested_at"),
         created_at=row["created_at"],
@@ -180,6 +183,7 @@ def settings_view(config: dict) -> SettingsResponse:
     return SettingsResponse(
         manual_proxies=[_manual_proxy_view(row) for row in config.get("manual_proxies") or []],
         proxy_pool="manual",
+        proxy_pool_notice=proxy_pool_notice(config),
         subdomain_api=SubdomainApiSettingsView(
             fofa_email=str(api.get("fofa_email") or ""),
             has_fofa_key=bool(str(api.get("fofa_key") or "").strip()),
@@ -1064,44 +1068,45 @@ async def test_manual_proxy(proxy_id: UUID) -> ManualProxyTestResponse:
         raise HTTPException(409, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(503, "共享限流不可用，暂不能检测代理") from exc
-    testing = await store.set_manual_proxy_result(proxy_id, status="testing", latency_ms=None, error="")
-    if testing is None:
-        raise HTTPException(404, "代理不存在")
-    revision = testing["updated_at"]
-    limited_by_probe = False
+    # A quarantined entry must stay out of routing while it is re-tested: do
+    # not replace ``dead`` with the ``testing`` marker. Its current revision
+    # still guards the outcome write.
+    if str(values.get("status")) == PROXY_STATUS_DEAD:
+        revision = values["updated_at"]
+    else:
+        testing = await store.set_manual_proxy_result(
+            proxy_id, status="testing", latency_ms=None, error="",
+        )
+        if testing is None:
+            raise HTTPException(404, "代理不存在")
+        revision = testing["updated_at"]
 
     async def probe() -> int:
-        nonlocal limited_by_probe
         async with icp_http_request("GET", ICP_PROBE_URL):
-            try:
-                return await probe_icp_proxy(proxy)
-            except IcpSharedRateLimited as exc:
-                limited_by_probe = True
-                await limiter.cooldown(None, exc.delay)
-                raise
+            return await probe_icp_proxy(proxy)
 
     try:
         elapsed = await limiter.run(f"proxy:{proxy_id}", probe)
-        saved = await store.set_manual_proxy_result(
-            proxy_id, status="ready", latency_ms=elapsed, error="", enabled=True,
-            expected_updated_at=revision,
-        )
-        if saved is None:
-            raise HTTPException(409, "检测期间代理配置已变更，请重新检测")
-        return ManualProxyTestResponse(
-            proxy_id=proxy_id, latency_ms=elapsed, target=ICP_PROBE_URL,
-        )
     except IcpProxyCooling as exc:
+        # Entry cooldown (shared budget or dead quarantine): restore the
+        # pre-probe status and never count this as a failure.
         await store.set_manual_proxy_result(
-            proxy_id, status=str(values["status"]), enabled=bool(values["enabled"]),
-            latency_ms=values.get("latency_ms"), error=str(exc), expected_updated_at=revision,
+            proxy_id,
+            status=str(values.get("status") or "configured"),
+            latency_ms=values.get("latency_ms"),
+            error=str(exc),
+            expected_updated_at=revision,
         )
         raise HTTPException(409, str(exc)) from exc
     except IcpSharedRateLimited as exc:
+        # A shared 429 is an upstream throttle, not a broken proxy: restore the
+        # pre-probe status and never touch enabled or failure_count.
         await limiter.cooldown(None, exc.delay)
         await store.set_manual_proxy_result(
-            proxy_id, status="error" if limited_by_probe else str(values["status"]),
-            error="工信部接口限流，请等待共享冷却结束", enabled=False if limited_by_probe else bool(values["enabled"]),
+            proxy_id,
+            status=str(values.get("status") or "configured"),
+            latency_ms=values.get("latency_ms"),
+            error="工信部接口限流，本次检测未计入失败，请等待共享冷却结束",
             expected_updated_at=revision,
         )
         raise HTTPException(429, str(exc)) from exc
@@ -1109,11 +1114,45 @@ async def test_manual_proxy(proxy_id: UUID) -> ManualProxyTestResponse:
         raise
     except Exception as exc:
         detail = _manual_proxy_error(exc)
-        await store.set_manual_proxy_result(
-            proxy_id, status="error", latency_ms=None, error=detail, enabled=False,
+        threshold = max(1, int(settings.proxy_disable_after_failures))
+        saved = await store.record_manual_proxy_probe(
+            proxy_id,
+            success=False,
+            latency_ms=None,
+            error=detail,
+            disable_after_failures=threshold,
             expected_updated_at=revision,
         )
-        raise HTTPException(502, f"代理测试失败：{detail}") from exc
+        if saved is None:
+            raise HTTPException(409, "检测期间代理配置已变更，请重新检测") from exc
+        if str(saved.get("status")) == PROXY_STATUS_DEAD:
+            # Quarantined: excluded from routing, but enabled stays as the user
+            # set it. A successful re-test (after the cooldown) revives it.
+            await limiter.cooldown(f"proxy:{proxy_id}", PROXY_DEAD_RECOVERY_SECONDS)
+            raise HTTPException(
+                502,
+                f"代理测试失败：连续 {int(saved.get('failure_count') or threshold)} 次失败，"
+                f"已达上限 {threshold} 次，已隔离 {PROXY_DEAD_RECOVERY_SECONDS:g} 秒；"
+                f"启用状态未改变。{detail}",
+            ) from exc
+        raise HTTPException(
+            502,
+            f"代理测试失败（连续 {int(saved.get('failure_count') or 1)} / {threshold} 次，"
+            f"仍参与选路）：{detail}",
+        ) from exc
+    saved = await store.record_manual_proxy_probe(
+        proxy_id,
+        success=True,
+        latency_ms=elapsed,
+        error="",
+        disable_after_failures=max(1, int(settings.proxy_disable_after_failures)),
+        expected_updated_at=revision,
+    )
+    if saved is None:
+        raise HTTPException(409, "检测期间代理配置已变更，请重新检测")
+    return ManualProxyTestResponse(
+        proxy_id=proxy_id, latency_ms=elapsed, target=ICP_PROBE_URL,
+    )
 
 
 @app.put("/api/v1/settings/subdomain-api", response_model=SettingsResponse)

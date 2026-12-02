@@ -163,7 +163,10 @@ class FakeRepo:
             node["disabled_at"] = None
         else:
             node["fail_count"] += 1
-            if node["status"] == "probing" or node["fail_count"] >= failure_threshold:
+            # Mirror repository.set_proxy_pool_probe_result: a single failed
+            # probe (even of a new node) is transient; only the consecutive
+            # failure threshold quarantines it.
+            if node["fail_count"] >= failure_threshold:
                 node["status"] = "dead"
                 node["disabled_at"] = datetime.now(timezone.utc)
         return node
@@ -252,16 +255,20 @@ async def test_probe_success_activates_node(monkeypatch, budget):
 
 
 @pytest.mark.asyncio
-async def test_initial_probe_failure_is_dead_not_retried_to_threshold(monkeypatch, budget):
+async def test_initial_probe_failure_waits_for_consecutive_threshold(monkeypatch, budget):
     node = node_row()
-    repo = FakeRepo([node])
+    repo = FakeRepo([node], failure_threshold=3)
     monkeypatch.setattr(hpp, "probe_icp_proxy", _raise(OSError("down")))
 
-    result = await hpp.HunterProxyPoolService(repo).probe_nodes([node])
+    for failed in (1, 2):
+        result = await hpp.HunterProxyPoolService(repo).probe_nodes([node])
+        assert result["failed"] == 1
+        assert repo.nodes[node["id"]]["status"] == "probing"
+        assert repo.nodes[node["id"]]["fail_count"] == failed
 
-    assert result["failed"] == 1
+    await hpp.HunterProxyPoolService(repo).probe_nodes([node])
     assert repo.nodes[node["id"]]["status"] == "dead"
-    assert repo.nodes[node["id"]]["fail_count"] == 1
+    assert repo.nodes[node["id"]]["fail_count"] == 3
 
 
 @pytest.mark.asyncio

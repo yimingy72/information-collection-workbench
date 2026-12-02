@@ -686,9 +686,9 @@ def test_proxy_budget_scopes_use_the_same_keys_as_ymicp():
     config = {
         "manual_proxies": [
             {"id": "m1", "scheme": "http", "host": "p.test", "port": 8080,
-             "username": "", "password": "", "enabled": True, "status": "ready"},
+             "username": "", "password": "", "enabled": True, "status": "ok"},
             {"id": "m2", "scheme": "http", "host": "q.test", "port": 8081,
-             "username": "", "password": "", "enabled": False, "status": "ready"},
+             "username": "", "password": "", "enabled": False, "status": "ok"},
         ],
         "proxy_pool_nodes": [{"id": "n1", "url": "socks5://r.test:1080", "status": "active"}],
     }

@@ -383,11 +383,12 @@ async def test_bulk_import_preserves_existing_credentials_and_bulk_delete_keeps_
     migrations = Path(__file__).parents[1] / 'migrations'
     await pool.execute((migrations/'022_manual_proxy_nodes.sql').read_text())
     await pool.execute((migrations/'033_manual_proxy_pool.sql').read_text().split('-- Retain')[0])
+    await pool.execute((migrations/'046_proxy_health_semantics.sql').read_text())
     repo = Repository(pool,migrations)
     first = parse_proxy_url('http://user:test-only-secret@proxy.test:8080')
     second = parse_proxy_url('socks5://other.test:1080')
     assert await repo.import_manual_proxies([first,first,second],True) == 2
-    row = await pool.fetchrow("UPDATE manual_proxy_nodes SET status='ready' WHERE host='proxy.test' RETURNING *")
+    row = await pool.fetchrow("UPDATE manual_proxy_nodes SET status='ok' WHERE host='proxy.test' RETURNING *")
     assert await repo.import_manual_proxies([{**first,'password':'replacement'}],False) == 0
     unchanged = await repo.get_manual_proxy(row['id'])
     assert unchanged['password'] == 'test-only-secret' and unchanged['enabled'] and unchanged['status'] == 'ready'
@@ -396,6 +397,74 @@ async def test_bulk_import_preserves_existing_credentials_and_bulk_delete_keeps_
     assert await repo.delete_manual_proxies([row['id'],row['id'],uuid4()]) == 1
     assert await pool.fetchval('SELECT count(*) FROM manual_proxy_nodes') == 1
     assert await pool.fetchval('SELECT count(*) FROM icp_egress_budgets WHERE budget_key=$1',scope) == 1
+
+
+@pytest.mark.asyncio
+async def test_migration_repairs_legacy_429_disabled_rows_and_keeps_user_disables(database):
+    from app.proxy_pool import require_proxy_urls
+
+    pool, _, _ = database
+    migrations = Path(__file__).parents[1] / 'migrations'
+    await pool.execute((migrations/'022_manual_proxy_nodes.sql').read_text())
+    await pool.execute((migrations/'033_manual_proxy_pool.sql').read_text().split('-- Retain')[0])
+    bug_text = '备案查询受限，入口已隔离；按 8 秒递增冷却后可验证'
+    await pool.execute(
+        """INSERT INTO manual_proxy_nodes(scheme,host,port,username,password,enabled,status,failure_count,last_error)
+           VALUES ('http','bug.test',8080,'','',false,'error',1,$1),
+                  ('http','manual.test',8081,'','',false,'configured',0,'')""",
+        bug_text,
+    )
+    await pool.execute((migrations/'046_proxy_health_semantics.sql').read_text())
+    rows = {row['host']: row for row in await pool.fetch("SELECT * FROM manual_proxy_nodes")}
+    # The 429 signature is repaired: enabled restored, health stays error and
+    # therefore still routable.
+    assert rows['bug.test']['enabled'] and rows['bug.test']['status'] == 'error'
+    # A user-disabled row without that signature stays disabled.
+    assert not rows['manual.test']['enabled']
+    urls = require_proxy_urls({'manual_proxies': [dict(row) for row in rows.values()]})
+    assert urls == ['http://bug.test:8080']
+
+
+@pytest.mark.asyncio
+async def test_proxy_health_degrades_to_dead_only_after_threshold_and_revives(database):
+    from app.repository import Repository
+    pool, _, _ = database
+    migrations = Path(__file__).parents[1] / 'migrations'
+    await pool.execute((migrations/'022_manual_proxy_nodes.sql').read_text())
+    await pool.execute((migrations/'033_manual_proxy_pool.sql').read_text().split('-- Retain')[0])
+    await pool.execute((migrations/'046_proxy_health_semantics.sql').read_text())
+    repo = Repository(pool, migrations)
+    await repo.create_manual_proxy(
+        scheme='http', host='proxy.test', port=8080, username='', password='', enabled=True,
+    )
+    row = await pool.fetchrow("SELECT * FROM manual_proxy_nodes")
+    assert row['status'] == 'configured' and row['enabled'] and row['failure_count'] == 0
+    for attempt in range(1, 5):
+        row = await repo.record_manual_proxy_probe(
+            row['id'], success=False, error=f'timeout {attempt}', disable_after_failures=5,
+        )
+        assert row['status'] == 'error' and row['failure_count'] == attempt
+        assert row['enabled'], 'a probe must never clear the user enabled flag'
+    row = await repo.record_manual_proxy_probe(
+        row['id'], success=False, error='timeout 5', disable_after_failures=5,
+    )
+    assert row['status'] == 'dead' and row['failure_count'] == 5 and row['enabled']
+    row = await repo.record_manual_proxy_probe(
+        row['id'], success=True, latency_ms=12, error='', disable_after_failures=5,
+    )
+    assert row['status'] == 'ok' and row['failure_count'] == 0 and row['enabled']
+    # Rate limits and cooling notes are not failures; the pre-probe status is
+    # restored instead of being left at ``testing``.
+    row = await repo.set_manual_proxy_result(
+        row['id'], status='testing', latency_ms=None, error='',
+    )
+    row = await repo.set_manual_proxy_result(
+        row['id'], status='ok', latency_ms=12, error='HTTP 429 冷却中',
+    )
+    assert row['status'] == 'ok' and row['failure_count'] == 0 and row['enabled']
+    # The informational update can only move status, never enabled/counters.
+    row = await repo.set_manual_proxy_result(row['id'], status='testing')
+    assert row['status'] == 'testing' and row['failure_count'] == 0 and row['enabled']
 
 
 @pytest.mark.asyncio

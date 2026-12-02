@@ -40,18 +40,75 @@ def test_invalid_proxy_urls_fail_without_exposing_credentials(value):
         parse_proxy_url(value)
 
 
-def test_pool_ignores_cloud_and_direct_settings_and_rejects_unready_nodes():
+def test_pool_ignores_cloud_and_direct_settings_and_only_drops_dead_nodes():
     config = proxy_config(1)
     config['proxy_pool'] = 'cloud'
     config['serverless_proxy'] = {'enabled': True, 'endpoint': 'https://cloud.test'}
     assert require_proxy_urls(config) == ['http://proxy0.test:8080']
     config['manual_proxies'][0]['enabled'] = False
     assert manual_proxy_urls(config) == []
-    with pytest.raises(ProxyPoolError):
+    with pytest.raises(ProxyPoolError, match='所有代理已手动停用'):
         require_proxy_urls(config)
+    # A transient failure stays routable: only the user's enabled flag gates it.
     config['manual_proxies'][0].update(enabled=True, status='error')
-    with pytest.raises(ProxyPoolError):
-        build_providers(['tianyancha'], config)
+    assert require_proxy_urls(config) == ['http://proxy0.test:8080']
+    assert len(build_providers(['tianyancha'], config)) == 1
+    config['manual_proxies'][0].update(status='dead', cooldown_seconds=42.4)
+    assert manual_proxy_urls(config) == []
+    with pytest.raises(ProxyPoolError, match='所有代理连续失败已隔离') as error:
+        require_proxy_urls(config)
+    assert '42 秒后可重试' in str(error.value)
+
+
+def test_one_shared_429_never_empties_the_pool():
+    """Regression for the P0: one throttle used to disable every entry."""
+    config = proxy_config(6)
+    for row in config['manual_proxies']:
+        # State the buggy YMICP 429 handler produced: status=error and a
+        # failure count, plus a shared cooldown.
+        row.update(status='error', failure_count=1, cooldown_seconds=8)
+    assert len(require_proxy_urls(config)) == 6
+    # Only reaching the consecutive-failure threshold removes an entry.
+    for row in config['manual_proxies']:
+        row.update(status='dead', failure_count=5)
+    assert manual_proxy_urls(config) == []
+
+
+def test_error_entries_route_after_healthy_ones():
+    config = proxy_config(3)
+    config['manual_proxies'][0]['status'] = 'error'
+    config['manual_proxies'][1]['status'] = 'ok'
+    config['manual_proxies'][2]['status'] = 'configured'
+    assert manual_proxy_urls(config) == [
+        'http://proxy1.test:8080',
+        'http://proxy2.test:8080',
+        'http://proxy0.test:8080',
+    ]
+
+
+def test_pool_notice_distinguishes_disabled_dead_and_cooling():
+    from app.proxy_pool import proxy_pool_notice
+
+    assert proxy_pool_notice({'manual_proxies': []}) == ''
+    disabled = proxy_config(2)
+    for row in disabled['manual_proxies']:
+        row['enabled'] = False
+    assert '手动停用' in proxy_pool_notice(disabled)
+
+    dead = proxy_config(2)
+    for row in dead['manual_proxies']:
+        row.update(status='dead', cooldown_seconds=17.2)
+    assert '最近一次 17 秒后可重试' in proxy_pool_notice(dead)
+
+    cooling = proxy_config(2)
+    for row in cooling['manual_proxies']:
+        row.update(status='ok', cooldown_seconds=7.4)
+    assert proxy_pool_notice(cooling) == '所有代理正在冷却，7 秒后恢复'
+    # Cooling is a notice, not a routing filter: queries wait instead of failing.
+    assert len(require_proxy_urls(cooling)) == 2
+
+    healthy = proxy_config(1)
+    assert proxy_pool_notice(healthy) == ''
 
 
 @pytest.mark.asyncio
@@ -284,7 +341,7 @@ async def test_runtime_config_exposes_only_active_managed_nodes():
         async def fetch(self, query, *args):
             if "manual_proxy_nodes" in query:
                 return [{"scheme": "http", "host": "manual.test", "port": 8080,
-                         "username": "", "password": "", "enabled": True, "status": "ready"}]
+                         "username": "", "password": "", "enabled": True, "status": "ok"}]
             if "proxy_pool_nodes" in query:
                 assert "status='active'" in query
                 return [{"id": uuid4(), "url": "socks5://managed.test:1080", "status": "active"}]

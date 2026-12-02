@@ -60,7 +60,9 @@ http://[2001:db8::1]:8080
 
 检测只通过代理访问 `https://beian.miit.gov.cn/`，不认证、不查企业、不探测出口 IP。官网正常的 HTTP 521 JavaScript Cookie 验证页视为连通；**官网连通不等于备案业务查询已经解限**。
 
-所有业务 HTTP 请求，包括企业数据源、ICP、子域名被动来源、已配置的 FOFA / Hunter 和站点 HTTP 探测，均使用已启用且检测成功的入口。没有可用入口时阻止新查询，运行中故障也不会静默转为直连。DNS 验证使用系统解析器。
+所有业务 HTTP 请求，包括企业数据源、ICP、子域名被动来源、已配置的 FOFA / Hunter 和站点 HTTP 探测，均使用已启用且未被隔离的入口。没有可用入口时阻止新查询，运行中故障也不会静默转为直连。DNS 验证使用系统解析器。
+
+代理有两套互不覆盖的状态：`enabled` 只表达用户意图，只有手动启停和删除会改变它；`status` 只表达健康，只有检测会改变它。单次超时 / 连接重置把 `status` 置为 `error`，入口仍参与选路但排到队尾；连续失败达到 `PROXY_DISABLE_AFTER_FAILURES`（默认 5）才置为 `dead`，此时不参与选路，但 `enabled` 不变；任意一次检测成功恢复 `ok` 并清零失败计数。共享 429 / 入口冷却只记录冷却与提示，不把入口判为 `error`，也不改 `enabled`。全部入口被手动停用或全部 `dead` 时，查询错误会给出对应原因和恢复时间；全部冷却时界面提示“N 秒后恢复”，查询在调度器里等待冷却而不会把整池判空。
 
 不同入口的独立出口由使用者确认，系统不自动识别共出口别名；同出口只启用一个入口。在 Docker Desktop 中访问宿主机代理可使用 `host.docker.internal`；容器内的 `127.0.0.1` 指向容器自身。
 
@@ -72,7 +74,7 @@ http://[2001:db8::1]:8080
 | 滚动窗口 | 每入口滚动 5 页 / 8 秒；认证、JS 验证、验证码、业务与检测的每次上游 HTTP 另受 5 次 / 8 秒限制 |
 | 最小间隔 | 操作完成后至少 0.4 秒；没有统一增加 3 秒等待。窗口已自然经过时不再额外停满 8 秒 |
 | 会话复用 | 同一代理在有效期内跨任务复用连接和认证；验证码认证最多复用 5 次，并预留 5 秒发送余量；临过期（约 8 秒内）或第 4 次使用后主动续期，避免下一页冷启动 |
-| 入口预热 | 有实时 ICP 查询时，worker 对 ready 入口调用 YMICP `POST /internal/warmup`（JSL + 验证码写入会话池）；仍走 SharedIcpLimiter / HTTP 预算，失败不阻断查询 |
+| 入口预热 | 有实时 ICP 查询时，worker 对可用入口调用 YMICP `POST /internal/warmup`（JSL + 验证码写入会话池）；仍走 SharedIcpLimiter / HTTP 预算，失败不阻断查询 |
 | 预热流水线 | 预热与查询同时开始：哪个入口先热就先投递企业，剩余入口在后台继续预热；不再等全部入口热完。`ICP_WARMUP_CONCURRENCY` 默认 4 |
 | 失败补查 | 主队列和轮内重试结束后，仍失败的主体再跑一整轮（`ICP_COMPANY_RETRY_ROUNDS`，默认 1，0 关闭），优先落在未失败入口的新代次会话上；两轮都失败才计入 partial 并写「二轮重试仍失败」 |
 | 主体最终状态 | 每个主体落库 pending / complete（有记录）/ zero（明确无备案）/ failed（含原因）；可按 run_id 统计总数与各状态计数，补查成功后旧状态被覆盖 |
@@ -163,7 +165,7 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 
 ## 启动、升级与本地开发
 
-升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算、主体状态和 Hunter 代理池迁移 `033`～`044`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
+升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算、主体状态、Hunter 代理池和代理健康语义迁移 `033`～`046`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
 
 标准构建（裸进程 YMICP 已是默认）：
 
@@ -233,6 +235,7 @@ npm run build
 | `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满后本地冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易触发 429 / WAF，调大更保守 |
 | `ICP_EGRESS_FAILURE_THRESHOLD` / `ICP_EGRESS_PROBE_FIRST_SECONDS` / `ICP_EGRESS_RECOVERY_SECONDS` / `ICP_EGRESS_SUCCESS_THRESHOLD` | 3 / 60 / 600 / 2 | 出口健康：连续失败 3 次标 `dead` 且不再选路；选路需要容量时，首次恢复探测在 60 秒后，失败按 60 / 120 / 240 … 指数退避到 600 秒，探测成功立即复活并清零计数；失败过的出口连续成功 2 次回到 `healthy` |
 | `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` | true / 3 / 8 | 车道分配前的廉价存活探测（TCP + 工信部首页，接受 200 / 521）；失败立即重试一次，两次都失败只记一次失败并降级为 `suspect`；冷启动页面失败不计入 `dead` 阈值；探测同样计入共享页面预算 |
+| `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败多少次后置为 `dead` 并退出选路；此前只置 `error` 且仍参与选路。任何探测都不会修改 `enabled` |
 | `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 4 / 60 | API / worker 批次并发、入口预热并发 / 超时；预热完成的 lane 立即开始查询；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
 | `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |

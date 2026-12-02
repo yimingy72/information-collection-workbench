@@ -70,11 +70,15 @@ import type {
 type ProxyFormValues = { proxy_url: string }
 type PoolAddFormValues = { content: string }
 
-const statusTag = (status: string, enabled: boolean) => {
-  if (status === 'ready' && enabled) return <Tag color="success">接口连通</Tag>
+// enabled is user intent, status is health. A transient `error` still routes;
+// only `dead` is quarantined, and neither ever flips the user's enable switch.
+const statusTag = (status: string, enabled: boolean, cooldownSeconds: number) => {
   if (status === 'testing') return <Tag color="processing">检测中</Tag>
-  if (status === 'error') return <Tag color="error">异常</Tag>
-  if (status === 'disabled' || !enabled) return <Tag>已停用</Tag>
+  if (!enabled) return <Tag>已停用</Tag>
+  if (cooldownSeconds > 0) return <Tag color="warning">冷却 {Math.ceil(cooldownSeconds)} 秒</Tag>
+  if (status === 'ok' || status === 'ready') return <Tag color="success">接口连通</Tag>
+  if (status === 'error') return <Tag color="error">异常（仍参与选路）</Tag>
+  if (status === 'dead') return <Tag color="error">连续失败已隔离</Tag>
   return <Tag color="warning">待检测</Tag>
 }
 
@@ -101,6 +105,7 @@ export function ProxySettingsPage({ embedded = false }: { embedded?: boolean }) 
   const [poolSettingsForm] = Form.useForm<ProxyPoolSettingsValues>()
   const [queryForm] = Form.useForm<HunterQueryValues>()
   const [proxies, setProxies] = useState<ManualProxy[]>([])
+  const [poolNotice, setPoolNotice] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
@@ -145,6 +150,7 @@ export function ProxySettingsPage({ embedded = false }: { embedded?: boolean }) 
     try {
       const settings = await getSettings()
       setProxies(settings.manual_proxies ?? [])
+      setPoolNotice(settings.proxy_pool_notice ?? '')
       const ids = new Set((settings.manual_proxies ?? []).map((proxy) => proxy.id))
       setSelectedIds((previous) => previous.filter((id) => ids.has(id)))
       setError(null)
@@ -584,7 +590,7 @@ export function ProxySettingsPage({ embedded = false }: { embedded?: boolean }) 
       title: '状态',
       key: 'status',
       width: 92,
-      render: (_: unknown, proxy) => statusTag(proxy.status, proxy.enabled),
+      render: (_: unknown, proxy) => statusTag(proxy.status, proxy.enabled, proxy.cooldown_seconds ?? 0),
     },
     {
       title: '延迟',
@@ -824,7 +830,7 @@ export function ProxySettingsPage({ embedded = false }: { embedded?: boolean }) 
           <Space>
             <ApiOutlined />
             <span>手动代理入口（查询用）</span>
-            <Tag color="success">{proxies.filter((proxy) => proxy.enabled && proxy.status === 'ready').length} 个连通</Tag>
+            <Tag color="success">{proxies.filter((proxy) => proxy.enabled && (proxy.status === 'ok' || proxy.status === 'ready')).length} 个连通</Tag>
           </Space>
         )}
         extra={(
@@ -861,6 +867,7 @@ export function ProxySettingsPage({ embedded = false }: { embedded?: boolean }) 
           检测仅验证备案官网连通，不探测出口 IP。各入口应使用独立出口；同一入口跨任务、跨进程共享限流，不同入口并行，429 全局冷却。
         </Typography.Paragraph>
         {error && <Alert type="error" showIcon title={error} className="proxy-settings-error" />}
+        {poolNotice && <Alert type="warning" showIcon title={poolNotice} className="proxy-settings-error" />}
         <Table
           className="manual-proxy-table"
           rowKey="id"
