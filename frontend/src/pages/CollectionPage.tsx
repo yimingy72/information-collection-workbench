@@ -22,8 +22,7 @@ import {
   DeferredQueryResultsPanel,
   preloadQueryResultsPanel,
 } from '../components/DeferredQueryResultsPanel'
-import type { CollectionValues, ProviderId, QueryView, Run, SettingsView } from '../types'
-import { PROVIDER_OPTIONS } from '../types'
+import type { CollectionValues, QueryView, Run, SettingsView } from '../types'
 
 function QueryDuration({
   startedAt,
@@ -196,21 +195,11 @@ export function CollectionPage({
                 <RecentsBar recents={recents} onPick={onPick} onForget={onForget} />
               </Flex>
             </Form.Item>
-            <Form.Item
-              name="providers"
-              label="数据源"
-              rules={[{ required: true, type: 'array', min: 1, message: '请选择数据源' }]}
-            >
-              <Select
-                className="query-providers"
-                mode="multiple"
-                options={PROVIDER_OPTIONS.map((item) => ({ value: item.value, label: item.label }))}
-                maxTagCount={4}
-                allowClear={false}
-                showSearch={{ optionFilterProp: 'label' }}
-                placeholder="选择数据源"
-                style={{ width: 360 }}
-              />
+            <Form.Item name="providers" hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item label="数据源">
+              <Typography.Text>天眼查</Typography.Text>
             </Form.Item>
             <Form.Item name="depth" label="查询深度">
               <Select options={[1, 2, 3, 4, 5].map((value) => ({ value, label: `${value} 层` }))} style={{ width: 88 }} />
@@ -299,9 +288,7 @@ export function CollectionPage({
 export function valuesFromRun(run: Run): CollectionValues {
   return {
     keyword: run.keyword,
-    providers: (run.providers?.length ? run.providers : [run.provider]).filter((id): id is ProviderId =>
-      PROVIDER_OPTIONS.some((item) => item.value === id),
-    ),
+    providers: ['tianyancha'],
     depth: run.depth,
     holding_percent: Number(run.holding_percent),
   }

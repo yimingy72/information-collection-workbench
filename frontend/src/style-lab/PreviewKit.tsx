@@ -163,7 +163,7 @@ export function ResultLedger({ compactTitle = false }: { compactTitle?: boolean 
           <Typography.Title level={compactTitle ? 4 : 3} style={{ margin: 0 }}>
             小米科技有限责任公司
           </Typography.Title>
-          <Typography.Text type="secondary">天眼查、爱企查、快查、风鸟 · 1 层 · 持股 ≥ 100%</Typography.Text>
+          <Typography.Text type="secondary">天眼查 · 1 层 · 持股 ≥ 100%</Typography.Text>
         </div>
         <Space>
           <Tag color="warning">部分成功</Tag>
@@ -173,7 +173,7 @@ export function ResultLedger({ compactTitle = false }: { compactTitle?: boolean 
       <Alert
         type="warning"
         showIcon
-        message="风鸟未返回股东数据；快查深度 2 被限流。"
+        message="部分企业未返回股东数据；深度 2 查询被限流。"
         style={{ marginBottom: 12 }}
       />
       <Tabs
