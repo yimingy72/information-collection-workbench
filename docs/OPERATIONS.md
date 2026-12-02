@@ -108,6 +108,8 @@ du -sh /opt/ymicp/venv
 journalctl -u ymicp -o short-precise --no-pager | head -30
 ```
 
+本机实测（Ubuntu 22.04 / x86_64 / Python 3.12.16）：全新 venv 约 **180 MB**，首次 `pip install` 约 20 秒；从启动进程到 `GET /` 返回 200 约 **0.6～0.7 秒**。数值随网络、磁盘和 Python 版本变化，不作为容量承诺。未连接真实工信部目标；验证只覆盖 HTTP 路由、补丁加载和结构化错误。
+
 ### 并发参数
 
 先分清三层，避免把无效果的变量塞进错的服务：
