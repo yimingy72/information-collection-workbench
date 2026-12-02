@@ -318,6 +318,10 @@ class HunterProxyPoolService:
                 errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
                 quota_hit = True
                 break
+            except HunterProxyPoolBlocked:
+                # Retrying the remaining syntaxes cannot help when the key or
+                # domestic egress is missing; do not advance last_fetch_at.
+                raise
             except HunterProxyPoolError as exc:
                 errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
                 continue
