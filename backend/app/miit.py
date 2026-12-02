@@ -23,6 +23,7 @@ from app.icp_budget import (
 from app.repository import Repository
 from app.proxy_pool import (
     ICP_PROBE_URL,
+    PROXY_STATUS_DEAD,
     ProxyPoolError,
     manual_proxy_url,
     probe_egress,
@@ -221,7 +222,10 @@ def _proxy_budget_scopes(config: dict[str, Any]) -> dict[str, str]:
     """Map a route URL to the same shared-budget key YMICP uses for it."""
     scopes: dict[str, str] = {}
     for row in config.get("manual_proxies") or []:
-        if not row.get("enabled") or row.get("status") != "ready" or not row.get("id"):
+        # Mirror routing: enabled by the user and not quarantined. A transient
+        # ``error`` entry still routes and therefore still needs a budget scope.
+        if not row.get("enabled") or row.get("status") == PROXY_STATUS_DEAD \
+                or not row.get("id"):
             continue
         url = manual_proxy_url(row)
         if url:

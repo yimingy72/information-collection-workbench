@@ -139,7 +139,7 @@ async def test_retry_validates_scope_and_includes_successful_zero_in_default(rep
 async def test_live_collection_persists_zero_and_incomplete_without_using_cache_on_retry(repo,monkeypatch):
     run_id = await run(repo)
     proxy = await repo.create_manual_proxy(scheme='http',host='proxy.test',port=8080,username='',password='',enabled=True)
-    await repo.set_manual_proxy_result(proxy['id'],status='ready',latency_ms=1,error='',enabled=True)
+    await repo.record_manual_proxy_probe(proxy['id'],success=True,latency_ms=1,error='')
     await repo.upsert_icp_company_cache('无备案',[{'domain':'stale.test'}],1,miit.ICP_CACHE_VERSION,3600)
     async def page(client,name,page,**kwargs):
         return {'rows':[],'pages':1,'total':0} if name=='无备案' else {
@@ -162,7 +162,7 @@ async def test_subject_api_filters_and_retry_validation_without_live_worker(repo
     monkeypatch.setattr(main,'current_repo',lambda:repo)
     run_id=await run(repo)
     proxy=await repo.create_manual_proxy(scheme='socks5',host='proxy.test',port=1080,username='',password='',enabled=True)
-    await repo.set_manual_proxy_result(proxy['id'],status='ready',latency_ms=1,error='',enabled=True)
+    await repo.record_manual_proxy_probe(proxy['id'],success=True,latency_ms=1,error='')
     await repo.register_icp_companies(run_id,['未完成','已完成'])
     await repo.update_icp_company(run_id,'已完成','complete',record_count=0,reported_total=0)
     await repo.finish(run_id,'partial','天眼查：来源提示；ICP备案：未完成；公司具体错误')

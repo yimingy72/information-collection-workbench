@@ -36,6 +36,27 @@ class FakePool:
 
 
 @pytest.mark.asyncio
+async def test_probe_health_sql_owns_status_and_never_touches_enabled(tmp_path):
+    repo = Repository(FakePool(), tmp_path)
+
+    await repo.record_manual_proxy_probe(
+        uuid4(), success=False, error='timeout', disable_after_failures=7,
+    )
+    query, args = repo.pool.queries[-1]
+    assert 'enabled' not in query, 'a probe must never change the user intent'
+    assert "'dead'" in query and "'ok'" in query and "'error'" in query
+    assert args[4] == 7
+
+    await repo.record_manual_proxy_probe(uuid4(), success=True, latency_ms=9)
+    query, _ = repo.pool.queries[-1]
+    assert 'enabled' not in query and 'failure_count=CASE' in query
+
+    await repo.set_manual_proxy_result(uuid4(), status='testing')
+    query, _ = repo.pool.queries[-1]
+    assert 'enabled' not in query and 'failure_count' not in query
+
+
+@pytest.mark.asyncio
 async def test_migrate_takes_advisory_lock_before_schema_changes(tmp_path):
     migration = tmp_path / "001_test.sql"
     migration.write_text("SELECT 1;")

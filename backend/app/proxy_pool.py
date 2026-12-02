@@ -15,6 +15,25 @@ from app.icp_budget import IcpSharedRateLimited, retry_after_seconds
 ICP_PROBE_URL = "https://beian.miit.gov.cn/"
 logger = logging.getLogger(__name__)
 
+# Manual proxy health states. ``enabled`` is the user's intent (only explicit
+# user actions change it); ``status`` is health and only probes change it.
+PROXY_STATUS_CONFIGURED = "configured"
+PROXY_STATUS_TESTING = "testing"
+PROXY_STATUS_OK = "ok"
+PROXY_STATUS_ERROR = "error"
+PROXY_STATUS_DEAD = "dead"
+# Once a proxy is quarantined it is excluded from routing until a probe
+# succeeds; this shared cooldown is the soonest a re-test is accepted and is
+# what the "all proxies are dead" error reports as the recovery time.
+PROXY_DEAD_RECOVERY_SECONDS = 60.0
+_HEALTH_RANK = {
+    PROXY_STATUS_OK: 0,
+    "ready": 0,  # legacy rows before migration 046
+    PROXY_STATUS_CONFIGURED: 1,
+    PROXY_STATUS_TESTING: 2,
+    PROXY_STATUS_ERROR: 3,
+}
+
 
 class ProxyPoolError(RuntimeError):
     pass
@@ -98,10 +117,37 @@ def parse_proxy_batch(content: str) -> tuple[list[dict[str, Any]], list[dict[str
     return values, errors
 
 
+def _proxy_status(row: dict[str, Any]) -> str:
+    return str(row.get("status") or PROXY_STATUS_CONFIGURED).strip().lower()
+
+
+def _cooldown_seconds(row: dict[str, Any]) -> float:
+    try:
+        return max(0.0, float(row.get("cooldown_seconds") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def routable_manual_proxy_rows(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rows a query may use: user-enabled and not quarantined.
+
+    ``status == "error"`` stays routable on purpose. A single timeout or
+    connection reset is a blip, not a broken proxy; dropping it (or clearing
+    ``enabled``) is what turned one transient 429 into an empty pool.
+    """
+    rows = [
+        row for row in config.get("manual_proxies") or []
+        if row.get("enabled") and _proxy_status(row) != PROXY_STATUS_DEAD
+    ]
+    # Healthy entries first, then untested, then entries with consecutive
+    # failures (still routable, but at the tail). Stable for equal ranks.
+    rows.sort(key=lambda row: _HEALTH_RANK.get(_proxy_status(row), 2))
+    return rows
+
+
 def manual_proxy_urls(config: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(
-        url for row in config.get("manual_proxies") or []
-        if row.get("enabled") and row.get("status") == "ready"
+        url for row in routable_manual_proxy_rows(config)
         if (url := manual_proxy_url(row))
     ))
 
@@ -115,10 +161,51 @@ def managed_proxy_urls(config: dict[str, Any]) -> list[str]:
     ))
 
 
+def _dead_retry_seconds(rows: list[dict[str, Any]]) -> int:
+    """Soonest moment a quarantined entry accepts a re-test, in seconds."""
+    values = [_cooldown_seconds(row) for row in rows]
+    positive = [value for value in values if value > 0]
+    return int(round(min(positive))) if positive else 0
+
+
+def proxy_pool_notice(config: dict[str, Any]) -> str:
+    """Diagnose an unusable manual pool, with a recovery time when one exists.
+
+    Cooling is reported here but never filters routing: a proxy that is in a
+    shared cooldown still belongs to the pool, and the ICP scheduler waits it
+    out instead of failing the run.
+    """
+    rows = list(config.get("manual_proxies") or [])
+    if not rows:
+        return ""
+    enabled = [row for row in rows if row.get("enabled")]
+    if not enabled:
+        return "所有代理已手动停用，请在基础配置中启用后再查询"
+    routable = [row for row in enabled if _proxy_status(row) != PROXY_STATUS_DEAD]
+    if not routable:
+        retry = _dead_retry_seconds(enabled)
+        if retry > 0:
+            return (
+                f"所有代理连续失败已隔离（{len(enabled)} 个），"
+                f"最近一次 {retry} 秒后可重试"
+            )
+        return (
+            f"所有代理连续失败已隔离（{len(enabled)} 个），"
+            "可立即在基础配置中重新检测"
+        )
+    cooling = [row for row in routable if _cooldown_seconds(row) > 0]
+    if len(cooling) == len(routable):
+        return f"所有代理正在冷却，{_dead_retry_seconds(cooling)} 秒后恢复"
+    return ""
+
+
 def require_proxy_urls(config: dict[str, Any]) -> list[str]:
     urls = list(dict.fromkeys([*manual_proxy_urls(config), *managed_proxy_urls(config)]))
     if not urls:
-        raise ProxyPoolError("没有可用代理，请在基础配置中添加并检测 HTTP / SOCKS5 代理")
+        raise ProxyPoolError(
+            proxy_pool_notice(config)
+            or "没有可用代理，请在基础配置中添加并检测 HTTP / SOCKS5 代理"
+        )
     return urls
 
 

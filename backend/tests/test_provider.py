@@ -920,7 +920,7 @@ async def test_icp_single_manual_proxy_reuses_session_across_pages(monkeypatch):
                     "username": "user",
                     "password": "pass",
                     "enabled": True,
-                    "status": "ready",
+                    "status": "ok",
                 }],
             }
 
@@ -958,7 +958,7 @@ async def test_icp_fixed_proxy_limits_concurrency_per_node(monkeypatch):
                     "username": "user",
                     "password": "pass",
                     "enabled": True,
-                    "status": "ready",
+                    "status": "ok",
                 }],
             }
 
@@ -1001,7 +1001,7 @@ async def test_icp_manual_proxy_pool_parallelism_matches_ready_nodes(monkeypatch
                         "username": "",
                         "password": "",
                         "enabled": True,
-                        "status": "ready",
+                        "status": "ok",
                     }
                     for index in range(2)
                 ],
@@ -1047,7 +1047,7 @@ async def test_icp_manual_proxy_reuses_authentication_after_request_window(monke
                     "username": "user",
                     "password": "pass",
                     "enabled": True,
-                    "status": "ready",
+                    "status": "ok",
                 }],
             }
 

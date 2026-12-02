@@ -1252,7 +1252,14 @@ class Repository:
 
     async def get_runtime_config(self) -> dict[str, Any]:
         sessions = await self.pool.fetch("SELECT provider, cookie, expires_at, updated_at FROM provider_sessions")
-        manual_proxies = await self.pool.fetch("SELECT * FROM manual_proxy_nodes ORDER BY created_at, id")
+        manual_proxies = await self.pool.fetch(
+            """SELECT n.*,
+                      GREATEST(0, EXTRACT(EPOCH FROM b.cooldown_until - clock_timestamp()))
+                        AS cooldown_seconds
+                 FROM manual_proxy_nodes n
+                 LEFT JOIN icp_egress_budgets b ON b.budget_key = 'proxy:' || n.id::text
+                ORDER BY n.created_at, n.id"""
+        )
         managed_proxies = await self.pool.fetch(
             "SELECT id, url, status FROM proxy_pool_nodes WHERE status='active' "
             "ORDER BY last_ok_at DESC NULLS LAST, created_at, id"
@@ -1372,8 +1379,7 @@ class Repository:
         inserted = await self.pool.fetch(
             """INSERT INTO manual_proxy_nodes
                  (scheme,host,port,username,password,enabled,status,updated_at)
-               SELECT scheme,host,port,username,password,$2,
-                      CASE WHEN $2 THEN 'configured' ELSE 'disabled' END,clock_timestamp()
+               SELECT scheme,host,port,username,password,$2,'configured',clock_timestamp()
                  FROM jsonb_to_recordset($1::jsonb) AS p(
                    scheme TEXT,host TEXT,port INTEGER,username TEXT,password TEXT)
                ON CONFLICT (scheme,host,port,username) DO NOTHING RETURNING id""",
@@ -1401,7 +1407,7 @@ class Repository:
             """
             INSERT INTO manual_proxy_nodes
               (scheme, host, port, username, password, enabled, status, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $6 THEN 'configured' ELSE 'disabled' END, now())
+            VALUES ($1, $2, $3, $4, $5, $6, 'configured', now())
             RETURNING *
             """,
             scheme, host, port, username, password, enabled,
@@ -1431,11 +1437,21 @@ class Repository:
                    egress_checked_at=CASE WHEN scheme=$2 AND host=$3 AND port=$4 AND username=$5
                                       AND ($6 IS NULL OR password=$6) THEN egress_checked_at ELSE NULL END,
                    enabled=$7,
-                   status=CASE WHEN NOT $7 THEN 'disabled'
-                               WHEN status='ready' AND scheme=$2 AND host=$3 AND port=$4
-                                    AND username=$5 AND ($6 IS NULL OR password=$6) THEN 'ready'
-                               ELSE 'configured' END,
-                   last_error=CASE WHEN $7 THEN '' ELSE last_error END,
+                   status=CASE WHEN NOT $7 THEN status
+                               WHEN NOT (scheme=$2 AND host=$3 AND port=$4 AND username=$5
+                                         AND ($6 IS NULL OR password=$6)) THEN 'configured'
+                               WHEN status='dead' THEN 'configured'
+                               ELSE status END,
+                   failure_count=CASE WHEN $7 AND (status='dead'
+                                       OR NOT (scheme=$2 AND host=$3 AND port=$4 AND username=$5
+                                               AND ($6 IS NULL OR password=$6)))
+                                      THEN 0 ELSE failure_count END,
+                   latency_ms=CASE WHEN NOT (scheme=$2 AND host=$3 AND port=$4 AND username=$5
+                                             AND ($6 IS NULL OR password=$6))
+                                   THEN NULL ELSE latency_ms END,
+                   last_error=CASE WHEN NOT (scheme=$2 AND host=$3 AND port=$4 AND username=$5
+                                             AND ($6 IS NULL OR password=$6))
+                                   THEN '' ELSE last_error END,
                    updated_at=now()
              WHERE id=$1
             RETURNING *
@@ -1454,26 +1470,59 @@ class Repository:
         status: str,
         latency_ms: int | None = None,
         error: str = "",
-        enabled: bool | None = None,
-        egress_ip: str | None = None,
         expected_updated_at: Any = None,
     ) -> asyncpg.Record | None:
+        """Set an informational status (``testing``) only.
+
+        Deliberately cannot touch ``enabled`` or ``failure_count``: those are
+        the user's intent and the health counter, and this method is called
+        before a probe whose outcome is not known yet.
+        """
         return await self.pool.fetchrow(
             """
             UPDATE manual_proxy_nodes
                SET status=$2,
                    latency_ms=$3,
                    last_error=$4,
-                   enabled=COALESCE($5, enabled),
-                   egress_ip=$6::inet,
-                   egress_checked_at=CASE WHEN $2='ready' AND $6::inet IS NOT NULL THEN clock_timestamp() ELSE NULL END,
-                   failure_count=CASE WHEN $2='ready' THEN 0 WHEN $2='error' THEN failure_count + 1 ELSE failure_count END,
-                   last_tested_at=now(),
                    updated_at=now()
-             WHERE id=$1 AND ($7::timestamptz IS NULL OR updated_at=$7)
+             WHERE id=$1 AND ($5::timestamptz IS NULL OR updated_at=$5)
             RETURNING *
             """,
-            proxy_id, status, latency_ms, error, enabled, egress_ip, expected_updated_at,
+            proxy_id, status, latency_ms, error, expected_updated_at,
+        )
+
+    async def record_manual_proxy_probe(
+        self,
+        proxy_id: UUID,
+        *,
+        success: bool,
+        latency_ms: int | None = None,
+        error: str = "",
+        disable_after_failures: int = 5,
+        expected_updated_at: Any = None,
+    ) -> asyncpg.Record | None:
+        """Apply one probe outcome to health; ``enabled`` is never modified.
+
+        Success resets the counter to ``ok``. A failure increments it and
+        keeps the entry routable (``error``) until ``disable_after_failures``
+        consecutive failures quarantine it as ``dead``.
+        """
+        return await self.pool.fetchrow(
+            """
+            UPDATE manual_proxy_nodes
+               SET failure_count=CASE WHEN $2::boolean THEN 0 ELSE failure_count + 1 END,
+                   status=CASE WHEN $2::boolean THEN 'ok'
+                               WHEN failure_count + 1 >= $5::integer THEN 'dead'
+                               ELSE 'error' END,
+                   latency_ms=CASE WHEN $2::boolean THEN $3::integer ELSE NULL END,
+                   last_error=$4,
+                   last_tested_at=now(),
+                   updated_at=now()
+             WHERE id=$1 AND ($6::timestamptz IS NULL OR updated_at=$6)
+            RETURNING *
+            """,
+            proxy_id, success, latency_ms, error, max(1, int(disable_after_failures)),
+            expected_updated_at,
         )
 
     async def update_subdomain_api_settings(
@@ -1659,7 +1708,6 @@ class Repository:
             """UPDATE proxy_pool_nodes
                   SET status=CASE
                         WHEN $2 THEN 'active'
-                        WHEN status='probing' THEN 'dead'
                         WHEN fail_count + 1 >= $5 THEN 'dead'
                         ELSE status END,
                       latency_ms=CASE WHEN $2 THEN $3 ELSE latency_ms END,
@@ -1670,8 +1718,7 @@ class Repository:
                       last_error=$4,
                       disabled_at=CASE
                         WHEN $2 THEN NULL
-                        WHEN status='probing' OR fail_count + 1 >= $5
-                          THEN COALESCE(disabled_at, now())
+                        WHEN fail_count + 1 >= $5 THEN COALESCE(disabled_at, now())
                         ELSE disabled_at END
                 WHERE id=$1
                 RETURNING *""",

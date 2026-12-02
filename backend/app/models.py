@@ -347,6 +347,7 @@ class ManualProxyView(BaseModel):
     status: str
     latency_ms: int | None = None
     failure_count: int = 0
+    cooldown_seconds: float = 0.0
     last_error: str
     last_tested_at: datetime | None = None
     created_at: datetime
@@ -383,6 +384,7 @@ class SubdomainApiSettingsRequest(BaseModel):
 class SettingsResponse(BaseModel):
     manual_proxies: list[ManualProxyView] = Field(default_factory=list)
     proxy_pool: Literal["manual"] = "manual"
+    proxy_pool_notice: str = ""
     subdomain_api: SubdomainApiSettingsView = Field(default_factory=SubdomainApiSettingsView)
 
 

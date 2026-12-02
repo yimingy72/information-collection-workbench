@@ -28,6 +28,19 @@ def test_icp_cooldown_requeue_budget_defaults_to_three(monkeypatch):
         Settings(_env_file=None, icp_cooldown_max_requeues=11)
 
 
+def test_proxy_disable_after_failures_defaults_and_bounds(monkeypatch):
+    monkeypatch.delenv("PROXY_DISABLE_AFTER_FAILURES", raising=False)
+    assert Settings(_env_file=None).proxy_disable_after_failures == 5
+    monkeypatch.setenv("PROXY_DISABLE_AFTER_FAILURES", "1")
+    assert Settings(_env_file=None).proxy_disable_after_failures == 1
+    monkeypatch.setenv("PROXY_DISABLE_AFTER_FAILURES", "20")
+    assert Settings(_env_file=None).proxy_disable_after_failures == 20
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, proxy_disable_after_failures=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, proxy_disable_after_failures=21)
+
+
 def test_icp_lane_throttle_reads_environment(monkeypatch):
     monkeypatch.setenv("ICP_PROXY_REQUEST_LIMIT", "9")
     monkeypatch.setenv("ICP_PROXY_REQUEST_GAP_SECONDS", "1.25")

@@ -26,11 +26,11 @@
 
 ## 手动代理池
 
-`manual_proxy_nodes` 保存协议、主机、端口、用户名密码、启用状态、检测状态 / 延迟 / 错误。迁移 `033_manual_proxy_pool.sql` 增加 `socks5` / `socks5h` 协议，保留历史云凭证但关闭旧路由选择。
+`manual_proxy_nodes` 保存协议、主机、端口、用户名密码、启用状态、检测状态 / 延迟 / 错误。`enabled` 是用户意图（只有手动启停 / 删除会改），`status` 是健康（只有探测会改）：`configured` / `testing` / `ok` / `error`（仍参与选路）/ `dead`（连续失败达阈值，不参与选路）。迁移 `033_manual_proxy_pool.sql` 增加 `socks5` / `socks5h` 协议，保留历史云凭证但关闭旧路由选择；迁移 `046_proxy_health_semantics.sql` 拆分两套状态并一次性修复旧 429 处理误停用的入口。
 
 检测通过代理 GET `https://beian.miit.gov.cn/`，不发送认证或企业参数；该网站正常的 HTTP 521 JavaScript Cookie 验证页也属于连通。认证 API 需要完整会话，不能用未认证 GET 的 403 判定代理失效。TLS 证书必须通过校验。API 不访问出口回显站点，检测延迟仅计算网络操作，等待预算不计入延迟。旧出口字段仅保留历史兼容，不参与准入或限流。
 
-`require_proxy_urls()` 只接受 enabled + ready 的入口，没有节点时抛错；API 创建任务前检查，worker / collector 执行时再次读取配置。设置 API 仅返回 `has_password`，错误信息中的认证 URL 脱敏。更改代理地址或认证后需重新检测。
+`require_proxy_urls()` 接受 `enabled` 且 `status <> 'dead'` 的入口，`error` 排在 `ok` 之后仍参与选路；没有可路由入口时按“全部手动停用 / 全部 dead（带恢复秒数）/ 未配置”给出可诊断错误；全部冷却只在设置页提示“N 秒后恢复”，因为冷却中的入口仍留在池里等待，不会让查询立即失败。API 创建任务前检查，worker / collector 执行时再次读取配置。设置 API 仅返回 `has_password`，错误信息中的认证 URL 脱敏。更改代理地址或认证后需重新检测；探测永远不修改 `enabled`。
 
 `POST /settings/manual-proxies/batch-import` 校验文本 / JSON 并批量插入，数据库唯一键跳过重复而不覆盖原行；响应只含新增 / 重复 / 无效数量及脱敏错误。`batch-delete` 仅按所选 UUID 删除代理，不删除预算历史。两个入口均位于 `/api/v1` 下。
 
@@ -42,11 +42,11 @@
 
 `hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 复用 `subdomain_api_settings.hunter_key`，不新增明文副本。
 
-迁移 044 删除 043 早期草稿中的三条过宽 HTTP 语法，并在已升级库中补写 CONNECT 过滤语法。`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 enabled + ready 的手动节点，再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。
+迁移 044 删除 043 早期草稿中的三条过宽 HTTP 语法，并在已升级库中补写 CONNECT 过滤语法。`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 `enabled` 且 `status <> 'dead'` 的手动节点（按健康排序），再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。自动池节点同样只在连续失败达到其 `failure_threshold` 后才标 `dead`，单次探测失败不隔离。
 
 拉取流程：worker 的 `proxy_pool_loop` 按 `last_fetch_at + fetch_interval_seconds` 触发；API 的“立即拉取”通过 `running_at` 抢占同一语法。查询串先做 URL-safe base64，再 URL 编码，固定 `is_web=3`，不发送时间范围。返回的 `data.arr` 解析 `ip` / `port` / `protocol` / `base_protocol`，组装 `socks5://` 或 `http://`，按 URL 去重后以 `probing` upsert。第一页 `total` 超过 `HUNTER_MAX_TOTAL=5000` 时按“语法过宽，疑似未过滤代理特征”拒绝，不写任何节点；HTTP 内置语法使用 `protocol.banner="HTTP/1.1 200 Connection established"` 识别 CONNECT 开放代理。
 
-探测流程：复用 `probe_icp_proxy()` 对备案官网发一次 GET，外层使用 `SharedIcpLimiter.run('proxy:<node UUID>')` 和 `icp_http_request`，因此遵守每入口 5 次 / 8 秒、0.4 秒完成间隔与全局 429 冷却。成功写 `active`、延迟并清零连续失败；`probing` 首次失败直接 `dead`；`active` 达到失败阈值转 `dead` 并写 `disabled_at`；冷却中的节点只记错误、不累加失败。
+探测流程：复用 `probe_icp_proxy()` 对备案官网发一次 GET，外层使用 `SharedIcpLimiter.run('proxy:<node UUID>')` 和 `icp_http_request`，因此遵守每入口 5 次 / 8 秒、0.4 秒完成间隔与全局 429 冷却。成功写 `active`、延迟并清零连续失败；无论 `probing` 还是 `active`，都要连续失败达到 `failure_threshold` 才转 `dead` 并写 `disabled_at`，单次失败只累加失败计数；冷却中的节点只记错误、不累加失败，也不改启用状态。
 
 自动复检按每个节点的 `last_probe_at` 选择到期 active 与未完成 probing，默认并发 20；`cleanup_days` 按 `disabled_at` 删除过期 dead。worker 每分钟检查一次调度条件，实际拉取 / 复检仍由配置间隔决定。
 
@@ -88,7 +88,7 @@ YMICP 的连接可持续复用，认证仍独立遵守有效期：验证码认�
 
 浏览器 / worker 断线时，YMICP 在途操作继续持有租约；内部 88 秒总预算到达后取消并等操作退出才释放。数据库不可用、续租失败或代理被停用时禁止查询。429 在释放租约前持久化，认证接口的 Retry-After 同样生效。
 
-YMICP 不做出口验证，不按 TTL 重建认证。发出请求前复核入口身份及 ready 状态；内层仅对验证码失败重试，连接 / 传输错误立即返回外层换入口处理。每家最终失败以 `icp_company_failure` 记录完整名称、运行 ID、尝试数和错误，避免失败详情只剩前三项。
+YMICP 不做出口验证，不按 TTL 重建认证。发出请求前复核入口身份、`enabled` 与 `status <> 'dead'` 状态；内层仅对验证码失败重试，连接 / 传输错误立即返回外层换入口处理。每家最终失败以 `icp_company_failure` 记录完整名称、运行 ID、尝试数和错误，避免失败详情只剩前三项。
 
 所有 API、worker 和 YMICP 实例必须连接同一 PostgreSQL，先应用迁移 035，再使用新版本入口预算。旧 `ip:0.0.0.0` 和真实 IP 行保留历史，不再领取；升级前先结束在途任务，避免混用预算。用户确认代理独立出口；不进行出口探测，共出口别名须只启用一个入口。
 
@@ -119,7 +119,7 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 | `collection_runs` / `subdomain_runs` | 请求、状态、进度、错误、时间与租约 |
 | `entities` / `relationships` / `results` | 企业、投资与 ICP / 来源结果 |
 | `provider_sessions` | 历史登录 Cookie 与有效期（当前无读写，仅保留既有数据） |
-| `manual_proxy_nodes` | 代理协议、地址、认证、状态、工信部检测延迟与错误；历史出口列不再使用 |
+| `manual_proxy_nodes` | 代理协议、地址、认证、`enabled`（用户意图）、`status`（健康：configured / testing / ok / error / dead）、工信部检测延迟、连续失败计数与错误；历史出口列不再使用 |
 | `proxy_pool_nodes` | Hunter / 手动自动池节点、来源语法、active / probing / dead、延迟、成功失败计数与清理时间 |
 | `hunter_proxy_queries` | Hunter 查询语法、页数 / 每页条数、启停、拉取租约与最近命中 / total |
 | `proxy_pool_settings` | 拉取 / 复检间隔、探测并发、失败阈值、清理天数与最近任务状态 |
