@@ -81,7 +81,7 @@ async def test_hunter_search_uses_free_points_and_urlsafe_query():
     query = url.params
     assert "start_time" not in query
     assert "end_time" not in query
-    assert query["is_web"] == "1"
+    assert query["is_web"] == "3"
     assert query["page"] == "1"
     assert query["page_size"] == "10"
     assert decode_hunter_query(query["search"]) == syntax
@@ -334,3 +334,23 @@ def _raise(exc):
     async def runner(url):
         raise exc
     return runner
+
+
+@pytest.mark.asyncio
+async def test_fetch_enabled_queries_stops_immediately_on_quota(monkeypatch):
+    repo = FakeRepo(hunter_key="key")
+    repo.queries = [
+        {"id": uuid4(), "syntax": "a", "label": "first", "enabled": True},
+        {"id": uuid4(), "syntax": "b", "label": "second", "enabled": True},
+    ]
+    service = hpp.HunterProxyPoolService(repo)
+    calls = []
+
+    async def fake_fetch(query, **kwargs):
+        calls.append(query["label"])
+        raise hpp.HunterProxyPoolQuotaError("Hunter 权益积分不足，已回退免费额度")
+
+    monkeypatch.setattr(service, "fetch_query", fake_fetch)
+    with pytest.raises(hpp.HunterProxyPoolQuotaError):
+        await service.fetch_enabled_queries()
+    assert calls == ["first"]

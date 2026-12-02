@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 import httpx  # noqa: E402
 
-from app.hunter import encode_hunter_query, hunter_search  # noqa: E402
+from app.hunter import HunterQuotaError, encode_hunter_query, hunter_search  # noqa: E402
 
 SYNTAXES = [
     ("SOCKS5 中国电信",
@@ -44,6 +44,7 @@ async def main() -> int:
     parser.add_argument("--key", default=os.environ.get("HUNTER_API_KEY", ""))
     parser.add_argument("--proxy", default=os.environ.get("HUNTER_PROXY", ""))
     parser.add_argument("--page-size", type=int, default=10)
+    parser.add_argument("--gap", type=float, default=8.0)
     parser.add_argument("--allow-direct", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--syntax", action="append", default=[])
@@ -60,15 +61,25 @@ async def main() -> int:
     if args.proxy.strip():
         client_kwargs["proxy"] = args.proxy.strip()
     async with httpx.AsyncClient(**client_kwargs) as client:
-        for label, syntax in items:
+        quota_exhausted = False
+        for index, (label, syntax) in enumerate(items):
             row = {"label": label, "syntax": syntax,
                    "encoded": encode_hunter_query(syntax)}
+            if index:
+                await asyncio.sleep(max(0.0, args.gap))
+            if quota_exhausted:
+                row.update(total=None, returned=0, error="未验证：免费积分不足")
+                results.append(row)
+                continue
             try:
                 payload = await hunter_search(
                     client, key=args.key.strip(), syntax=syntax, page=1,
                     page_size=max(1, min(50, args.page_size)),
                 )
                 row.update(total=payload["total"], returned=len(payload["arr"]), error="")
+            except HunterQuotaError as exc:
+                row.update(total=None, returned=0, error=str(exc))
+                quota_exhausted = True
             except Exception as exc:  # noqa: BLE001 - report every failed syntax
                 row.update(total=None, returned=0, error=str(exc))
             results.append(row)

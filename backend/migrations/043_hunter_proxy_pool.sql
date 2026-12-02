@@ -52,6 +52,11 @@ INSERT INTO proxy_pool_settings (id) VALUES (1) ON CONFLICT DO NOTHING;
 
 -- Built-in syntaxes. They deliberately omit start_time/end_time so Hunter
 -- spends the free daily points instead of the paid equity points.
+-- Verified once on 2026-12-02 with is_web=3, page=1, page_size=10 and a
+domestic egress proxy. Totals at verification time:
+--   SOCKS5 中国电信 509; SOCKS5 中国联通 172; SOCKS5 中国移动 122;
+--   SOCKS5 中国高频端口 226; HTTP 中国电信 55909550;
+--   HTTP 中国联通 11143340; HTTP 200 中国 5102151.
 INSERT INTO hunter_proxy_queries (syntax, label, page_size, pages, enabled) VALUES
   ('protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国电信"',
    'SOCKS5 中国电信', 10, 1, TRUE),

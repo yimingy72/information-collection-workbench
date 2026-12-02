@@ -88,7 +88,19 @@ http://[2001:db8::1]:8080
 - 新节点先以 `probing` 入池，逐条复用 `probe_icp_proxy()` 访问备案官网；成功转 `active` 并记录毫秒延迟，首次失败直接 `dead`。
 - 默认每天拉取一次（最小 1 小时）、每 6 小时复检 active（最小 5 分钟）、连续失败 3 次转 `dead`、dead 超过 7 天自动删除。并发探测默认 20，配置上限 20；429 遵守 `IcpSharedRateLimited` 的全局共享冷却。
 
-内置默认语法由迁移 `043_hunter_proxy_pool.sql` 写入：SOCKS5 按电信 / 联通 / 移动和单向高频端口筛选，HTTP 按电信 / 联通和 `HTTP/1.1 200 OK` 筛选。语法可在前端编辑后立即重新拉取。
+内置默认语法由迁移 `043_hunter_proxy_pool.sql` 写入，并在 `2026-12-02` 以 `is_web=3`、`page=1`、`page_size=10`、国内出口代理各实测一次（`total` 为当时的 Hunter 返回值）：
+
+| 语法 | 用途 | 验证 total |
+| --- | --- | ---: |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国电信"` | SOCKS5 电信 | 509 |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国联通"` | SOCKS5 联通 | 172 |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国移动"` | SOCKS5 移动 | 122 |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.port_count<"2"&&ip.port>="5000"` | SOCKS5 高频端口 | 226 |
+| `protocol=="http"&&ip.country="CN"&&ip.isp="中国电信"` | HTTP 电信 | 55,909,550 |
+| `protocol=="http"&&ip.country="CN"&&ip.isp="中国联通"` | HTTP 联通 | 11,143,340 |
+| `protocol=="http"&&protocol.banner="HTTP/1.1 200 OK"&&ip.country="CN"` | HTTP 200 | 5,102,151 |
+
+语法可在前端编辑后立即重新拉取。批量拉取按 8 秒间隔发送，避免 Hunter 429；429 不消耗免费积分。
 
 ## 主体列表与备案补查
 

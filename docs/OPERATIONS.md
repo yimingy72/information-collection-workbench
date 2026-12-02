@@ -62,6 +62,7 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 - 手动“立即拉取”只占用该语法租约，失败原因写回语法行的 `last_error`；自动任务每分钟检查一次，只有到达 `last_fetch_at + fetch_interval_seconds` 才拉取。
 - `40204` 表示 Hunter 权益积分不足；请求本身不带 `start_time` / `end_time`，应使用每日免费积分。若仍频繁出现，确认 Key 的免费额度或降低页数。
+- 批量拉取默认每条语法间隔 8 秒、多页之间也间隔 8 秒。Hunter 的 429 不消耗免费积分；内置语法在 `2026-12-02` 各验证一次，total 依次为 509 / 172 / 122 / 226 / 55,909,550 / 11,143,340 / 5,102,151。
 - 探测复用备案官网检测：正常 521 Cookie 挑战页视为连通；遇到 429 写全局冷却并跳过剩余节点，不累加失败次数。`probing` 首次失败直接 dead；`active` 连续失败达到阈值才 dead。
 - 清理只删除 `disabled_at` 超过 `cleanup_days` 的 dead 节点，不清理 `icp_egress_budgets` 历史。
 - 如果 Hunter 返回 403，检查出口是否在国内；如果返回“没有可用代理”，先在手动代理区添加并检测一个国内出口。

@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 
 HUNTER_TIMEOUT = httpx.Timeout(25.0, connect=10.0, read=20.0, write=10.0, pool=5.0)
 AUTO_TICK_SECONDS = 60.0
+HUNTER_QUERY_GAP_SECONDS = 8.0
 MAX_PROBE_BATCH = 500
 
 _background_tasks: set[asyncio.Task[Any]] = set()
@@ -144,7 +145,7 @@ class HunterProxyPoolService:
                         break
                     if total and len(records) >= total:
                         break
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(HUNTER_QUERY_GAP_SECONDS)
             proxies = hunter_proxies(records)
             nodes = await self.repo.upsert_hunter_proxy_nodes(proxies, syntax)
         except asyncio.CancelledError:
@@ -304,7 +305,11 @@ class HunterProxyPoolService:
         records = 0
         pending_nodes: list[dict[str, Any]] = []
         quota_hit = False
-        for query in enabled:
+        for index, query in enumerate(enabled):
+            if index:
+                # Hunter rate-limits bursts; 429 does not consume points but
+                # would still fail this query for no reason.
+                await asyncio.sleep(HUNTER_QUERY_GAP_SECONDS)
             try:
                 result = await self.fetch_query(
                     query, probe_inline=False, background_probe=False
@@ -323,7 +328,7 @@ class HunterProxyPoolService:
             if probed.get("limited"):
                 errors.append(str(probed.get("message") or "共享冷却中"))
         if quota_hit:
-            raise HunterProxyPoolError("；".join(errors))
+            raise HunterProxyPoolQuotaError("；".join(errors))
         return {"queries": len(enabled), "records": records,
                 "nodes": len(pending_nodes), "errors": errors}
 

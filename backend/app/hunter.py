@@ -72,6 +72,8 @@ def _check_code(payload: dict[str, Any]) -> None:
         raise HunterError(
             f"Hunter 鉴权失败（{code}）：请检查 API Key，且请求必须走国内出口代理：{detail}"
         )
+    if code == 429:
+        raise HunterError(f"Hunter 接口限流（429）：{detail}；请保持 8 秒以上请求间隔")
     raise HunterError(f"Hunter 查询失败（{code}）：{detail}")
 
 
@@ -93,7 +95,7 @@ async def hunter_search(
     url = (
         f"{HUNTER_SEARCH_URL}?api-key={quote(key, safe='')}"
         f"&search={encode_hunter_query(syntax)}"
-        f"&page={page}&page_size={page_size}&is_web=1"
+        f"&page={page}&page_size={page_size}&is_web=3"
     )
     response = await client.get(url)
     if response.status_code == 403:
