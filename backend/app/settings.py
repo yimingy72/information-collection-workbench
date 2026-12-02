@@ -36,6 +36,14 @@ class Settings(BaseSettings):
     worker_poll_seconds: float = 1.0
     worker_lease_seconds: int = 120
     worker_concurrency: int = 2
+    # Graceful shutdown: stop claiming, let in-flight runs finish for at most
+    # this long, then cancel them and hand their leases back to the queue.
+    # Keep docker-compose stop_grace_period above this value.
+    worker_shutdown_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
+    # A crashing background loop is restarted after a short backoff; only this
+    # many consecutive crashes make the process give up and exit.
+    worker_loop_max_failures: int = Field(default=10, ge=1, le=100)
+    worker_loop_restart_seconds: float = Field(default=2.0, ge=0.1, le=60.0)
     provider_request_concurrency: int = Field(default=20, ge=1, le=64)
     provider_page_concurrency: int = Field(default=4, ge=1, le=8)
     # Absolute page ceiling for one Tianyancha traversal; hitting it is

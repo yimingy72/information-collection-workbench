@@ -122,6 +122,9 @@ services:
       SUBDOMAIN_WORKER_CONCURRENCY: ${SUBDOMAIN_WORKER_CONCURRENCY:-2}
       WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-120}
       WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-1}
+      WORKER_SHUTDOWN_TIMEOUT_SECONDS: ${WORKER_SHUTDOWN_TIMEOUT_SECONDS:-30}
+      WORKER_LOOP_MAX_FAILURES: ${WORKER_LOOP_MAX_FAILURES:-10}
+      WORKER_LOOP_RESTART_SECONDS: ${WORKER_LOOP_RESTART_SECONDS:-2}
       ICP_PROXY_CONCURRENCY_PER_NODE: ${ICP_PROXY_CONCURRENCY_PER_NODE:-1}
       ICP_PROXY_REQUEST_LIMIT: ${ICP_PROXY_REQUEST_LIMIT:-5}
       ICP_PROXY_REQUEST_GAP_SECONDS: ${ICP_PROXY_REQUEST_GAP_SECONDS:-0.4}
@@ -129,6 +132,11 @@ services:
     extra_hosts:
     - host.docker.internal:host-gateway
     restart: unless-stopped
+    # Graceful shutdown lets in-flight runs finish for up to
+    # WORKER_SHUTDOWN_TIMEOUT_SECONDS (30 s) before they are cancelled and
+    # their leases are handed back. Compose defaults to 10 s, which would
+    # SIGKILL the worker first and leave every run to the 120 s lease expiry.
+    stop_grace_period: 40s
     depends_on:
       postgres:
         condition: service_healthy

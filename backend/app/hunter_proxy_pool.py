@@ -15,6 +15,7 @@ from app.hunter import (
     hunter_proxies,
     hunter_search,
 )
+from app.concurrency import sleep_or_stop
 from app.icp_budget import (
     IcpProxyCooling,
     IcpSharedRateLimited,
@@ -398,25 +399,36 @@ class HunterProxyPoolService:
         return await self.repo.delete_dead_proxy_pool_nodes(value)
 
 
-async def proxy_pool_loop(repo: Repository) -> None:
-    """Worker-side scheduler for Hunter fetch, re-probe and cleanup."""
+async def proxy_pool_tick(repo: Repository) -> None:
+    """One scheduler tick: due Hunter fetch, due re-probe, dead-node cleanup.
+
+    Exceptions are intentionally not swallowed here: ``app.worker`` supervises
+    the loop, counts consecutive failures and restarts it with a backoff.
+    """
     service = HunterProxyPoolService(repo)
-    while True:
+    settings = await repo.get_proxy_pool_settings()
+    fetch_result = await service.fetch_due()
+    if not fetch_result.get("skipped"):
+        log.info("hunter proxy fetch: %s", fetch_result)
+    probe_result = await service.probe_due()
+    if not probe_result.get("skipped"):
+        log.info("hunter proxy probe: ok=%s failed=%s skipped=%s",
+                 probe_result.get("ok"), probe_result.get("failed"),
+                 probe_result.get("skipped"))
+    deleted = await service.cleanup(int(settings.get("cleanup_days") or 7))
+    if deleted:
+        log.info("hunter proxy cleanup removed %s dead nodes", deleted)
+
+
+async def proxy_pool_loop(repo: Repository, stop: asyncio.Event | None = None) -> None:
+    """Standalone scheduler loop; the worker supervises the tick instead."""
+    stop = stop if stop is not None else asyncio.Event()
+    while not stop.is_set():
         try:
-            settings = await repo.get_proxy_pool_settings()
-            fetch_result = await service.fetch_due()
-            if not fetch_result.get("skipped"):
-                log.info("hunter proxy fetch: %s", fetch_result)
-            probe_result = await service.probe_due()
-            if not probe_result.get("skipped"):
-                log.info("hunter proxy probe: ok=%s failed=%s skipped=%s",
-                         probe_result.get("ok"), probe_result.get("failed"),
-                         probe_result.get("skipped"))
-            deleted = await service.cleanup(int(settings.get("cleanup_days") or 7))
-            if deleted:
-                log.info("hunter proxy cleanup removed %s dead nodes", deleted)
+            await proxy_pool_tick(repo)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - keep the scheduler alive
             log.exception("hunter proxy pool tick failed")
-        await asyncio.sleep(AUTO_TICK_SECONDS)
+        if await sleep_or_stop(stop, AUTO_TICK_SECONDS):
+            break
