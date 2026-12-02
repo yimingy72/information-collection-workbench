@@ -16,6 +16,7 @@ async def test_missing_total_keeps_rows_but_never_succeeds_or_caches(monkeypatch
 
     monkeypatch.setattr(miit, "_fetch_page", fetch)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
     repo = CacheRepo()
     errors = await miit._collect_icp(repo, uuid4(), ["示例公司"])
     assert "未返回 total" in errors[0]
@@ -198,6 +199,61 @@ async def test_enterprise_fails_only_after_the_cooldown_requeue_limit(monkeypatc
     assert '全局冷却重试 2 次后仍失败' in errors[0]
 
 
+@pytest.mark.asyncio
+async def test_cooldown_requeue_inside_a_retry_round_is_still_the_same_round(monkeypatch, caplog):
+    """A deferral must not turn one retry round into two.
+
+    Round 0 fails A, the retry round arms the run-wide cooldown before A's
+    first page, and the requeue puts A back in the *same* round queue. The
+    final report therefore still says one retry round, not two.
+    """
+    calls: list[str] = []
+    round_takes: list[bool] = []
+    retry_round_started = False
+    original_record = miit._record_company
+
+    async def record(repo, run_id, name, status, **values):
+        nonlocal retry_round_started
+        await original_record(repo, run_id, name, status, **values)
+        if status == 'running' and len(calls) == 1:
+            # Round 0 already failed once: this is the retry-round take.
+            retry_round_started = True
+            round_takes.append(True)
+            loop = asyncio.get_running_loop()
+            miit._icp_cooldowns[loop] = loop.time() + 0.01
+
+    async def fetch(client, keyword, page, **kwargs):
+        calls.append(keyword)
+        raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+
+    monkeypatch.setattr(miit, '_record_company', record)
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_MAX_ATTEMPTS', 1)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_ROUNDS', 1)
+    monkeypatch.setattr(miit, 'ICP_PROXY_ERROR_RETRIES', 0)
+    monkeypatch.setattr(miit, 'ICP_COOLDOWN_MAX_REQUEUES', 2)
+    monkeypatch.setattr(miit.settings, 'icp_proxy_request_gap_seconds', 0)
+    monkeypatch.setattr(miit.settings, 'icp_batch_pause_seconds', 0)
+    miit._icp_cooldowns.clear()
+    try:
+        with caplog.at_level('WARNING', logger='app.miit'):
+            errors = await asyncio.wait_for(miit._collect_icp(CacheRepo(), uuid4(), ['A']), 6)
+    finally:
+        miit._icp_cooldowns.clear()
+
+    assert retry_round_started
+    # Round 0 spent the only page request; every retry-round take met the armed
+    # cooldown, so the requeues sent nothing and ended in the requeue cap.
+    assert calls == ['A']
+    assert '全局冷却重试 2 次后仍失败' in errors[0]
+    assert '二轮重试仍失败' in errors[0]
+    assert '因全局冷却重新入队 2 次' in errors[0]
+    failure_log = [item for item in caplog.text.splitlines() if 'icp_company_failure' in item]
+    # The deferral must not turn one retry round into two.
+    assert failure_log and '"retry_rounds": 1' in failure_log[-1]
+
+
 def icp_row(domain: str = "example.com", licence: str = "京ICP备1号") -> dict:
     return {
         "mainId": "main-1",
@@ -216,6 +272,17 @@ class CacheRepo:
         self.results = []
         self.stats = []
         self.cache_writes = []
+        self.registered = []
+        self.statuses = {}
+
+    async def register_icp_companies(self, run_id, names):
+        self.registered.extend(names)
+
+    async def update_icp_company(self, run_id, name, status, **values):
+        self.statuses.setdefault(name, []).append((status, values))
+
+    def final_state(self, name):
+        return self.statuses[name][-1]
 
     async def get_icp_company_caches(self, names, version):
         assert version == miit.ICP_CACHE_VERSION
@@ -275,8 +342,11 @@ async def test_fresh_complete_cache_skips_live_request(monkeypatch):
 async def test_live_icp_warms_ready_proxies_before_queries(monkeypatch):
     warmups = []
 
-    async def warmup(client, proxies, *, run_id=None):
+    async def warmup(client, proxies, *, run_id=None, on_lane_ready=None, skip_route=None):
         warmups.append((list(proxies), run_id))
+        if on_lane_ready is not None:
+            for index in range(len(proxies)):
+                await on_lane_ready(index)
         return {"requested": len(proxies), "warmed": len(proxies), "reused": 0, "failed": 0, "skipped": 0}
 
     async def fetch(*_args, **_kwargs):
@@ -514,7 +584,7 @@ async def test_live_icp_uses_configured_lane_throttle(monkeypatch):
     captured = {}
     real_scheduler = miit._IcpProxyPoolScheduler
 
-    def capture_scheduler(routes, request_limit, pause_seconds=0.0, min_interval_seconds=0.0):
+    def capture_scheduler(routes, request_limit, pause_seconds=0.0, min_interval_seconds=0.0, **kwargs):
         captured.update(
             routes=list(routes),
             request_limit=request_limit,
@@ -524,6 +594,7 @@ async def test_live_icp_uses_configured_lane_throttle(monkeypatch):
         return real_scheduler(
             routes, request_limit,
             pause_seconds=pause_seconds, min_interval_seconds=min_interval_seconds,
+            **kwargs,
         )
 
     async def noop_warmup(*_args, **_kwargs):
@@ -544,3 +615,271 @@ async def test_live_icp_uses_configured_lane_throttle(monkeypatch):
     assert captured["pause_seconds"] == 9.5
     assert captured["min_interval_seconds"] == 1.25
     assert captured["routes"]
+
+
+@pytest.mark.asyncio
+async def test_queries_start_before_every_proxy_finishes_warmup(monkeypatch):
+    """A warm lane serves while the rest of the pool is still warming."""
+    warmup_started = asyncio.Event()
+    release_warmup = asyncio.Event()
+    queried = asyncio.Event()
+
+    async def warmup(client, routes, *, run_id=None, on_lane_ready=None, skip_route=None):
+        warmup_started.set()
+        await on_lane_ready(0)
+        await release_warmup.wait()
+        for index in range(1, len(routes)):
+            await on_lane_ready(index)
+        return {"requested": len(routes), "warmed": len(routes),
+                "reused": 0, "failed": 0, "skipped": 0}
+
+    async def fetch(*_args, **_kwargs):
+        queried.set()
+        return {"rows": [], "pages": 1, "total": 0}
+
+    monkeypatch.setattr(miit, "_warmup_ready_proxies", warmup)
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+
+    task = asyncio.create_task(miit._collect_icp(CacheRepo(), uuid4(), ["示例公司"]))
+    await asyncio.wait_for(warmup_started.wait(), 1)
+    await asyncio.wait_for(queried.wait(), 1)
+    assert not release_warmup.is_set()
+    release_warmup.set()
+    assert await asyncio.wait_for(task, 2) == []
+
+
+@pytest.mark.asyncio
+async def test_warmup_activates_lane_when_upstream_fails(monkeypatch):
+    ready = []
+
+    class Client:
+        async def post(self, *_args, **_kwargs):
+            raise RuntimeError("connection refused")
+
+    summary = await miit._warmup_ready_proxies(
+        Client(), ["http://proxy.test:8080"], on_lane_ready=ready.append,
+    )
+    assert summary["failed"] == 1
+    assert ready == [0]
+
+
+@pytest.mark.asyncio
+async def test_warmup_uses_one_session_per_lane(monkeypatch):
+    sessions = []
+    ready = []
+
+    class Client:
+        async def post(self, _path, **kwargs):
+            import httpx
+            sessions.append(kwargs["json"]["session_key"])
+            return httpx.Response(200, json={"code": 200})
+
+    summary = await miit._warmup_ready_proxies(
+        Client(), ["http://proxy.test:8080", "http://proxy.test:8080"],
+        on_lane_ready=ready.append,
+    )
+    assert summary["warmed"] == 2
+    assert len(set(sessions)) == 2
+    assert ready == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_second_round_recovers_a_failed_company(monkeypatch):
+    calls = {}
+
+    async def fetch(_client, name, _page, **_kwargs):
+        calls[name] = calls.get(name, 0) + 1
+        if name == "偶发失败" and calls[name] == 1:
+            raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+        return {"rows": [], "pages": 1, "total": 0}
+
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 1)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    repo = CacheRepo()
+
+    errors = await miit._collect_icp(repo, uuid4(), ["健康公司", "偶发失败"])
+
+    assert errors == []
+    assert calls == {"健康公司": 1, "偶发失败": 2}
+    assert repo.final_state("偶发失败")[0] == "complete"
+    assert repo.final_state("偶发失败")[1]["record_count"] == 0
+    assert repo.final_state("偶发失败")[1]["reported_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_second_round_exhaustion_marks_the_final_failure(monkeypatch):
+    async def fetch(*_args, **_kwargs):
+        raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 1)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    repo = CacheRepo()
+
+    errors = await miit._collect_icp(repo, uuid4(), ["坏公司"])
+
+    assert len(errors) == 1 and "二轮重试仍失败" in errors[0]
+    status, values = repo.final_state("坏公司")
+    assert status == "incomplete"
+    assert "二轮重试仍失败" in values["reason"]
+    assert values["record_count"] == 0
+    # The first-round failure reason must not survive the final write.
+    assert len(repo.statuses["坏公司"]) >= 3
+
+
+@pytest.mark.asyncio
+async def test_retry_rounds_zero_disables_the_second_pass(monkeypatch):
+    calls = []
+
+    async def fetch(_client, name, _page, **_kwargs):
+        calls.append(name)
+        raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+
+    errors = await miit._collect_icp(CacheRepo(), uuid4(), ["坏公司"])
+
+    assert len(errors) == 1
+    assert calls == ["坏公司"]
+
+
+@pytest.mark.asyncio
+async def test_each_company_persists_its_final_state(monkeypatch):
+    async def fetch(_client, name, _page, **_kwargs):
+        if name == "有备案":
+            return {"rows": [icp_row()], "pages": 1, "total": 1}
+        if name == "无备案":
+            return {"rows": [], "pages": 1, "total": 0}
+        raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    repo = CacheRepo()
+
+    errors = await miit._collect_icp(repo, uuid4(), ["有备案", "无备案", "失败"])
+
+    assert len(errors) == 1 and "失败" in errors[0]
+    status, values = repo.final_state("有备案")
+    assert status == "complete" and values["record_count"] == 1
+    assert values["reported_total"] == 1
+    status, values = repo.final_state("无备案")
+    assert status == "complete" and values["record_count"] == 0
+    assert values["reported_total"] == 0
+    status, values = repo.final_state("失败")
+    assert status == "incomplete" and values["reason"]
+
+
+@pytest.mark.asyncio
+async def test_lane_expansion_keeps_one_budget_per_egress(monkeypatch):
+    """Configuring two lanes per proxy must not create two 5-page buckets."""
+    captured = {}
+    real_scheduler = miit._IcpProxyPoolScheduler
+
+    def capture_scheduler(routes, request_limit, pause_seconds=0.0, min_interval_seconds=0.0, **kwargs):
+        scheduler = real_scheduler(
+            routes, request_limit,
+            pause_seconds=pause_seconds, min_interval_seconds=min_interval_seconds, **kwargs,
+        )
+        captured["routes"] = list(routes)
+        captured["scheduler"] = scheduler
+        return scheduler
+
+    class Repo(CacheRepo):
+        async def get_runtime_config(self):
+            return proxy_config(1)
+
+    async def warmup(*_args, on_lane_ready=None, **_kwargs):
+        if on_lane_ready is not None:
+            await on_lane_ready(0)
+            await on_lane_ready(1)
+        return {}
+
+    async def fetch(*_args, **_kwargs):
+        return {"rows": [], "pages": 1, "total": 0}
+
+    monkeypatch.setattr(miit.settings, "icp_proxy_concurrency_per_node", 2)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit, "_IcpProxyPoolScheduler", capture_scheduler)
+    monkeypatch.setattr(miit, "_warmup_ready_proxies", warmup)
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+
+    assert await miit._collect_icp(Repo(), uuid4(), ["示例公司"]) == []
+
+    scheduler = captured["scheduler"]
+    assert captured["routes"] == ["http://proxy0.test:8080", "http://proxy0.test:8080"]
+    assert scheduler.egresses == ["http://proxy0.test:8080"]
+    assert len(scheduler.used) == 1
+    assert len(scheduler.busy) == 2
+
+
+@pytest.mark.asyncio
+async def test_second_round_prefers_a_surviving_egress(monkeypatch):
+    """The retry round must not be pinned to the egress that just failed."""
+    seen = []
+
+    async def fetch(_client, name, _page, route_proxy="", **_kwargs):
+        seen.append((name, route_proxy))
+        failed_before = sum(1 for item_name, _proxy in seen[:-1] if item_name == "偶发失败")
+        if name == "偶发失败" and not failed_before:
+            raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+        return {"rows": [], "pages": 1, "total": 0}
+
+    class Repo(CacheRepo):
+        async def get_runtime_config(self):
+            return proxy_config(2)
+
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 1)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+
+    assert await miit._collect_icp(Repo(), uuid4(), ["偶发失败", "健康公司"]) == []
+
+    attempts = [proxy for name, proxy in seen if name == "偶发失败"]
+    assert len(attempts) == 2
+    assert attempts[0] != attempts[1]
+
+
+@pytest.mark.asyncio
+async def test_warmup_skips_dead_egress_without_shifting_lane_indices(monkeypatch):
+    """Dead exits are skipped by URL; warm callbacks keep scheduler lane indices."""
+    ready = []
+    sessions = []
+
+    class Client:
+        async def post(self, _path, **kwargs):
+            import httpx
+            sessions.append(kwargs["json"]["session_key"])
+            return httpx.Response(200, json={"code": 200})
+
+    summary = await miit._warmup_ready_proxies(
+        Client(), ["http://a", "http://a", "http://b", "http://b"],
+        on_lane_ready=ready.append,
+        skip_route=lambda route: route == "http://a",
+    )
+
+    assert ready == [2, 3]
+    assert summary["requested"] == 2 and summary["egresses"] == 1
+    assert len(set(sessions)) == 2

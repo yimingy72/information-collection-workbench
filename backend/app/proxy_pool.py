@@ -145,6 +145,72 @@ def redact_proxy_error(exc: Exception) -> str:
     return text[:500] or type(exc).__name__
 
 
+async def _tcp_reachable(host: str, port: int, timeout: float) -> None:
+    """Prove the proxy listener accepts a TCP connection within ``timeout``."""
+    writer = None
+    try:
+        async with asyncio.timeout(timeout):
+            _reader, writer = await asyncio.open_connection(host, port)
+    except (OSError, TimeoutError) as exc:
+        raise ProxyPoolError("TCP 连接失败或超时") from exc
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                async with asyncio.timeout(1):
+                    await writer.wait_closed()
+            except (OSError, TimeoutError):
+                pass
+
+
+async def probe_egress(
+    proxy: str,
+    *,
+    connect_timeout: float = 3.0,
+    http_timeout: float = 8.0,
+) -> None:
+    """Cheap lane probe before a proxy is handed a full ICP page session.
+
+    A hung exit accepts TCP but never answers MIIT, so a connect-only check
+    would still burn the 90s page timeout. Probe both layers: TCP first, then
+    one homepage request. 200 and 521 are both healthy (521 is the JS-cookie
+    challenge). 429 is reported as shared rate limiting instead of a dead
+    exit so a rate-limited but working proxy is not quarantined.
+    """
+    parsed = parse_proxy_url(proxy)
+    connect_timeout = max(0.5, min(float(connect_timeout), 15.0))
+    http_timeout = max(0.5, min(float(http_timeout), 60.0))
+    label = redact_proxy_url(proxy)
+    try:
+        await _tcp_reachable(parsed["host"], int(parsed["port"]), connect_timeout)
+    except ProxyPoolError as exc:
+        raise ProxyPoolError(f"代理 {label} {exc}") from None
+
+    try:
+        async with asyncio.timeout(http_timeout):
+            async with httpx.AsyncClient(
+                proxy=proxy,
+                timeout=httpx.Timeout(http_timeout),
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
+                response = await client.get(ICP_PROBE_URL)
+    except httpx.TimeoutException as exc:
+        raise ProxyPoolError(f"代理 {label} 访问工信部超时（{http_timeout:g} 秒）") from exc
+    except TimeoutError as exc:
+        raise ProxyPoolError(f"代理 {label} 访问工信部硬超时（{http_timeout:g} 秒）") from exc
+    except (httpx.HTTPError, OSError) as exc:
+        raise ProxyPoolError(
+            f"代理 {label} 访问工信部失败：{redact_proxy_error(exc)}"
+        ) from exc
+    if response.status_code == 429:
+        raise IcpSharedRateLimited(
+            retry_after_seconds(response.headers.get("Retry-After", "8")), upstream=True
+        )
+    if response.status_code not in (200, 521):
+        raise ProxyPoolError(f"代理 {label} 访问工信部返回 HTTP {response.status_code}")
+
+
 async def probe_icp_proxy(proxy: str) -> int:
     started = asyncio.get_running_loop().time()
     async with asyncio.timeout(10):

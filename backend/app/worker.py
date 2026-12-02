@@ -72,7 +72,7 @@ class LeaseRegistry:
                     handed_back = await repo.release_run(run_id, lease_id)
                 else:
                     handed_back = await repo.release_subdomain_run(run_id, lease_id)
-            except Exception:  # noqa: BLE001 - shutdown must keep going
+            except Exception:  # shutdown must keep going
                 log.warning("释放 %s 任务 %s 的租约失败", kind, run_id, exc_info=True)
                 continue
             self.discard(kind, run_id)
@@ -343,7 +343,7 @@ async def _supervise(
             failures = 0
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - restart instead of taking the process down
+        except Exception:  # restart instead of taking the process down
             failures += 1
             log.exception(
                 "后台循环 %s 连续异常 %s/%s 次", name, failures, max_failures
@@ -416,13 +416,13 @@ async def run_worker() -> None:
             released = await leases.release_all(repo)
             if released:
                 log.warning("退出前已把 %s 个在途任务放回队列", released)
-        except Exception:  # noqa: BLE001 - shutdown must still close the pool
+        except Exception:  # shutdown must still close the pool
             log.exception("退出前释放租约失败")
         finally:
             configure_investment_budget(None)
             try:
                 await pool.close()
-            except Exception:  # noqa: BLE001 - exit regardless
+            except Exception:  # exit regardless
                 log.exception("关闭数据库连接池失败")
             restore_shutdown_handlers(previous_handlers)
     if failure is not None:

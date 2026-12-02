@@ -147,7 +147,12 @@ class Repository:
                     """SELECT count(*) all_count,
                               count(*) FILTER(WHERE status<>'complete') pending_count,
                               count(*) FILTER(WHERE status='complete' AND record_count=0) empty_count,
-                              count(*) FILTER(WHERE status='complete' AND record_count>0) found_count
+                              count(*) FILTER(WHERE status='complete' AND record_count>0) found_count,
+                              count(*) FILTER(WHERE status='incomplete') failed_state_count,
+                              count(*) FILTER(WHERE status='complete' AND record_count>0) complete_state_count,
+                              count(*) FILTER(WHERE status='complete' AND record_count=0) zero_state_count,
+                              count(*) FILTER(WHERE status IN ('pending','running')) pending_state_count,
+                              count(*) FILTER(WHERE status='unknown') unknown_state_count
                          FROM icp_company_queries WHERE run_id=$1""", run_id,
                 )
                 rows = await connection.fetch(
@@ -161,6 +166,25 @@ class Repository:
         total = (values['all_count'] if view=='all' else values['pending_count'] if view=='pending'
                  else values['empty_count'] if view=='empty' else values['pending_count']+values['empty_count'])
         return {'items':[dict(row) for row in rows], 'total':total, 'counts':values}
+
+    async def icp_company_states(self, run_id: UUID) -> dict[str, int]:
+        """Final-state summary for one run: total = sum of the four outcomes.
+
+        ``complete`` means records were found, ``zero`` means the query proved
+        there are none, ``failed`` means the last retry round still failed, and
+        ``pending`` covers queued/running subjects. ``unknown`` only exists for
+        legacy runs whose earlier verification was not recorded.
+        """
+        row = await self.pool.fetchrow(
+            """SELECT count(*) AS total,
+                      count(*) FILTER(WHERE status IN ('pending','running')) AS pending,
+                      count(*) FILTER(WHERE status='complete' AND record_count>0) AS complete,
+                      count(*) FILTER(WHERE status='complete' AND record_count=0) AS zero,
+                      count(*) FILTER(WHERE status='incomplete') AS failed,
+                      count(*) FILTER(WHERE status='unknown') AS unknown
+                 FROM icp_company_queries WHERE run_id=$1""", run_id,
+        )
+        return {key: int(value or 0) for key, value in dict(row).items()}
 
     async def create_icp_retry(self, run_id: UUID, names: list[str] | None = None) -> UUID:
         async with self.pool.acquire() as connection:

@@ -8,6 +8,7 @@ from typing import Any, AsyncIterator, Iterable
 
 import httpx
 
+from app.concurrency import sleep_or_stop
 from app.hunter import (
     HunterError,
     HunterQuotaError,
@@ -15,7 +16,6 @@ from app.hunter import (
     hunter_proxies,
     hunter_search,
 )
-from app.concurrency import sleep_or_stop
 from app.icp_budget import (
     IcpProxyCooling,
     IcpSharedRateLimited,

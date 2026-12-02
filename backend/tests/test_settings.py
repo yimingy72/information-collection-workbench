@@ -98,3 +98,108 @@ def test_tianyancha_guard_defaults_and_bounds(monkeypatch):
     ):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **{field: value})
+
+
+def test_icp_egress_health_defaults(monkeypatch):
+    for name in (
+        "ICP_EGRESS_FAILURE_THRESHOLD",
+        "ICP_EGRESS_RECOVERY_SECONDS",
+        "ICP_EGRESS_SUCCESS_THRESHOLD",
+        "ICP_PROBE_ENABLED",
+        "ICP_PROBE_CONNECT_TIMEOUT_SECONDS",
+        "ICP_PROBE_HTTP_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    configured = Settings(_env_file=None)
+    assert configured.icp_egress_failure_threshold == 3
+    assert configured.icp_egress_recovery_seconds == 600.0
+    assert configured.icp_egress_success_threshold == 2
+    assert configured.icp_probe_enabled is True
+    assert configured.icp_probe_connect_timeout_seconds == 3.0
+    assert configured.icp_probe_http_timeout_seconds == 8.0
+
+
+def test_icp_egress_health_reads_environment(monkeypatch):
+    monkeypatch.setenv("ICP_EGRESS_FAILURE_THRESHOLD", "4")
+    monkeypatch.setenv("ICP_EGRESS_RECOVERY_SECONDS", "900")
+    monkeypatch.setenv("ICP_EGRESS_SUCCESS_THRESHOLD", "3")
+    monkeypatch.setenv("ICP_PROBE_ENABLED", "false")
+    monkeypatch.setenv("ICP_PROBE_CONNECT_TIMEOUT_SECONDS", "5")
+    monkeypatch.setenv("ICP_PROBE_HTTP_TIMEOUT_SECONDS", "12")
+    configured = Settings(_env_file=None)
+    assert configured.icp_egress_failure_threshold == 4
+    assert configured.icp_egress_recovery_seconds == 900.0
+    assert configured.icp_egress_success_threshold == 3
+    assert configured.icp_probe_enabled is False
+    assert configured.icp_probe_connect_timeout_seconds == 5.0
+    assert configured.icp_probe_http_timeout_seconds == 12.0
+
+
+def test_icp_egress_health_accepts_inclusive_bounds():
+    configured = Settings(
+        _env_file=None,
+        icp_egress_failure_threshold=1,
+        icp_egress_recovery_seconds=30.0,
+        icp_egress_success_threshold=1,
+        icp_probe_connect_timeout_seconds=1.0,
+        icp_probe_http_timeout_seconds=1.0,
+    )
+    assert configured.icp_egress_failure_threshold == 1
+    assert configured.icp_probe_connect_timeout_seconds == 1.0
+
+    configured = Settings(
+        _env_file=None,
+        icp_egress_failure_threshold=10,
+        icp_egress_recovery_seconds=3600.0,
+        icp_egress_success_threshold=5,
+        icp_probe_connect_timeout_seconds=15.0,
+        icp_probe_http_timeout_seconds=60.0,
+    )
+    assert configured.icp_egress_failure_threshold == 10
+    assert configured.icp_probe_http_timeout_seconds == 60.0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("icp_egress_failure_threshold", 0),
+        ("icp_egress_failure_threshold", 11),
+        ("icp_egress_recovery_seconds", 29.9),
+        ("icp_egress_recovery_seconds", 3600.1),
+        ("icp_egress_success_threshold", 0),
+        ("icp_egress_success_threshold", 6),
+        ("icp_probe_connect_timeout_seconds", 0.9),
+        ("icp_probe_connect_timeout_seconds", 15.1),
+        ("icp_probe_http_timeout_seconds", 0.9),
+        ("icp_probe_http_timeout_seconds", 60.1),
+    ],
+)
+def test_icp_egress_health_rejects_out_of_range(field, value):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{field: value})
+
+
+def test_icp_retry_rounds_default_and_bounds(monkeypatch):
+    monkeypatch.delenv("ICP_COMPANY_RETRY_ROUNDS", raising=False)
+    assert Settings(_env_file=None).icp_company_retry_rounds == 1
+    assert Settings(_env_file=None, icp_company_retry_rounds=0).icp_company_retry_rounds == 0
+    assert Settings(_env_file=None, icp_company_retry_rounds=3).icp_company_retry_rounds == 3
+    for value in (-1, 4):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, icp_company_retry_rounds=value)
+
+
+def test_icp_company_retry_bounds():
+    assert Settings(_env_file=None).icp_company_max_attempts == 2
+    assert Settings(_env_file=None).icp_company_retry_backoff_seconds == 0.5
+    assert Settings(_env_file=None).icp_proxy_concurrency_per_node == 1
+    for field, value in (
+        ("icp_company_max_attempts", 0),
+        ("icp_company_max_attempts", 11),
+        ("icp_company_retry_backoff_seconds", -0.01),
+        ("icp_company_retry_backoff_seconds", 60.01),
+        ("icp_proxy_concurrency_per_node", 0),
+        ("icp_proxy_concurrency_per_node", 9),
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **{field: value})
