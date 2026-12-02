@@ -65,3 +65,27 @@ def test_icp_lane_throttle_accepts_inclusive_bounds():
 def test_icp_lane_throttle_rejects_out_of_range(field, value):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: value})
+
+
+def test_tianyancha_guard_defaults_and_bounds(monkeypatch):
+    for name in (
+        "TIANYANCHA_MAX_PAGES",
+        "TIANYANCHA_INVEST_MAX_PER_MINUTE",
+        "TIANYANCHA_INVEST_BUDGET_PER_MINUTE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    configured = Settings(_env_file=None)
+    assert configured.tianyancha_max_pages == 50
+    assert configured.tianyancha_invest_max_per_minute == 60
+    assert configured.tianyancha_invest_budget_per_minute == 50
+    assert Settings(_env_file=None, tianyancha_max_pages=1).tianyancha_max_pages == 1
+    for field, value in (
+        ("tianyancha_max_pages", 0),
+        ("tianyancha_max_pages", 501),
+        ("tianyancha_invest_max_per_minute", 0),
+        ("tianyancha_invest_max_per_minute", 61),
+        ("tianyancha_invest_budget_per_minute", 0),
+        ("tianyancha_invest_budget_per_minute", 61),
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **{field: value})
