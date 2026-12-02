@@ -1,0 +1,43 @@
+# /etc/default/ymicp - YMICP host process overrides.
+#
+# Read by ymicp.service through EnvironmentFile= after the unit's built-in
+# Environment= defaults. Edit, then:
+#   sudo systemctl restart ymicp
+#
+# DATABASE_URL and ICP_PROXY_CONTROL_TOKEN MUST match the API and worker.
+# When PostgreSQL is a Compose service published on 127.0.0.1:5432, keep
+# 127.0.0.1 below. Use the same URL as backend/.env, only the host differs when
+# the API/worker run in containers.
+DATABASE_URL="postgresql://workbench:workbench@127.0.0.1:5432/workbench"
+ICP_PROXY_CONTROL_TOKEN="asset-workbench-local"
+
+# YMICP request hard limits (seconds). Keep QUERY below the backend cold-page
+# timeout (backend/app/miit.py ICP_PAGE_TIMEOUT_SECONDS=90) and WARMUP at or
+# below the backend warmup timeout (ICP_WARMUP_TIMEOUT_SECONDS=60), otherwise
+# the client cancels first and the diagnostic is less useful.
+YMICP_QUERY_HARD_TIMEOUT_SECONDS=88
+YMICP_WARMUP_HARD_TIMEOUT_SECONDS=60
+
+# The YMICP event loop itself does not have a worker-count variable. The real
+# ICP concurrency gate is the PostgreSQL budget shared by API, worker and this
+# process (one live page lease per proxy, 5 page starts / 8 s, 0.4 s completion
+# gap, global 40 in flight, 120 s lease with a 20 s heartbeat). Those values are
+# deliberately not environment variables: changing them means changing
+# backend/app/icp_budget.py plus migrations 034-041 and affects every process.
+#
+# Workbench-side knobs are read by api / worker, NOT by ymicp. Set them in the
+# API/worker environment (Compose .env or their systemd units):
+#   ICP_PROXY_CONCURRENCY_PER_NODE=1   local slots per proxy, 1-8; does not
+#                                      increase the per-egress DB budget
+#   ICP_CONCURRENCY=40                 company batch width, capped at 40
+#   ICP_WARMUP_CONCURRENCY=2           parallel /internal/warmup calls
+#   ICP_WARMUP_TIMEOUT_SECONDS=60      backend warmup deadline
+#   ICP_PROXY_REQUEST_LIMIT=5          local burst per proxy before the pause
+#   ICP_PROXY_REQUEST_GAP_SECONDS=0.4  local minimum gap on one proxy
+#   ICP_BATCH_PAUSE_SECONDS=8          local cooldown after the burst
+#   WORKER_CONCURRENCY=2               task runners in the worker
+#   PROVIDER_REQUEST_CONCURRENCY=20    company-data requests per provider
+#   PROVIDER_PAGE_CONCURRENCY=4        company-data page concurrency
+# "Pool size" is the number of enabled/ready rows in manual_proxy_nodes (each
+# independent egress adds capacity); YMICP's own proxy pool config is unused
+# because the workbench passes a proxy per request.

@@ -568,8 +568,8 @@ async def test_icp_pool_multi_page_saves_each_page_without_proxy_lookup(monkeypa
         saved_pages.append(page_rows)
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "_save_icp_page", fake_save)
 
@@ -606,8 +606,8 @@ async def test_icp_pool_failure_retries_company_until_exhausted(monkeypatch):
         raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
@@ -640,8 +640,8 @@ async def test_icp_pool_failure_recovers_on_later_company_attempt(monkeypatch):
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
@@ -670,8 +670,8 @@ async def test_icp_company_retry_only_requeues_failed_names(monkeypatch):
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 2)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
@@ -727,8 +727,8 @@ async def test_icp_retries_an_incomplete_pagination_with_a_new_affinity_session(
                 saved.append(key)
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "_save_icp_page", fake_save)
 
@@ -770,8 +770,8 @@ async def test_icp_incomplete_pagination_is_reported_and_partial_rows_are_saved(
     monkeypatch.setattr(miit, "ICP_PAGINATION_RECOVERY_PASSES", 1)
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "_save_icp_page", fake_save)
 
@@ -836,8 +836,8 @@ async def test_icp_positive_total_empty_page_uses_fast_recovery_budget(monkeypat
     monkeypatch.setattr(miit, "ICP_PAGINATION_RECOVERY_PASSES", 2)
     monkeypatch.setattr(miit, "ICP_EMPTY_RESULT_RECOVERY_PASSES", 1)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     errors = await miit.collect_icp(Repo(), uuid4(), ["测试企业"])
@@ -863,8 +863,8 @@ async def test_icp_manual_proxy_is_forwarded_to_local_icp_service(monkeypatch):
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
@@ -1046,7 +1046,7 @@ async def test_icp_manual_proxy_reuses_authentication_after_request_window(monke
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
 
     assert await miit.collect_icp(
         Repo(), uuid4(), [f"企业{i}" for i in range(6)]
@@ -1076,8 +1076,8 @@ async def test_icp_pool_queries_use_five_slots_per_node(monkeypatch):
         active -= 1
         return {"rows": [], "pages": 1, "total": 0}
 
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     errors = await miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(12)])
@@ -1103,8 +1103,8 @@ async def test_icp_pool_queries_keep_five_request_burst_and_gap(monkeypatch):
         started.append(keyword)
         return {"rows": [], "pages": 1, "total": 0}
 
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(12)]) == []
@@ -1131,8 +1131,8 @@ async def test_icp_pool_queries_pipeline_independent_companies(monkeypatch):
         active -= 1
         return {"rows": [], "pages": 1, "total": 0}
 
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(
@@ -1174,8 +1174,8 @@ async def test_icp_pool_reuses_session_key_after_five_actual_requests(monkeypatc
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(6)]) == []
@@ -1203,8 +1203,8 @@ async def test_icp_pool_waf_retries_current_page_after_rotating_session(monkeypa
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0.01)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
@@ -1234,8 +1234,8 @@ async def test_icp_pool_waf_exhaustion_enters_company_retry(monkeypatch):
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 2)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0.01)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
     assert await miit.collect_icp(Repo(), uuid4(), ["测试企业"]) == []
@@ -1264,8 +1264,8 @@ async def test_icp_pool_concurrent_waf_failover_does_not_deadlock(monkeypatch):
 
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     errors = await asyncio.wait_for(
         miit.collect_icp(Repo(), uuid4(), [f"企业{i}" for i in range(5)]),
         timeout=2,
@@ -1479,7 +1479,7 @@ async def test_icp_cooling_rejection_does_not_spend_page_retry_budget(monkeypatc
         return {'rows': [], 'pages': 1, 'total': 0}
     monkeypatch.setattr(miit, '_fetch_page', fetch)
     monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
-    monkeypatch.setattr(miit, 'ICP_PROXY_REQUEST_GAP_SECONDS', 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     assert await miit.collect_icp(Repo(), uuid4(), ['测试企业']) == []
     assert calls == ['http://proxy0.test:8080', 'http://proxy1.test:8080']
 

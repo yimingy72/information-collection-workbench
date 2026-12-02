@@ -5,13 +5,14 @@ FROM python:3.12-slim
 WORKDIR /icp_Api
 
 COPY third_party/ICP_Query/src/python/ /icp_Api/
+COPY requirements-ymicp.txt /icp_Api/requirements-ymicp.txt
 COPY third_party/ICP_Query/config.yml /icp_Api/config.yml
 COPY third_party/ICP_Query/templates/ /icp_Api/templates/
 COPY third_party/ICP_Query/static/ /icp_Api/static/
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc python3-dev \
-    && pip install --no-cache-dir -r requirements.txt quickjs aiohttp-socks==0.11.0 asyncpg==0.30.0 \
+    && pip install --no-cache-dir -r requirements-ymicp.txt \
     && apt-get purge -y gcc python3-dev \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* \

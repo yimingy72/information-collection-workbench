@@ -1,0 +1,18 @@
+# Container YMICP rollback overlay.
+#
+# The base compose file points api/worker at a bare-host YMICP
+# (http://host.docker.internal:16181). Use this overlay together with the
+# container-icp profile to restore the original service-name route:
+#
+#   docker compose -p asset-workbench \
+#     -f docker-compose.yml -f docker-compose.container-icp.yml \
+#     --profile container-icp up -d
+#
+# Stop/disable the host ymicp.service first, otherwise port 16181 is taken.
+services:
+  api:
+    environment:
+      MIIT_API_URL: http://ymicp:16181
+  worker:
+    environment:
+      MIIT_API_URL: http://ymicp:16181
