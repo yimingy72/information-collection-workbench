@@ -354,3 +354,10 @@ async def test_fetch_enabled_queries_stops_immediately_on_quota(monkeypatch):
     with pytest.raises(hpp.HunterProxyPoolQuotaError):
         await service.fetch_enabled_queries()
     assert calls == ["first"]
+
+
+def test_hunter_client_is_an_async_context_manager():
+    service = hpp.HunterProxyPoolService(FakeRepo())
+    manager = service._hunter_client()
+    assert hasattr(manager, "__aenter__")
+    assert hasattr(manager, "__aexit__")

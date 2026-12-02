@@ -83,6 +83,7 @@ class HunterProxyPoolService:
     def __init__(self, repo: Repository) -> None:
         self.repo = repo
 
+    @asynccontextmanager
     async def _hunter_client(self) -> AsyncIterator[httpx.AsyncClient]:
         config = await self.repo.get_runtime_config()
         try:
