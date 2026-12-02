@@ -233,7 +233,7 @@ sudo systemctl daemon-reload
 
 检测成功一次即 `ok` 并清零 `failure_count`。`dead` 时写入该入口 60 秒共享冷却，界面提示“最近一次 N 秒后可重试”；重新检测期间仍保持 `dead`、不参与选路，检测成功后才会复活。共享 429 / 入口冷却只更新 `last_error` 提示，不改 `status`、`failure_count` 或 `enabled`。选路条件是 `enabled = true AND status <> 'dead'`；冷却中的入口仍留在池里，由 ICP 调度器等待，不会把整池判空。
 
-旧版本会因一次限流把入口写成 `enabled = false`（错误文本固定为“备案查询受限，入口已隔离；按 8 秒递增冷却后可验证”，来自 YMICP 的 429 处理）。迁移 046 只对同时匹配该文本、`failure_count <= 1` 且 `status='error'/'dead'` 的行做一次性修复：恢复 `enabled`，保留 `status='error'`（可再次选路），不会碰用户手动停用的其他行。修复是“撤销以前的自动写入”，不是新的自动修改；此后只有用户操作能改 `enabled`。若仍需人工核对：
+旧版本会因一次限流把入口写成 `enabled = false`（错误文本固定为“备案查询受限，入口已隔离；按 8 秒递增冷却后可验证”，来自 YMICP 的 429 处理）。迁移 046 只对同时匹配该文本、`failure_count <= 1` 且 `status='error'/'dead'` 的行做一次性修复：恢复 `enabled`，保留 `status='error'`（可再次选路），不会碰用户手动停用的其他行。修复是“撤销以前的自动写入”，不是新的自动修改；此后只有用户操作能改 `enabled`。旧 API 检测端点因超时等错误停用的行错误文本不同，不会被自动恢复，按下面的查询人工核对后手动启用：
 
 ```sql
 SELECT id, host, port, failure_count, status, last_error
