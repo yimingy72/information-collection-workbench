@@ -535,6 +535,7 @@ async def test_icp_pool_company_total_timeout_has_details(monkeypatch):
     monkeypatch.setattr(miit, "ICP_COMPANY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
     monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
     monkeypatch.setattr(miit, "_fetch_page", hangs)
 
     errors = await miit.collect_icp(Repo(), uuid4(), ["测试企业"])
@@ -1186,6 +1187,7 @@ async def test_icp_pool_reuses_session_key_after_five_actual_requests(monkeypatc
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
     monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
     monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
@@ -1343,6 +1345,7 @@ async def test_icp_pool_timeout_rebinds_session_to_another_healthy_lane(monkeypa
         return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
     monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, "_fetch_page", fake_fetch)
 
@@ -1507,6 +1510,7 @@ async def test_icp_cooling_rejection_does_not_spend_page_retry_budget(monkeypatc
         return {'rows': [], 'pages': 1, 'total': 0}
     monkeypatch.setattr(miit, '_fetch_page', fetch)
     monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_WARMUP_ENABLED', False)
     monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     assert await miit.collect_icp(Repo(), uuid4(), ['测试企业']) == []
     assert calls == ['http://proxy0.test:8080', 'http://proxy1.test:8080']

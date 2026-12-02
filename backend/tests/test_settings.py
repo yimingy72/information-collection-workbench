@@ -109,6 +109,7 @@ def test_tianyancha_guard_defaults_and_bounds(monkeypatch):
 def test_icp_egress_health_defaults(monkeypatch):
     for name in (
         "ICP_EGRESS_FAILURE_THRESHOLD",
+        "ICP_EGRESS_PROBE_FIRST_SECONDS",
         "ICP_EGRESS_RECOVERY_SECONDS",
         "ICP_EGRESS_SUCCESS_THRESHOLD",
         "ICP_PROBE_ENABLED",
@@ -118,6 +119,7 @@ def test_icp_egress_health_defaults(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     configured = Settings(_env_file=None)
     assert configured.icp_egress_failure_threshold == 3
+    assert configured.icp_egress_probe_first_seconds == 60.0
     assert configured.icp_egress_recovery_seconds == 600.0
     assert configured.icp_egress_success_threshold == 2
     assert configured.icp_probe_enabled is True
@@ -127,6 +129,7 @@ def test_icp_egress_health_defaults(monkeypatch):
 
 def test_icp_egress_health_reads_environment(monkeypatch):
     monkeypatch.setenv("ICP_EGRESS_FAILURE_THRESHOLD", "4")
+    monkeypatch.setenv("ICP_EGRESS_PROBE_FIRST_SECONDS", "45")
     monkeypatch.setenv("ICP_EGRESS_RECOVERY_SECONDS", "900")
     monkeypatch.setenv("ICP_EGRESS_SUCCESS_THRESHOLD", "3")
     monkeypatch.setenv("ICP_PROBE_ENABLED", "false")
@@ -134,6 +137,7 @@ def test_icp_egress_health_reads_environment(monkeypatch):
     monkeypatch.setenv("ICP_PROBE_HTTP_TIMEOUT_SECONDS", "12")
     configured = Settings(_env_file=None)
     assert configured.icp_egress_failure_threshold == 4
+    assert configured.icp_egress_probe_first_seconds == 45.0
     assert configured.icp_egress_recovery_seconds == 900.0
     assert configured.icp_egress_success_threshold == 3
     assert configured.icp_probe_enabled is False
@@ -145,23 +149,27 @@ def test_icp_egress_health_accepts_inclusive_bounds():
     configured = Settings(
         _env_file=None,
         icp_egress_failure_threshold=1,
+        icp_egress_probe_first_seconds=10.0,
         icp_egress_recovery_seconds=30.0,
         icp_egress_success_threshold=1,
         icp_probe_connect_timeout_seconds=1.0,
         icp_probe_http_timeout_seconds=1.0,
     )
     assert configured.icp_egress_failure_threshold == 1
+    assert configured.icp_egress_probe_first_seconds == 10.0
     assert configured.icp_probe_connect_timeout_seconds == 1.0
 
     configured = Settings(
         _env_file=None,
         icp_egress_failure_threshold=10,
+        icp_egress_probe_first_seconds=600.0,
         icp_egress_recovery_seconds=3600.0,
         icp_egress_success_threshold=5,
         icp_probe_connect_timeout_seconds=15.0,
         icp_probe_http_timeout_seconds=60.0,
     )
     assert configured.icp_egress_failure_threshold == 10
+    assert configured.icp_egress_probe_first_seconds == 600.0
     assert configured.icp_probe_http_timeout_seconds == 60.0
 
 
@@ -170,6 +178,8 @@ def test_icp_egress_health_accepts_inclusive_bounds():
     [
         ("icp_egress_failure_threshold", 0),
         ("icp_egress_failure_threshold", 11),
+        ("icp_egress_probe_first_seconds", 9.9),
+        ("icp_egress_probe_first_seconds", 600.1),
         ("icp_egress_recovery_seconds", 29.9),
         ("icp_egress_recovery_seconds", 3600.1),
         ("icp_egress_success_threshold", 0),
