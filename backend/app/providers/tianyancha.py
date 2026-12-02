@@ -22,10 +22,10 @@ INVEST_URL = "/cloud-company-background/company/investListV2"
 PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
 
 # The investment endpoint allows 60 responses per minute per exit IP. The
-# shared PostgreSQL budget uses a fixed 60 s bucket. That accepts a boundary
-# burst (up to 2x the budget across two adjacent buckets) in exchange for one
-# tiny, atomically updated row per exit; the process-local fallback keeps the
-# old sliding window because it is cheap there.
+# shared PostgreSQL budget keeps the current and previous 60 s buckets and
+# decays the previous count by elapsed time, so a burst at the boundary cannot
+# become 2x the budget. The process-local fallback keeps the exact sliding
+# window because it is cheap there.
 INVEST_WINDOW_SECONDS = 60.0
 # Measured self-healing bound after the investment login wall (34 s still
 # blocked, 51 s clean). Never probe an exit inside this window.
@@ -189,14 +189,14 @@ def investment_scope(route: str) -> str:
 
 
 class SharedInvestmentBudget:
-    """Fixed-window per-exit budget stored in PostgreSQL.
+    """Two-bucket sliding-window budget stored in PostgreSQL.
 
-    The whole check-and-spend is one ``INSERT ... ON CONFLICT DO UPDATE`` in
-    ``claim_provider_rate_slot``. PostgreSQL serialises writers on the scope row
-    and re-evaluates the update condition against the latest committed version,
-    so concurrent API and worker processes cannot overspend. A denied claim
-    returns the remaining wait time; the caller drops the connection back into
-    the pool and sleeps in asyncio instead of holding a row lock.
+    ``claim_provider_rate_slot`` locks the scope row, rolls the current/previous
+    buckets, and compares ``used + CEIL(prev_used * remaining_weight)`` against
+    the limit. Concurrent API and worker processes therefore serialise on one
+    row and cannot overspend. A denied claim returns the time until the next
+    slot can open; the caller drops the connection back into the pool and
+    sleeps in asyncio instead of holding a row lock.
     """
 
     def __init__(self, pool: Any) -> None:

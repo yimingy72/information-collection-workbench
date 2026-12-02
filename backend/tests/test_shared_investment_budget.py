@@ -85,8 +85,16 @@ def test_migration_parses_with_pglast():
     assert len(pglast.parse_sql(MIGRATION.read_text())) == 4
 
 
+async def claim_until_denied(limiter, limit=50, max_claims=80):
+    for count in range(max_claims):
+        granted, _ = await limiter.claim(ROUTE, limit=limit)
+        if not granted:
+            return count
+    raise AssertionError(f"budget never closed after {max_claims} claims")
+
+
 @pytest.mark.asyncio
-async def test_two_limiter_instances_share_one_fixed_window(budget_database):
+async def test_two_limiter_instances_share_one_sliding_window(budget_database):
     pool, url, schema = budget_database
     other_pool = await asyncpg.create_pool(
         url, min_size=1, max_size=8, server_settings={"search_path": schema}
@@ -111,26 +119,77 @@ async def test_two_limiter_instances_share_one_fixed_window(budget_database):
         stored = await pool.fetchval("SELECT scope FROM provider_rate_windows")
         assert "secret" not in stored and "egress.test" not in stored
         granted, wait = await api.claim(ROUTE, limit=limit)
-        assert not granted and 0 < wait <= 60
+        assert not granted and wait > 0
     finally:
         await other_pool.close()
 
 
 @pytest.mark.asyncio
-async def test_expired_fixed_window_resets_the_counter(budget_database):
+async def test_two_bucket_window_suppresses_boundary_burst_and_decays(budget_database):
     pool, _, _ = budget_database
     limiter = SharedInvestmentBudget(pool)
+    scope = investment_scope(ROUTE)
+
+    # Fill a 50-request bucket close to its end.
     await pool.execute(
-        """INSERT INTO provider_rate_windows(scope, window_start, used, updated_at)
-           VALUES($1, clock_timestamp() - interval '61 seconds', 30,
-                  clock_timestamp() - interval '61 seconds')""",
-        investment_scope(ROUTE),
+        """INSERT INTO provider_rate_windows(scope, window_start, used, prev_used)
+           VALUES($1, clock_timestamp() - interval '59 seconds', 0, 0)""",
+        scope,
     )
-    granted, wait = await limiter.claim(ROUTE, limit=30)
+    assert await claim_until_denied(limiter) == 50
+
+    # 0.1 s past the boundary the old bucket becomes prev_used and still
+    # blocks: 50 weighted requests already fill the next window.
+    await pool.execute(
+        """UPDATE provider_rate_windows
+              SET window_start=clock_timestamp() - interval '60.1 seconds'
+            WHERE scope=$1""",
+        scope,
+    )
+    granted, wait = await limiter.claim(ROUTE, limit=50)
+    # Wait for the decayed estimate, not for the whole 60 s bucket.
+    assert not granted and 0 < wait < 5
+    row = await pool.fetchrow(
+        "SELECT used, prev_used FROM provider_rate_windows WHERE scope=$1", scope
+    )
+    assert row["used"] == 0 and row["prev_used"] == 50
+
+    # 30 s into the new bucket the previous count has decayed to ~25, so
+    # roughly 25 slots open, not the whole 50.
+    await pool.execute(
+        """UPDATE provider_rate_windows
+              SET window_start=clock_timestamp() - interval '30 seconds',
+                  updated_at=clock_timestamp()
+            WHERE scope=$1""",
+        scope,
+    )
+    released = await claim_until_denied(limiter)
+    assert 24 <= released <= 26
+
+    # prev_used=50 decays to 0/12/25/37 available slots at 0/15/30/45 s.
+    for elapsed, expected in ((0, 0), (15, 12), (30, 25), (45, 37)):
+        await pool.execute("DELETE FROM provider_rate_windows WHERE scope=$1", scope)
+        await pool.execute(
+            """INSERT INTO provider_rate_windows(scope, window_start, used, prev_used)
+               VALUES($1, clock_timestamp() - make_interval(secs => $2), 0, 50)""",
+            scope, float(elapsed),
+        )
+        released = await claim_until_denied(limiter)
+        assert expected - 1 <= released <= expected + 1, (elapsed, released)
+
+    # Counts older than a full previous window no longer constrain.
+    await pool.execute("DELETE FROM provider_rate_windows WHERE scope=$1", scope)
+    await pool.execute(
+        """INSERT INTO provider_rate_windows(scope, window_start, used, prev_used)
+           VALUES($1, clock_timestamp() - interval '121 seconds', 50, 50)""",
+        scope,
+    )
+    granted, wait = await limiter.claim(ROUTE, limit=50)
     assert granted and wait == 0
-    assert await pool.fetchval(
-        "SELECT used FROM provider_rate_windows WHERE scope=$1", investment_scope(ROUTE)
-    ) == 1
+    row = await pool.fetchrow(
+        "SELECT used, prev_used FROM provider_rate_windows WHERE scope=$1", scope
+    )
+    assert row["used"] == 1 and row["prev_used"] == 0
 
 
 @pytest.mark.asyncio
