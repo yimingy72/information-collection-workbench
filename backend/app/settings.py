@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # Investment interface allows 60 responses/minute/exit IP. Keep a reserve.
     tianyancha_invest_max_per_minute: int = Field(default=60, ge=1, le=60)
     tianyancha_invest_budget_per_minute: int = Field(default=50, ge=1, le=60)
+    # 302004 is charged to one exit. Rotate to another uncooled exit up to this
+    # many times before reporting that every exit's investment quota is gone.
+    tianyancha_invest_quota_retries: int = Field(default=3, ge=1, le=10)
     subdomain_worker_concurrency: int = 2
     database_pool_min_size: int = 2
     database_pool_max_size: int = 20

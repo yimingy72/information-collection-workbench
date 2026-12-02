@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -27,9 +28,12 @@ PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
 # become 2x the budget. The process-local fallback keeps the exact sliding
 # window because it is cheap there.
 INVEST_WINDOW_SECONDS = 60.0
-# Measured self-healing bound after the investment login wall (34 s still
-# blocked, 51 s clean). Never probe an exit inside this window.
+# Measured self-healing bound after an investment 302004 (34 s still blocked,
+# 51 s clean). Never probe the same exit inside this window.
 INVEST_QUOTA_RECOVERY_SECONDS = 51.0
+# An exit that keeps answering 302004 after a recovery window is not merely
+# bursting: double its cooldown on every consecutive strike, up to this cap.
+INVEST_QUOTA_STRIKE_MAX_SECONDS = 600.0
 # A banned (419) or WAF-marked (418) exit is skipped for this long.
 EGRESS_BLOCK_COOLDOWN_SECONDS = 60.0
 
@@ -65,7 +69,7 @@ class Shareholder:
 
 
 class TianyanchaLoginRequired(ProviderError):
-    """Login wall (state=mustlogin / errorCode=302004).
+    """Login wall (state=mustlogin).
 
     Retrying or changing egress cannot help, so this must never enter the
     generic retry loop.
@@ -76,6 +80,34 @@ class TianyanchaLoginRequired(ProviderError):
     def __init__(self, message: str, *, error_code: str = "") -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+class TianyanchaInvestQuotaLimited(ProviderError):
+    """One exit exhausted its investment quota (errorCode=302004).
+
+    The quota belongs to the egress, not the account: another exit can answer
+    the same request. This error is internal to the investment request loop,
+    which either succeeds through another exit or raises
+    ``TianyanchaInvestQuotaExhausted``.
+    """
+
+    retryable = False
+
+    def __init__(self, message: str, *, error_code: str = "302004", route: str = "") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.route = route
+
+
+class TianyanchaInvestQuotaExhausted(ProviderError):
+    """No usable exit is left for an investment request."""
+
+    retryable = False
+
+    def __init__(self, message: str, *, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.error_code = "302004"
+        self.retry_after = max(0.0, retry_after)
 
 
 class EgressBanned(ProviderError):
@@ -155,6 +187,7 @@ def egress_cooldown_remaining(route: str) -> float:
 # PostgreSQL pool is not configured or the shared budget query fails.
 _invest_sent: dict[str, list[float]] = {}
 _invest_cooldown_until: dict[str, float] = {}
+_invest_quota_strikes: dict[str, int] = {}
 _invest_clock: Callable[[], float] = time.monotonic
 _invest_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
@@ -169,6 +202,7 @@ _invest_limiter: "SharedInvestmentBudget | None" = None
 def reset_investment_budget() -> None:
     _invest_sent.clear()
     _invest_cooldown_until.clear()
+    _invest_quota_strikes.clear()
 
 
 def investment_budget() -> int:
@@ -249,6 +283,28 @@ def cool_down_investment_quota(
     )
 
 
+def investment_quota_strikes(route: str) -> int:
+    """Consecutive 302004 answers from one exit; cleared by a clean response."""
+    return _invest_quota_strikes.get(_invest_key(route), 0)
+
+
+def record_investment_quota_strike(route: str) -> float:
+    """Cool an exit after 302004, doubling the window on repeat offenders."""
+    key = _invest_key(route)
+    strikes = _invest_quota_strikes.get(key, 0) + 1
+    _invest_quota_strikes[key] = strikes
+    seconds = min(
+        INVEST_QUOTA_RECOVERY_SECONDS * (2 ** min(strikes - 1, 8)),
+        INVEST_QUOTA_STRIKE_MAX_SECONDS,
+    )
+    cool_down_investment_quota(route, seconds)
+    return seconds
+
+
+def clear_investment_quota_strikes(route: str) -> None:
+    _invest_quota_strikes.pop(_invest_key(route), None)
+
+
 async def reserve_investment_slot(route: str, *, limit: int | None = None) -> float:
     """Wait for a free slot in the exit's 60 s window, then spend it.
 
@@ -314,12 +370,19 @@ def _login_required(data: dict[str, Any]) -> bool:
     )
 
 
-def _validate_envelope(data: dict[str, Any]) -> None:
+def _validate_envelope(data: dict[str, Any], *, investment: bool = False) -> None:
     """Reject any response that is not a clean ok, including HTTP 200 blocks."""
     raw_code = data.get("errorCode")
     error_code = "" if raw_code in (None, "", 0, "0", False) else str(raw_code)
     message = _provider_message(data, "provider error")
     if error_code:
+        if investment and error_code == "302004":
+            # The per-exit investment quota, not a login wall. The request loop
+            # cools this exit and asks another one before giving up.
+            raise TianyanchaInvestQuotaLimited(
+                f"天眼查投资配额用尽（errorCode={error_code}）：{message}",
+                error_code=error_code,
+            )
         if error_code == "302004" or _login_required(data):
             raise TianyanchaLoginRequired(
                 f"天眼查需要登录（errorCode={error_code}）：{message}",
@@ -454,19 +517,27 @@ class AnonymousTianyancha:
                 return index
         return (self._proxy_index + 1) % count
 
+    def _select_uncooled_invest_route(self) -> str | None:
+        """Return an exit outside every cooldown, or None if none is usable."""
+        if not self._proxy_routes:
+            return ""
+        index = self._select_route_index(investment=True)
+        if index is None:
+            return None
+        self._proxy_index = index
+        return self._proxy_routes[index]
+
     def _select_invest_route(self) -> str:
         """Pin one exit for an investment page and return it.
 
         Exits cooling down after a 302004 are skipped so the next page does not
         walk straight back into the wall. When every exit is cooling, prefer
         one that only burned its minute quota (waiting recovers it) over one
-        that is still banned."""
-        if not self._proxy_routes:
-            return ""
-        index = self._select_route_index(investment=True)
-        if index is not None:
-            self._proxy_index = index
-            return self._proxy_routes[index]
+        that is still banned. Used only by callers that deliberately wait for
+        the cooldown; the request retry loop uses the uncooled selector."""
+        route = self._select_uncooled_invest_route()
+        if route is not None:
+            return route
         allowed = [
             index for index in range(len(self._proxy_routes))
             if egress_cooldown_remaining(self._proxy_routes[index]) <= 0
@@ -475,6 +546,37 @@ class AnonymousTianyancha:
             index = min(allowed, key=lambda item: investment_cooldown_remaining(self._proxy_routes[item]))
             self._proxy_index = index
         return self.current_proxy
+
+    def _usable_invest_routes(self) -> list[str]:
+        if not self._proxy_routes:
+            return [""]
+        return [
+            route for index, route in enumerate(self._proxy_routes)
+            if self._route_is_usable(index, investment=True)
+        ]
+
+    def _investment_wait_seconds(self) -> float:
+        routes = self._proxy_routes or [""]
+        waits = [investment_cooldown_remaining(route) for route in routes]
+        positive = [wait for wait in waits if wait > 0]
+        return min(positive) if positive else 0.0
+
+    def _invest_quota_exhausted(self) -> TianyanchaInvestQuotaExhausted:
+        wait = self._investment_wait_seconds()
+        usable = self._usable_invest_routes()
+        if not usable:
+            message = (
+                "所有出口投资配额均已用尽，"
+                f"{max(1, math.ceil(wait))} 秒后重试"
+            )
+        else:
+            limit = max(1, min(10, int(settings.tianyancha_invest_quota_retries)))
+            message = (
+                f"天眼查投资配额重试已达上限（{limit} 次），"
+                f"仍有 {len(usable)} 个出口未冷却，"
+                f"{max(1, math.ceil(wait))} 秒后重试"
+            )
+        return TianyanchaInvestQuotaExhausted(message, retry_after=wait)
 
     async def _rotate_proxy(self) -> None:
         if not self._proxy_routes:
@@ -512,15 +614,41 @@ class AnonymousTianyancha:
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if path == INVEST_URL:
+            return await self._request_investment(method, path, **kwargs)
+        return await self._send(method, path, **kwargs)
+
+    async def _request_investment(
+        self, method: str, path: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Send one investment page, rotating exits when one quota runs out.
+
+        302004 is an egress quota, not an account login wall. Each strike cools
+        its exit and the next attempt uses a different uncooled exit, up to
+        ``tianyancha_invest_quota_retries`` retries. When every exit is cooling
+        the error tells the caller how long to wait instead of claiming that a
+        login is required.
+        """
+        configured = max(1, min(10, int(settings.tianyancha_invest_quota_retries)))
+        available = self._usable_invest_routes()
+        attempts = min(len(available), configured + 1)
+        for _ in range(attempts):
             # Pin the route once and hand it to _send, which fetches the client
             # pinned to that same route. The ticket and the request therefore
             # always belong to the exit that really pays.
-            route = self._select_invest_route()
+            route = self._select_uncooled_invest_route()
+            if route is None:
+                break
             # Spend the per-exit minute budget before the HTTP call: a 302004
             # must never be provoked on purpose.
             await reserve_investment_slot(route)
-            return await self._send(method, path, route=route, **kwargs)
-        return await self._send(method, path, **kwargs)
+            try:
+                data = await self._send(method, path, route=route, **kwargs)
+            except TianyanchaInvestQuotaLimited:
+                # _send already cooled this exit; try the next uncooled one.
+                continue
+            clear_investment_quota_strikes(route)
+            return data
+        raise self._invest_quota_exhausted()
 
     @bounded_request
     async def _send(
@@ -567,7 +695,7 @@ class AnonymousTianyancha:
                     raise ProviderError("Tianyancha returned an invalid JSON response") from exc
                 if not isinstance(data, dict):
                     raise ProviderError("Tianyancha returned an invalid response")
-                _validate_envelope(data)
+                _validate_envelope(data, investment=path == INVEST_URL)
                 return data
             except (EgressBanned, WafBlocked) as exc:
                 # Do not retry and do not pause: repeat the same request
@@ -575,12 +703,15 @@ class AnonymousTianyancha:
                 cooldown_egress(exc.route, EGRESS_BLOCK_COOLDOWN_SECONDS)
                 await self._rotate_proxy()
                 raise
-            except TianyanchaLoginRequired as exc:
-                if path == INVEST_URL and exc.error_code == "302004":
-                    # The minute quota is per exit: keep subsequent requests on
-                    # this exit away for the measured recovery window.
-                    cool_down_investment_quota(route)
-                # Retrying only burns quota; egress rotation does not help.
+            except TianyanchaInvestQuotaLimited:
+                if path == INVEST_URL:
+                    # Per-exit quota: cool it with an escalating strike window.
+                    # _request_investment chooses the next exit.
+                    record_investment_quota_strike(route)
+                raise
+            except TianyanchaLoginRequired:
+                # state=mustlogin is a real login wall; retrying or rotating
+                # cannot help.
                 raise
             except ProviderRateLimited:
                 raise

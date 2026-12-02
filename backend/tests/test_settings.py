@@ -81,13 +81,17 @@ def test_tianyancha_guard_defaults_and_bounds(monkeypatch):
         "TIANYANCHA_MAX_PAGES",
         "TIANYANCHA_INVEST_MAX_PER_MINUTE",
         "TIANYANCHA_INVEST_BUDGET_PER_MINUTE",
+        "TIANYANCHA_INVEST_QUOTA_RETRIES",
     ):
         monkeypatch.delenv(name, raising=False)
     configured = Settings(_env_file=None)
     assert configured.tianyancha_max_pages == 50
     assert configured.tianyancha_invest_max_per_minute == 60
     assert configured.tianyancha_invest_budget_per_minute == 50
+    assert configured.tianyancha_invest_quota_retries == 3
     assert Settings(_env_file=None, tianyancha_max_pages=1).tianyancha_max_pages == 1
+    assert Settings(_env_file=None, tianyancha_invest_quota_retries=1).tianyancha_invest_quota_retries == 1
+    assert Settings(_env_file=None, tianyancha_invest_quota_retries=10).tianyancha_invest_quota_retries == 10
     for field, value in (
         ("tianyancha_max_pages", 0),
         ("tianyancha_max_pages", 501),
@@ -95,6 +99,8 @@ def test_tianyancha_guard_defaults_and_bounds(monkeypatch):
         ("tianyancha_invest_max_per_minute", 61),
         ("tianyancha_invest_budget_per_minute", 0),
         ("tianyancha_invest_budget_per_minute", 61),
+        ("tianyancha_invest_quota_retries", 0),
+        ("tianyancha_invest_quota_retries", 11),
     ):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **{field: value})
