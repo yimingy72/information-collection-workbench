@@ -30,16 +30,20 @@ def request():
         disabled = False
         global_delay = 0
         failures = {}
-        quarantined_hosts = set()
+        dead_hosts = set()
+        notes = set()
         ids = {"first.test": FIRST_SCOPE.removeprefix("proxy:"), "second.test": str(uuid4())}
         async def fetchrow(self, query, *args):
             assert "egress_ip" not in query
-            return None if self.disabled or args[1] in self.quarantined_hosts else {"id": self.ids[args[1]]}
+            return None if self.disabled or args[1] in self.dead_hosts else {"id": self.ids[args[1]]}
         async def execute(self, query, *args):
             if 'consecutive_failures=0' in query:
                 self.failures[args[0]] = 0
             if 'UPDATE manual_proxy_nodes' in query:
-                self.quarantined_hosts.add(args[2])
+                # A throttle may only note the cooldown: never health or intent.
+                assert 'enabled' not in query and 'failure_count' not in query
+                assert "status='error'" not in query and "status = 'error'" not in query
+                self.notes.add(args[2])
         async def fetchval(self, query, *args):
             self.failures[args[0]] = self.failures.get(args[0], 0) + 1
             return self.failures[args[0]]
@@ -171,12 +175,12 @@ async def test_429_without_retry_after_uses_linear_steps_and_real_success_resets
         return {'code': 429}
     for expected in (8, 16, 24):
         pool.global_delay = 0
-        pool.quarantined_hosts.clear()
+        pool.dead_hosts.clear()
         result = await adapter.execute_with_budget(req, 'http://first.test:8080', 'lane', limited)
         assert result['retry_after'] == expected
         assert events[-2] == ('cooldown', FIRST_SCOPE, expected)
     pool.global_delay = 0
-    pool.quarantined_hosts.clear()
+    pool.dead_hosts.clear()
     async def success():
         return {'code': 200}
     await adapter.execute_with_budget(req, 'http://first.test:8080', 'lane', success)
@@ -185,17 +189,29 @@ async def test_429_without_retry_after_uses_linear_steps_and_real_success_resets
 
 
 @pytest.mark.asyncio
-async def test_only_actual_429_entry_is_quarantined_not_other_entries_in_shared_cooldown(adapter):
+async def test_429_notes_cooldown_without_disabling_or_quarantining_entries(adapter):
     req, events = request()
+    pool = req.app['icp_budget_pool']
     async def limited():
         return {'code':429,'retry_after':60}
     await adapter.execute_with_budget(req,'http://first.test:8080','lane',limited)
-    assert req.app['icp_budget_pool'].quarantined_hosts == {'first.test'}
+    # The entry that received the 429 keeps enabled/status; only a note is written.
+    assert pool.dead_hosts == set() and pool.notes == {'first.test'}
     async def forbidden():
         pytest.fail('global cooldown must prevent traffic on another route')
     with pytest.raises(icp_budget.IcpSharedRateLimited):
         await adapter.execute_with_budget(req,'http://second.test:8080','lane',forbidden)
-    assert req.app['icp_budget_pool'].quarantined_hosts == {'first.test'}
+    assert pool.dead_hosts == set()
+
+
+@pytest.mark.asyncio
+async def test_routing_accepts_transient_error_but_rejects_dead(adapter):
+    req, _ = request()
+    pool = req.app['icp_budget_pool']
+    assert await adapter.configured_proxy(req, 'http://first.test:8080') == pool.ids['first.test']
+    pool.dead_hosts.add('first.test')
+    with pytest.raises(icp_budget.IcpBudgetError, match='隔离阈值'):
+        await adapter.configured_proxy(req, 'http://first.test:8080')
 
 
 @pytest.mark.asyncio
@@ -232,5 +248,6 @@ async def test_global_cooldown_during_authentication_does_not_quarantine_that_en
         raise icp_budget.IcpSharedRateLimited(60)
     with pytest.raises(icp_budget.IcpSharedRateLimited):
         await adapter.execute_with_budget(req, 'http://first.test:8080', 'lane', stopped_inside_page)
-    assert not req.app['icp_budget_pool'].quarantined_hosts
+    assert not req.app['icp_budget_pool'].dead_hosts
+    assert not req.app['icp_budget_pool'].notes
     assert events == [('claim', FIRST_SCOPE), ('release', FIRST_SCOPE)]
