@@ -1252,10 +1252,18 @@ class Repository:
 
     async def get_runtime_config(self) -> dict[str, Any]:
         sessions = await self.pool.fetch("SELECT provider, cookie, expires_at, updated_at FROM provider_sessions")
+        # Subtracting an infinite timestamp raises DatetimeFieldOverflowError and
+        # used to take this whole endpoint down with a 500. Only a finite future
+        # cooldown has a remaining time: a missing budget row and the "never
+        # cooled down" sentinel are 0, an infinite cooldown is capped at an hour.
         manual_proxies = await self.pool.fetch(
             """SELECT n.*,
-                      GREATEST(0, EXTRACT(EPOCH FROM b.cooldown_until - clock_timestamp()))
-                        AS cooldown_seconds
+                      CASE
+                        WHEN b.cooldown_until IS NULL THEN 0
+                        WHEN b.cooldown_until >= 'infinity'::timestamptz THEN 3600
+                        WHEN b.cooldown_until <= clock_timestamp() THEN 0
+                        ELSE EXTRACT(EPOCH FROM b.cooldown_until - clock_timestamp())
+                      END AS cooldown_seconds
                  FROM manual_proxy_nodes n
                  LEFT JOIN icp_egress_budgets b ON b.budget_key = 'proxy:' || n.id::text
                 ORDER BY n.created_at, n.id"""

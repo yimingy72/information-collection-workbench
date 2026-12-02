@@ -23,6 +23,20 @@ LEASE_SECONDS = 120.0
 _http_budget: ContextVar[tuple | None] = ContextVar("icp_http_budget", default=None)
 logger = logging.getLogger(__name__)
 
+# "Never cooled down" is a finite past timestamp, never '-infinity' (migration
+# 047). PostgreSQL raises "cannot subtract infinite timestamps" for either
+# infinity, so the remaining seconds are only computed for finite timestamps:
+# an infinite cooldown is reported as one hour instead of crashing the caller.
+COOLDOWN_SECONDS_SQL = """
+    SELECT CASE
+             WHEN cooldown_until > clock_timestamp()
+              AND cooldown_until <> 'infinity'::timestamptz
+               THEN EXTRACT(EPOCH FROM cooldown_until-clock_timestamp())
+             WHEN cooldown_until >= 'infinity'::timestamptz THEN 3600
+             ELSE 0 END
+      FROM icp_egress_budgets WHERE budget_key=$1
+"""
+
 
 class IcpBudgetError(RuntimeError):
     pass
@@ -124,11 +138,7 @@ class SharedIcpLimiter:
         self.pool = pool
 
     async def check_global(self) -> None:
-        delay = await self.pool.fetchval(
-            """SELECT CASE WHEN cooldown_until>clock_timestamp()
-                           THEN EXTRACT(EPOCH FROM cooldown_until-clock_timestamp()) ELSE 0 END
-                 FROM icp_egress_budgets WHERE budget_key='global'"""
-        )
+        delay = await self.pool.fetchval(COOLDOWN_SECONDS_SQL, "global")
         if delay is None:
             raise IcpBudgetError("ICP 全局共享预算不存在")
         if delay > 0:
@@ -153,11 +163,7 @@ class SharedIcpLimiter:
                 raise IcpSharedRateLimited(row["wait_seconds"])
             if row["granted"]:
                 break
-            cooling = await self.pool.fetchval(
-                """SELECT CASE WHEN cooldown_until>clock_timestamp()
-                               THEN EXTRACT(EPOCH FROM cooldown_until-clock_timestamp()) ELSE 0 END
-                     FROM icp_egress_budgets WHERE budget_key=$1""", key,
-            )
+            cooling = await self.pool.fetchval(COOLDOWN_SECONDS_SQL, key)
             if cooling and cooling > 0:
                 raise IcpProxyCooling(float(cooling))
             await asyncio.sleep(min(0.25, max(0.01, row["wait_seconds"])))
@@ -198,6 +204,6 @@ class SharedIcpLimiter:
             await self.pool.execute(
                 """UPDATE icp_egress_budgets
                       SET request_times[cardinality(request_times)]=clock_timestamp(),
-                          lease_id=NULL, lease_until='-infinity'
+                          lease_id=NULL, lease_until='epoch'
                     WHERE budget_key=$1 AND lease_id=$2""", key, token,
             )
