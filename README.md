@@ -73,6 +73,9 @@ http://[2001:db8::1]:8080
 | 最小间隔 | 操作完成后至少 0.4 秒；没有统一增加 3 秒等待。窗口已自然经过时不再额外停满 8 秒 |
 | 会话复用 | 同一代理在有效期内跨任务复用连接和认证；验证码认证最多复用 5 次，并预留 5 秒发送余量；临过期（约 8 秒内）或第 4 次使用后主动续期，避免下一页冷启动 |
 | 入口预热 | 有实时 ICP 查询时，worker 对 ready 入口调用 YMICP `POST /internal/warmup`（JSL + 验证码写入会话池）；仍走 SharedIcpLimiter / HTTP 预算，失败不阻断查询 |
+| 预热流水线 | 预热与查询同时开始：哪个入口先热就先投递企业，剩余入口在后台继续预热；不再等全部入口热完。`ICP_WARMUP_CONCURRENCY` 默认 4 |
+| 失败补查 | 主队列和轮内重试结束后，仍失败的主体再跑一整轮（`ICP_COMPANY_RETRY_ROUNDS`，默认 1，0 关闭），优先落在未失败入口的新代次会话上；两轮都失败才计入 partial 并写「二轮重试仍失败」 |
+| 主体最终状态 | 每个主体落库 pending / complete（有记录）/ zero（明确无备案）/ failed（含原因）；可按 run_id 统计总数与各状态计数，补查成功后旧状态被覆盖 |
 | 冷热观测 | `icp_page_result` / `icp_page_fetch` / `icp_warmup_*` 记录 `page_kind`（cold/warm）、认证年龄、剩余有效期、uses、续期标记与分段耗时；响应可带脱敏 `diagnostics` |
 | WAF 拦截 | 按入口增加等待，8 / 16 / 24 秒起，当前最多 80 秒，并应用自适应平滑；真实业务成功后重置 |
 | 实际业务 429 | 隔离返回 429 的入口并写入全局冷却；无明确等待时按连续受限次数以 8 秒递增，明确的较长 `Retry-After` 优先 |
@@ -125,7 +128,9 @@ ICP 单页大小为 26，按“域名 + 服务备案号”去重，无域名记�
 
 投资关系按层并发处理，按最浅深度遍历共享企业；已知总数后定向恢复缺页。ICP 与投资发现重叠执行，入口释放会主动唤醒等待任务，不必等待整批最慢企业结束。
 
-ICP 每次企业尝试保留 80 秒预算，冷页面 / 热页面超时上限为 90 / 20 秒，更早到期的企业预算优先生效。默认最多 2 次企业尝试，退避 0.5 秒。完整快照缓存默认 24 小时，明确零结果缓存 6 小时；只有版本、有效期、去重数量和权威总数均匹配才复用，失败与部分结果不写完整缓存。
+ICP 每次企业尝试保留 80 秒预算，冷页面 / 热页面超时上限为 90 / 20 秒，更早到期的企业预算优先生效。默认最多 2 次企业尝试，退避 0.5 秒；主队列结束后对仍失败主体再补查 1 轮。完整快照缓存默认 24 小时，明确零结果缓存 6 小时；只有版本、有效期、去重数量和权威总数均匹配才复用，失败与部分结果不写完整缓存。
+
+每个主体的最终状态都会落库，不再只有成功路径：`pending`（排队 / 查询中）、`complete`（有备案记录）、`zero`（上游明确返回 total=0）、`failed`（补查后仍失败并附原因）。列表接口按 run_id 返回 `pending_state_count` / `complete_state_count` / `zero_state_count` / `failed_state_count` / `unknown_state_count`，五者之和等于 `all_count`；补查成功后失败计数随之下降。
 
 子域名候选必须经过 DNS 验证才入库，不按 10,000 个截断。FOFA / Hunter 仅配置后启用，只贡献候选名。最多 200 个主域名，进程共享根域名 / DNS / HTTP 并发为 5 / 64 / 20；HTTP 仅探测 80 / 443，逐跳验证公共 IP。打开任务先加载一页，运行中靠 SSE 增量，完成后按页搜索、筛选，导出时再取全量。
 
@@ -221,13 +226,14 @@ npm run build
 | `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；实际按 50 次规划并主动等待，超预算不再硬打 |
 | `MIIT_API_URL` | Compose：`http://host.docker.internal:16181`；裸跑 API：`http://127.0.0.1:16181` | 内部 YMICP 地址；全容器回滚用 `http://ymicp:16181` |
 | `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | API / worker 与 YMICP 的内部令牌，三者须一致 |
-| `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | API / worker 每个代理的本地调度槽位；同入口仍共享一份数据库预算，调大不增加额度 |
+| `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | 每个代理的本地会话车道数。YMICP 同出口只发一个页面租约，调大不增加上游并发；预算仍按出口 URL 计价，不会变成 10 页 / 8 秒 |
 | `ICP_PROXY_REQUEST_LIMIT` | 5（1～50） | 每入口本地连续请求上限；调大主要增加排队，数据库仍按 5 页 / 8 秒放行 |
 | `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口最小请求间隔；调小更快但共享预算仍强制 0.4 秒，且更易触发 429 / WAF |
 | `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满后本地冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易触发 429 / WAF，调大更保守 |
-| `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 2 / 60 | API / worker 批次并发、入口预热并发 / 超时；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
+| `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 4 / 60 | API / worker 批次并发、入口预热并发 / 超时；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
 | `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
+| `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭 |
 | `ICP_CACHE_ENABLED` | true | 复用经完整性验证的缓存 |
 | `ICP_CACHE_TTL_HOURS` / `ICP_ZERO_CACHE_TTL_HOURS` | 24 / 6 | 非零 / 零结果缓存小时数 |
 | `WORKER_POLL_SECONDS` / `WORKER_LEASE_SECONDS` | 1 / 120 | 任务轮询秒数 / 租约秒数 |
