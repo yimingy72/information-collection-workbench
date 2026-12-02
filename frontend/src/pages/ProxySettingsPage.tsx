@@ -223,6 +223,15 @@ export function ProxySettingsPage({ embedded = false }: { embedded?: boolean }) 
     return () => window.clearInterval(timer)
   }, [pool])
 
+  useEffect(() => {
+    if (!poolSettings?.has_hunter_key) return
+    let cancelled = false
+    void getHunterBalance()
+      .then((data) => { if (!cancelled) setBalance(data) })
+      .catch(() => { /* balance is optional; the manual button reports errors */ })
+    return () => { cancelled = true }
+  }, [poolSettings?.has_hunter_key, poolSettings?.hunter_key_masked])
+
   const addProxy = async (values: ProxyFormValues) => {
     setSaving(true)
     try {
