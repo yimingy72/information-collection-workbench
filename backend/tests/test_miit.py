@@ -396,3 +396,30 @@ async def test_cache_restore_writes_multiple_companies_in_one_batch(monkeypatch)
     assert errors == []
     assert len(writes) == 1
     assert [name for name, _rows in writes[0]] == ["示例公司", "另一家公司"]
+
+
+def test_concurrency_env_overrides_are_bounded(monkeypatch):
+    monkeypatch.setenv("ICP_CONCURRENCY", "999")
+    monkeypatch.setenv("ICP_WARMUP_CONCURRENCY", "0")
+    monkeypatch.setenv("ICP_WARMUP_TIMEOUT_SECONDS", "nope")
+    assert miit._env_int("ICP_CONCURRENCY", 40, minimum=1, maximum=40) == 40
+    assert miit._env_int("ICP_WARMUP_CONCURRENCY", 2, minimum=1, maximum=32) == 1
+    assert miit._env_float("ICP_WARMUP_TIMEOUT_SECONDS", 60.0, minimum=5.0, maximum=300.0) == 60.0
+
+
+def test_concurrency_env_overrides_apply_at_import(monkeypatch):
+    import importlib
+
+    monkeypatch.setenv("ICP_CONCURRENCY", "3")
+    monkeypatch.setenv("ICP_WARMUP_CONCURRENCY", "4")
+    monkeypatch.setenv("ICP_WARMUP_TIMEOUT_SECONDS", "45")
+    module = importlib.reload(miit)
+    try:
+        assert module.ICP_CONCURRENCY == 3
+        assert module.ICP_WARMUP_CONCURRENCY == 4
+        assert module.ICP_WARMUP_TIMEOUT_SECONDS == 45.0
+    finally:
+        monkeypatch.delenv("ICP_CONCURRENCY")
+        monkeypatch.delenv("ICP_WARMUP_CONCURRENCY")
+        monkeypatch.delenv("ICP_WARMUP_TIMEOUT_SECONDS")
+        importlib.reload(miit)

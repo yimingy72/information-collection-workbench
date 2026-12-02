@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import json
+import os
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -19,6 +20,33 @@ from app.settings import settings
 
 log = logging.getLogger(__name__)
 
+
+def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    """Read a bounded integer override without failing module import."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("ignoring invalid %s=%r; using %s", name, raw, default)
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def _env_float(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    """Read a bounded float override without failing module import."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning("ignoring invalid %s=%r; using %s", name, raw, default)
+        return default
+    return max(minimum, min(maximum, value))
+
+
 # YMICP's own implementation documents 26 as the maximum reliable page size.
 # Larger values are silently normalized upstream and can destabilize pagination.
 PAGE_SIZE = 26
@@ -31,7 +59,9 @@ ICP_EMPTY_RESULT_RECOVERY_PASSES = 1
 
 
 # Preserve the original global request budget while spreading work over nodes.
-ICP_CONCURRENCY = 40
+# The database still caps ICP at 40 live page leases across all processes; this
+# only controls how many companies API/worker schedule in one batch.
+ICP_CONCURRENCY = _env_int("ICP_CONCURRENCY", 40, minimum=1, maximum=40)
 # Fixed proxy exits retain the original minimum interval between page starts.
 ICP_PROXY_REQUEST_GAP_SECONDS = 0.4
 # After five live queries the lane pauses independently, but only for the
@@ -71,8 +101,10 @@ ICP_PROXY_TIMEOUT_RETRIES = 2
 ICP_CACHE_VERSION = "miit-web-page26-record-key-v1"
 # Soft-fail entry warmup before live queries; respects YMICP SharedIcpLimiter.
 ICP_WARMUP_ENABLED = True
-ICP_WARMUP_CONCURRENCY = 2
-ICP_WARMUP_TIMEOUT_SECONDS = 60.0
+ICP_WARMUP_CONCURRENCY = _env_int("ICP_WARMUP_CONCURRENCY", 2, minimum=1, maximum=32)
+ICP_WARMUP_TIMEOUT_SECONDS = _env_float(
+    "ICP_WARMUP_TIMEOUT_SECONDS", 60.0, minimum=5.0, maximum=300.0
+)
 
 class IcpPageError(RuntimeError):
     """An ICP page request failed."""
