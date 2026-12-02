@@ -122,7 +122,7 @@ async def test_live_collection_persists_zero_and_incomplete_without_using_cache_
             'rows':[{'domain':'partial.test','unitName':name}],'pages':1,'total':None}
     monkeypatch.setattr(miit,'_fetch_page',page)
     monkeypatch.setattr(miit,'ICP_COMPANY_MAX_ATTEMPTS',1)
-    monkeypatch.setattr(miit,'ICP_PROXY_REQUEST_GAP_SECONDS',0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     result = await miit.collect_icp(repo,run_id,['无备案','缺页'],force_live=True)
     assert result
     states = {row['company_name']:row for row in (await repo.icp_companies(run_id,'all',20,0))['items']}

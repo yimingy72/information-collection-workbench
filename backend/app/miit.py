@@ -62,13 +62,10 @@ ICP_EMPTY_RESULT_RECOVERY_PASSES = 1
 # The database still caps ICP at 40 live page leases across all processes; this
 # only controls how many companies API/worker schedule in one batch.
 ICP_CONCURRENCY = _env_int("ICP_CONCURRENCY", 40, minimum=1, maximum=40)
-# Fixed proxy exits retain the original minimum interval between page starts.
-ICP_PROXY_REQUEST_GAP_SECONDS = 0.4
-# After five live queries the lane pauses independently, but only for the
-# remaining WAF window. Warm pages already take 3-4s, so five queries often
-# cover the 8s budget and the lane continues immediately. Fast bursts still
-# wait out the remainder instead of hammering 创宇盾.
-ICP_BATCH_PAUSE_SECONDS = 8.0
+# Per-lane throttle values are environment-backed:
+# settings.icp_proxy_request_gap_seconds and settings.icp_batch_pause_seconds.
+# The defaults preserve the original 0.4s gap and 8s post-burst pause. The
+# PostgreSQL shared budget still caps every egress at 5 pages / 8s.
 # First page of a cold proxy session must finish JSL + captcha + query.
 # 48-50s still 504s the handshake and starts a timeout/retry storm. 90s lets
 # the first request on a lane finish warm; later warm pages return in 3-4s.
@@ -78,9 +75,9 @@ ICP_COMPANY_TIMEOUT_SECONDS = 80
 ICP_COMPANY_MAX_ATTEMPTS = max(1, settings.icp_company_max_attempts)
 ICP_COMPANY_RETRY_BACKOFF_SECONDS = max(0.0, settings.icp_company_retry_backoff_seconds)
 ICP_RATE_LIMIT_MAX_PAUSES = 2
-# Five queries share one warm YMICP session (one egress IP). Rebuild
-# only happens after a WAF/transport failure.
-ICP_PROXY_REQUEST_LIMIT = 5
+# Five queries share one warm YMICP session (one egress IP) by default;
+# settings.icp_proxy_request_limit controls the per-lane burst. Rebuild only
+# happens after a WAF/transport failure.
 # A WAF response should not discard the current page immediately. Retry it a
 # bounded number of times after the route generation has been rotated.
 ICP_PROXY_WAF_RETRIES = 2
@@ -111,8 +108,10 @@ class IcpPageError(RuntimeError):
 
 
 class IcpRateLimited(IcpPageError):
-    def __init__(self, delay: float = 8.0, *, upstream: bool = False) -> None:
+    def __init__(self, delay: float | None = None, *, upstream: bool = False) -> None:
         from app.icp_budget import retry_after_seconds
+        if delay is None:
+            delay = settings.icp_batch_pause_seconds
         super().__init__("HTTP 429：ICP 请求频率受限，等待共享冷却")
         self.delay = retry_after_seconds(delay)
         self.upstream = upstream
@@ -125,8 +124,9 @@ class IcpEntryCooling(IcpPageError):
 
 
 class IcpWafBlocked(IcpPageError):
-    def __init__(self, message: str, delay: float = ICP_BATCH_PAUSE_SECONDS):
-        self.delay = max(ICP_BATCH_PAUSE_SECONDS, float(delay))
+    def __init__(self, message: str, delay: float | None = None):
+        minimum = settings.icp_batch_pause_seconds
+        self.delay = max(minimum, float(minimum if delay is None else delay))
         super().__init__(message)
 
 
@@ -313,7 +313,9 @@ def _http_error(response: httpx.Response) -> IcpPageError:
     status = response.status_code
     if status == 429:
         from app.icp_budget import retry_after_seconds
-        delay = retry_after_seconds(response.headers.get("retry-after", "8"))
+        delay = retry_after_seconds(
+            response.headers.get("retry-after", str(settings.icp_batch_pause_seconds))
+        )
         return IcpRateLimited(delay)
     if status == 521:
         return IcpPageError("HTTP 521：上游 Web 服务不可用")
@@ -450,14 +452,23 @@ async def _fetch_page(
                 raise IcpPageError("ICP 接口返回非 JSON") from exc
             if isinstance(data, dict) and data.get("code") == 429:
                 from app.icp_budget import retry_after_seconds
-                raise IcpRateLimited(retry_after_seconds(data.get("retry_after", 8)),
-                                     upstream=bool(data.get("upstream_rate_limited")))
+                raise IcpRateLimited(
+                    retry_after_seconds(
+                        data.get("retry_after", settings.icp_batch_pause_seconds)
+                    ),
+                    upstream=bool(data.get("upstream_rate_limited")),
+                )
             if isinstance(data, dict) and data.get("proxy_cooling"):
-                raise IcpEntryCooling(float(data.get("retry_after") or 8))
+                raise IcpEntryCooling(
+                    float(data.get("retry_after") or settings.icp_batch_pause_seconds)
+                )
             if not isinstance(data, dict) or data.get("code") not in (200, 0):
                 detail = _icp_reason(data, "ICP JSON 业务状态未成功")
                 if "创宇盾" in detail:
-                    raise IcpWafBlocked(detail, data.get("proxy_retry_after", 8))
+                    raise IcpWafBlocked(
+                        detail,
+                        data.get("proxy_retry_after", settings.icp_batch_pause_seconds),
+                    )
                 raise IcpPageError(detail)
             payload = data.get("params")
             if not isinstance(payload, dict):
@@ -849,8 +860,9 @@ async def _collect_icp_from_queue(
     batch_size = min(max(1, ICP_CONCURRENCY), len(route_proxies) * settings.icp_proxy_concurrency_per_node)
     routes = [route for route in route_proxies for _ in range(settings.icp_proxy_concurrency_per_node)]
     proxy_pool_scheduler = _IcpProxyPoolScheduler(
-        routes, ICP_PROXY_REQUEST_LIMIT, pause_seconds=ICP_BATCH_PAUSE_SECONDS,
-        min_interval_seconds=ICP_PROXY_REQUEST_GAP_SECONDS,
+        routes, settings.icp_proxy_request_limit,
+        pause_seconds=settings.icp_batch_pause_seconds,
+        min_interval_seconds=settings.icp_proxy_request_gap_seconds,
     )
     pause_count = 0
     pause_until = 0.0
@@ -989,7 +1001,9 @@ async def _collect_icp_from_queue(
                             if waf_hit and request_route_index is not None and request_generation is not None:
                                 await proxy_pool_scheduler.rotate(
                                     request_route_index, request_generation,
-                                    cooldown_seconds=getattr(exc, "delay", ICP_BATCH_PAUSE_SECONDS), failed=True,
+                                    cooldown_seconds=getattr(
+                                        exc, "delay", settings.icp_batch_pause_seconds
+                                    ), failed=True,
                                 )
                             retry_limit = (
                                 ICP_PROXY_WAF_RETRIES

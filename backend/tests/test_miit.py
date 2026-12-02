@@ -29,8 +29,8 @@ async def test_icp_reads_beyond_fifty_pages_within_existing_budget(monkeypatch):
         return {"rows": [icp_row(f"p{page}.example.com", str(page))], "pages": 51, "total": 51}
 
     monkeypatch.setattr(miit, "_fetch_page", fetch)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     repo = CacheRepo()
     assert await miit._collect_icp(repo, uuid4(), ["示例公司"]) == []
     assert len(repo.results) == 51
@@ -98,7 +98,7 @@ async def test_icp_preserves_pending_companies_and_resumes_only_after_shared_coo
         return {'rows': [], 'pages': 1, 'total': 0}
     monkeypatch.setattr(miit, '_fetch_page', fetch)
     monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
-    monkeypatch.setattr(miit, 'ICP_PROXY_REQUEST_GAP_SECONDS', 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_BACKOFF_SECONDS', 0)
     errors = await asyncio.wait_for(miit._collect_icp(Repo(), uuid4(), ['A', 'B', 'C']), 4)
     assert errors == []
@@ -208,7 +208,7 @@ async def test_live_icp_warms_ready_proxies_before_queries(monkeypatch):
 
     monkeypatch.setattr(miit, "_warmup_ready_proxies", warmup)
     monkeypatch.setattr(miit, "_fetch_page", fetch)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     run_id = uuid4()
     errors = await miit._collect_icp(CacheRepo(), run_id, ["示例公司"])
     assert errors == []
@@ -423,3 +423,48 @@ def test_concurrency_env_overrides_apply_at_import(monkeypatch):
         monkeypatch.delenv("ICP_WARMUP_CONCURRENCY")
         monkeypatch.delenv("ICP_WARMUP_TIMEOUT_SECONDS")
         importlib.reload(miit)
+
+
+def test_icp_cooldown_classes_use_configured_pause(monkeypatch):
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 12.5)
+    assert miit.IcpRateLimited().delay == 12.5
+    assert miit.IcpWafBlocked("测试").delay == 12.5
+    assert miit.IcpRateLimited(3).delay == 3
+    assert miit.IcpWafBlocked("测试", 3).delay == 12.5
+
+
+@pytest.mark.asyncio
+async def test_live_icp_uses_configured_lane_throttle(monkeypatch):
+    captured = {}
+    real_scheduler = miit._IcpProxyPoolScheduler
+
+    def capture_scheduler(routes, request_limit, pause_seconds=0.0, min_interval_seconds=0.0):
+        captured.update(
+            routes=list(routes),
+            request_limit=request_limit,
+            pause_seconds=pause_seconds,
+            min_interval_seconds=min_interval_seconds,
+        )
+        return real_scheduler(
+            routes, request_limit,
+            pause_seconds=pause_seconds, min_interval_seconds=min_interval_seconds,
+        )
+
+    async def noop_warmup(*_args, **_kwargs):
+        return {}
+
+    async def fetch(*_args, **_kwargs):
+        return {"rows": [], "pages": 1, "total": 0}
+
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_limit", 3)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 1.25)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 9.5)
+    monkeypatch.setattr(miit, "_IcpProxyPoolScheduler", capture_scheduler)
+    monkeypatch.setattr(miit, "_warmup_ready_proxies", noop_warmup)
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+
+    assert await miit._collect_icp(CacheRepo(), uuid4(), ["示例公司"]) == []
+    assert captured["request_limit"] == 3
+    assert captured["pause_seconds"] == 9.5
+    assert captured["min_interval_seconds"] == 1.25
+    assert captured["routes"]
