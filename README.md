@@ -150,7 +150,7 @@ docker compose -p asset-workbench \
   --profile container-icp up -d --build
 ```
 
-`ICP_CONCURRENCY`、`ICP_WARMUP_CONCURRENCY`、`ICP_WARMUP_TIMEOUT_SECONDS` 已改为 API / worker 的环境变量；真正限制单入口节奏的仍是 PostgreSQL 共享预算（全局 40 在途、每入口 5 页 / 8 秒）。调整方法、参数影响和回滚步骤见 [运行与排障](docs/OPERATIONS.md#裸进程部署-ymicp)。
+`ICP_CONCURRENCY`、`ICP_WARMUP_CONCURRENCY`、`ICP_WARMUP_TIMEOUT_SECONDS`、`ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 已改为 API / worker 的环境变量；真正限制单入口节奏的仍是 PostgreSQL 共享预算（全局 40 在途、每入口 5 页 / 8 秒）。调小间隔或冷却会更快撞 429 / 创宇盾。调整方法、参数影响和回滚步骤见 [运行与排障](docs/OPERATIONS.md#裸进程部署-ymicp)。
 
 宿主机构建前端，再使用 `Dockerfile.local`：
 
@@ -193,6 +193,9 @@ npm run build
 | `MIIT_API_URL` | Compose：`http://host.docker.internal:16181`；裸跑 API：`http://127.0.0.1:16181` | 内部 YMICP 地址；全容器回滚用 `http://ymicp:16181` |
 | `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | API / worker 与 YMICP 的内部令牌，三者须一致 |
 | `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | API / worker 每个代理的本地调度槽位；同入口仍共享一份数据库预算，调大不增加额度 |
+| `ICP_PROXY_REQUEST_LIMIT` | 5（1～50） | 每入口本地连续请求上限；调大主要增加排队，数据库仍按 5 页 / 8 秒放行 |
+| `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口最小请求间隔；调小更快但共享预算仍强制 0.4 秒，且更易触发 429 / WAF |
+| `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满后本地冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易触发 429 / WAF，调大更保守 |
 | `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 2 / 60 | API / worker 批次并发、入口预热并发 / 超时；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
 | `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
