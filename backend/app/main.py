@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator
 from uuid import UUID
@@ -39,6 +40,22 @@ from app.models import (
     ManualProxyImportResponse,
     ManualProxyTestResponse,
     ManualProxyView,
+    HunterBalanceView,
+    HunterQueryList,
+    HunterQueryRequest,
+    HunterQueryRunResponse,
+    HunterQueryView,
+    ProxyPoolBatchDeleteRequest,
+    ProxyPoolCleanupRequest,
+    ProxyPoolManualRequest,
+    ProxyPoolManualResponse,
+    ProxyPoolNodeList,
+    ProxyPoolNodeTestResponse,
+    ProxyPoolNodeView,
+    ProxyPoolProbeRequest,
+    ProxyPoolProbeResponse,
+    ProxyPoolSettingsRequest,
+    ProxyPoolSettingsView,
     InvestmentRow,
     QueryResponse,
     RelationshipItem,
@@ -61,9 +78,16 @@ from app.providers.names import normalize_providers, provider_label
 from app.providers.registry import build_providers
 from app.repository import Repository, create_pool
 from app.proxy_pool import (
-    ProxyPoolError, manual_proxy_url, parse_proxy_batch, parse_proxy_url, redact_proxy_error, require_proxy_urls,
+    ProxyPoolError, manual_proxy_url, parse_proxy_batch, parse_proxy_url, redact_proxy_error,
+    redact_proxy_url, require_proxy_urls,
     ICP_PROBE_URL,
     probe_icp_proxy,
+)
+from app.hunter import mask_hunter_key
+from app.hunter_proxy_pool import (
+    HunterProxyPoolError,
+    HunterProxyPoolService,
+    spawn_background,
 )
 from app.icp_budget import IcpProxyCooling, IcpSharedRateLimited, SharedIcpLimiter, icp_http_request
 from app.settings import settings
@@ -161,6 +185,67 @@ def settings_view(config: dict) -> SettingsResponse:
             has_hunter_key=bool(str(api.get("hunter_key") or "").strip()),
             updated_at=api.get("updated_at"),
         ),
+    )
+
+
+def _proxy_pool_node_view(row: dict) -> ProxyPoolNodeView:
+    raw_url = str(row.get("url") or "")
+    return ProxyPoolNodeView(
+        id=row["id"],
+        url=redact_proxy_url(raw_url),
+        scheme=str(row.get("scheme") or "http"),
+        source=str(row.get("source") or "hunter"),
+        hunter_query=str(row.get("hunter_query") or ""),
+        status=str(row.get("status") or "probing"),
+        latency_ms=int(row["latency_ms"]) if row.get("latency_ms") is not None else None,
+        success_count=int(row.get("success_count") or 0),
+        fail_count=int(row.get("fail_count") or 0),
+        last_probe_at=row.get("last_probe_at"),
+        last_ok_at=row.get("last_ok_at"),
+        last_error=redact_proxy_error(ValueError(str(row.get("last_error") or ""))) if row.get("last_error") else "",
+        created_at=row["created_at"],
+        disabled_at=row.get("disabled_at"),
+        has_credentials=("@" in raw_url),
+    )
+
+
+def _hunter_query_view(row: dict) -> HunterQueryView:
+    running_at = row.get("running_at")
+    running = bool(
+        isinstance(running_at, datetime)
+        and (datetime.now(timezone.utc) - running_at).total_seconds() < 15 * 60
+    )
+    return HunterQueryView(
+        id=row["id"],
+        syntax=str(row.get("syntax") or ""),
+        label=str(row.get("label") or ""),
+        page_size=int(row.get("page_size") or 10),
+        pages=int(row.get("pages") or 1),
+        enabled=bool(row.get("enabled")),
+        running=running,
+        last_run_at=row.get("last_run_at"),
+        last_hit_count=int(row.get("last_hit_count") or 0),
+        last_total=int(row.get("last_total") or 0),
+        last_error=str(row.get("last_error") or ""),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _proxy_pool_settings_view(data: dict) -> ProxyPoolSettingsView:
+    key = str(data.get("hunter_key") or "")
+    return ProxyPoolSettingsView(
+        hunter_key_masked=mask_hunter_key(key),
+        has_hunter_key=bool(key.strip()),
+        fetch_interval_seconds=int(data.get("fetch_interval_seconds") or 86400),
+        probe_interval_seconds=int(data.get("probe_interval_seconds") or 21600),
+        probe_concurrency=int(data.get("probe_concurrency") or 20),
+        failure_threshold=int(data.get("failure_threshold") or 3),
+        cleanup_days=int(data.get("cleanup_days") or 7),
+        last_fetch_at=data.get("last_fetch_at"),
+        last_probe_at=data.get("last_probe_at"),
+        last_error=str(data.get("last_error") or ""),
+        updated_at=data.get("updated_at"),
     )
 
 
@@ -1044,6 +1129,211 @@ async def save_subdomain_api(request: SubdomainApiSettingsRequest) -> SettingsRe
         hunter_key=hunter_key,
     )
     return settings_view(await store.get_runtime_config())
+
+
+@app.get("/api/v1/proxy-pool", response_model=ProxyPoolNodeList)
+async def list_proxy_pool_nodes(
+    status: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
+) -> ProxyPoolNodeList:
+    if status and status not in {"active", "probing", "dead"}:
+        raise HTTPException(400, "状态必须是 active / probing / dead")
+    if source and source not in {"hunter", "manual"}:
+        raise HTTPException(400, "来源必须是 hunter / manual")
+    rows, total, counts = await current_repo().list_proxy_pool_nodes(
+        status=status, source=source, limit=limit, offset=offset
+    )
+    return ProxyPoolNodeList(
+        items=[_proxy_pool_node_view(dict(row)) for row in rows],
+        total=total,
+        counts=counts,
+    )
+
+
+@app.post("/api/v1/proxy-pool/manual", response_model=ProxyPoolManualResponse)
+async def add_manual_proxy_pool_nodes(request: ProxyPoolManualRequest) -> ProxyPoolManualResponse:
+    try:
+        parsed, errors = parse_proxy_batch(request.content)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    normalized: dict[str, dict[str, str]] = {}
+    for values in parsed:
+        url = manual_proxy_url(values)
+        if url:
+            normalized[url] = {"url": url, "scheme": str(values["scheme"])}
+    rows = await current_repo().insert_manual_proxy_pool_nodes(list(normalized.values()))
+    if request.probe and rows:
+        service = HunterProxyPoolService(current_repo())
+        spawn_background(service.probe_nodes([dict(row) for row in rows]))
+    return ProxyPoolManualResponse(
+        added=len(rows),
+        duplicates=len(normalized) - len(rows),
+        invalid=len(errors),
+        errors=errors,
+        probing=len(rows) if request.probe else 0,
+    )
+
+
+@app.post("/api/v1/proxy-pool/batch-delete")
+async def delete_proxy_pool_nodes(request: ProxyPoolBatchDeleteRequest) -> dict[str, int]:
+    ids = list(dict.fromkeys(request.ids))
+    return {"deleted": await current_repo().delete_proxy_pool_nodes(ids)}
+
+
+@app.post("/api/v1/proxy-pool/cleanup")
+async def cleanup_proxy_pool(request: ProxyPoolCleanupRequest) -> dict[str, int]:
+    store = current_repo()
+    if request.ids:
+        return {"deleted": await store.delete_proxy_pool_nodes(list(dict.fromkeys(request.ids)))}
+    service = HunterProxyPoolService(store)
+    return {"deleted": await service.cleanup(request.days)}
+
+
+@app.post("/api/v1/proxy-pool/probe", response_model=ProxyPoolProbeResponse)
+async def probe_proxy_pool(request: ProxyPoolProbeRequest) -> ProxyPoolProbeResponse:
+    store = current_repo()
+    if request.ids:
+        rows = await store.proxy_pool_nodes_by_ids(list(dict.fromkeys(request.ids)))
+    else:
+        rows, _, _ = await store.list_proxy_pool_nodes(limit=2000)
+        if not request.include_dead:
+            rows = [row for row in rows if row["status"] != "dead"]
+    if not rows:
+        return ProxyPoolProbeResponse(message="没有需要检测的代理")
+    result = await HunterProxyPoolService(store).probe_nodes([dict(row) for row in rows])
+    if result["limited"] and not result["items"]:
+        raise HTTPException(429, str(result.get("message") or "ICP 共享冷却中"))
+    return ProxyPoolProbeResponse(**result)
+
+
+@app.get("/api/v1/proxy-pool/queries", response_model=HunterQueryList)
+async def list_hunter_queries() -> HunterQueryList:
+    rows = await current_repo().list_hunter_proxy_queries()
+    return HunterQueryList(
+        items=[_hunter_query_view(dict(row)) for row in rows],
+        total=len(rows),
+    )
+
+
+@app.post("/api/v1/proxy-pool/queries", response_model=HunterQueryView)
+async def create_hunter_query(request: HunterQueryRequest) -> HunterQueryView:
+    try:
+        row = await current_repo().create_hunter_proxy_query(
+            syntax=request.syntax, label=request.label, page_size=request.page_size,
+            pages=request.pages, enabled=request.enabled,
+        )
+    except asyncpg.UniqueViolationError as exc:
+        raise HTTPException(409, "相同 Hunter 语法已经存在") from exc
+    return _hunter_query_view(dict(row))
+
+
+@app.put("/api/v1/proxy-pool/queries/{query_id}", response_model=HunterQueryView)
+async def update_hunter_query(query_id: UUID, request: HunterQueryRequest) -> HunterQueryView:
+    try:
+        row = await current_repo().update_hunter_proxy_query(
+            query_id, syntax=request.syntax, label=request.label,
+            page_size=request.page_size, pages=request.pages, enabled=request.enabled,
+        )
+    except asyncpg.UniqueViolationError as exc:
+        raise HTTPException(409, "相同 Hunter 语法已经存在") from exc
+    if row is None:
+        raise HTTPException(404, "Hunter 语法不存在")
+    return _hunter_query_view(dict(row))
+
+
+@app.delete("/api/v1/proxy-pool/queries/{query_id}")
+async def delete_hunter_query(query_id: UUID) -> dict[str, int]:
+    deleted = await current_repo().delete_hunter_proxy_query(query_id)
+    if not deleted:
+        raise HTTPException(404, "Hunter 语法不存在")
+    return {"deleted": deleted}
+
+
+@app.post("/api/v1/proxy-pool/queries/{query_id}/run", response_model=HunterQueryRunResponse)
+async def run_hunter_query(query_id: UUID) -> HunterQueryRunResponse:
+    store = current_repo()
+    service = HunterProxyPoolService(store)
+    try:
+        result = await service.run_query(query_id, background_probe=True)
+    except HunterProxyPoolError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    nodes = result.get("nodes") or []
+    if not result.get("records"):
+        message = "该语法本次未返回结果"
+    elif not nodes:
+        message = f"返回 {result['records']} 条，但没有解析出可用的 ip:port"
+    else:
+        message = f"已入池 {len(nodes)} 个代理，正在后台检测"
+    return HunterQueryRunResponse(
+        query=_hunter_query_view(result["query"]),
+        total=int(result.get("total") or 0),
+        records=int(result.get("records") or 0),
+        added=len(nodes),
+        probing=len(nodes),
+        message=message,
+    )
+
+
+@app.get("/api/v1/proxy-pool/hunter/balance", response_model=HunterBalanceView)
+async def get_hunter_balance() -> HunterBalanceView:
+    store = current_repo()
+    settings = await store.get_proxy_pool_settings()
+    service = HunterProxyPoolService(store)
+    try:
+        data = await service.balance()
+    except HunterProxyPoolError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return HunterBalanceView(
+        **data,
+        masked_key=mask_hunter_key(str(settings.get("hunter_key") or "")),
+    )
+
+
+@app.put("/api/v1/proxy-pool/settings", response_model=ProxyPoolSettingsView)
+async def save_proxy_pool_settings(request: ProxyPoolSettingsRequest) -> ProxyPoolSettingsView:
+    hunter_key = request.hunter_key
+    if hunter_key == "":
+        hunter_key = ""
+    data = await current_repo().update_proxy_pool_settings(
+        hunter_key=hunter_key,
+        fetch_interval_seconds=request.fetch_interval_seconds,
+        probe_interval_seconds=request.probe_interval_seconds,
+        probe_concurrency=request.probe_concurrency,
+        failure_threshold=request.failure_threshold,
+        cleanup_days=request.cleanup_days,
+    )
+    return _proxy_pool_settings_view(data)
+
+
+@app.delete("/api/v1/proxy-pool/{node_id}")
+async def delete_proxy_pool_node(node_id: UUID) -> dict[str, int]:
+    deleted = await current_repo().delete_proxy_pool_nodes([node_id])
+    if not deleted:
+        raise HTTPException(404, "代理不存在")
+    return {"deleted": deleted}
+
+
+@app.post("/api/v1/proxy-pool/{node_id}/probe", response_model=ProxyPoolNodeTestResponse)
+async def probe_proxy_pool_node(node_id: UUID) -> ProxyPoolNodeTestResponse:
+    store = current_repo()
+    row = await store.get_proxy_pool_node(node_id)
+    if row is None:
+        raise HTTPException(404, "代理不存在")
+    result = await HunterProxyPoolService(store).probe_nodes([dict(row)])
+    if result["limited"] and not result["items"]:
+        raise HTTPException(429, str(result.get("message") or "ICP 共享冷却中"))
+    if not result["items"]:
+        raise HTTPException(409, "代理暂时无法检测")
+    item = result["items"][0]
+    if item["skipped"]:
+        raise HTTPException(409, item["error"] or "代理暂时无法检测")
+    if not item["success"]:
+        raise HTTPException(502, f"代理检测失败：{item['error']}")
+    return ProxyPoolNodeTestResponse(
+        node_id=node_id, latency_ms=int(item["latency_ms"] or 0), target=ICP_PROBE_URL,
+    )
 
 
 _frontend = frontend_dir()

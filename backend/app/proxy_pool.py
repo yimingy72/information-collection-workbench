@@ -103,11 +103,39 @@ def manual_proxy_urls(config: dict[str, Any]) -> list[str]:
     ))
 
 
+def managed_proxy_urls(config: dict[str, Any]) -> list[str]:
+    """Active nodes from the persisted Hunter/manual proxy pool."""
+    return list(dict.fromkeys(
+        url for row in config.get("proxy_pool_nodes") or []
+        if row.get("status", "active") == "active"
+        if (url := str(row.get("url") or "").strip())
+    ))
+
+
 def require_proxy_urls(config: dict[str, Any]) -> list[str]:
-    urls = manual_proxy_urls(config)
+    urls = list(dict.fromkeys([*manual_proxy_urls(config), *managed_proxy_urls(config)]))
     if not urls:
         raise ProxyPoolError("没有可用代理，请在基础配置中添加并检测 HTTP / SOCKS5 代理")
     return urls
+
+
+def redact_proxy_url(url: str) -> str:
+    """Hide credentials while keeping the host/port visible in API responses."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "****"
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    auth = "****@" if parsed.username or parsed.password else ""
+    if not host:
+        return "****"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{auth}{host}{port}"
 
 
 def redact_proxy_error(exc: Exception) -> str:

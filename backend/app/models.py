@@ -472,3 +472,175 @@ class ServerlessProxyEnableResponse(BaseModel):
 class ServerlessProxyDeployResponse(BaseModel):
     settings: SettingsResponse
     test: ServerlessProxyTestResponse
+
+
+class ProxyPoolNodeView(BaseModel):
+    id: UUID
+    url: str
+    scheme: Literal["http", "https", "socks5", "socks5h"]
+    source: Literal["hunter", "manual"]
+    hunter_query: str
+    status: Literal["active", "probing", "dead"]
+    latency_ms: int | None = None
+    success_count: int = 0
+    fail_count: int = 0
+    last_probe_at: datetime | None = None
+    last_ok_at: datetime | None = None
+    last_error: str = ""
+    created_at: datetime
+    disabled_at: datetime | None = None
+    has_credentials: bool = False
+
+
+class ProxyPoolNodeList(BaseModel):
+    items: list[ProxyPoolNodeView] = Field(default_factory=list)
+    total: int = 0
+    counts: dict[str, int] = Field(default_factory=dict)
+
+
+class ProxyPoolManualRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=1_000_000)
+    probe: bool = True
+
+    @field_validator("content")
+    @classmethod
+    def strip_content(cls, value: str) -> str:
+        return str(value or "").strip()
+
+
+class ProxyPoolManualResponse(BaseModel):
+    added: int
+    duplicates: int
+    invalid: int
+    errors: list[ManualProxyImportError] = Field(default_factory=list)
+    probing: int = 0
+
+
+class ProxyPoolProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[UUID] = Field(default_factory=list, max_length=500)
+    include_dead: bool = False
+
+
+class ProxyPoolProbeItem(BaseModel):
+    id: UUID
+    status: str
+    latency_ms: int | None = None
+    error: str = ""
+    skipped: bool = False
+    success: bool = False
+
+
+class ProxyPoolProbeResponse(BaseModel):
+    items: list[ProxyPoolProbeItem] = Field(default_factory=list)
+    ok: int = 0
+    failed: int = 0
+    skipped: int = 0
+    limited: bool = False
+    message: str = ""
+
+
+class ProxyPoolNodeTestResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    node_id: UUID
+    latency_ms: int
+    target: str
+
+
+class ProxyPoolBatchDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[UUID] = Field(min_length=1, max_length=1000)
+
+
+class ProxyPoolCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[UUID] = Field(default_factory=list, max_length=1000)
+    days: int | None = Field(default=None, ge=0, le=3650)
+
+
+class HunterQueryView(BaseModel):
+    id: UUID
+    syntax: str
+    label: str = ""
+    page_size: int = 10
+    pages: int = 1
+    enabled: bool = True
+    running: bool = False
+    last_run_at: datetime | None = None
+    last_hit_count: int = 0
+    last_total: int = 0
+    last_error: str = ""
+    created_at: datetime
+    updated_at: datetime
+
+
+class HunterQueryList(BaseModel):
+    items: list[HunterQueryView] = Field(default_factory=list)
+    total: int = 0
+
+
+class HunterQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    syntax: str = Field(min_length=1, max_length=4000)
+    label: str = Field(default="", max_length=120)
+    page_size: int = Field(default=10, ge=1, le=50)
+    pages: int = Field(default=1, ge=1, le=5)
+    enabled: bool = True
+
+    @field_validator("syntax", "label")
+    @classmethod
+    def strip_hunter_text(cls, value: str) -> str:
+        return str(value or "").strip()
+
+
+class HunterQueryRunResponse(BaseModel):
+    query: HunterQueryView
+    total: int = 0
+    records: int = 0
+    added: int = 0
+    probing: int = 0
+    message: str = ""
+
+
+class HunterBalanceView(BaseModel):
+    configured: bool = False
+    rest_free_point: int | None = None
+    day_free_point: int | None = None
+    rest_equity_point: int | None = None
+    masked_key: str = ""
+    egress: str = "proxy"
+
+
+class ProxyPoolSettingsView(BaseModel):
+    hunter_key_masked: str = ""
+    has_hunter_key: bool = False
+    fetch_interval_seconds: int = 86400
+    probe_interval_seconds: int = 21600
+    probe_concurrency: int = 20
+    failure_threshold: int = 3
+    cleanup_days: int = 7
+    last_fetch_at: datetime | None = None
+    last_probe_at: datetime | None = None
+    last_error: str = ""
+    updated_at: datetime | None = None
+
+
+class ProxyPoolSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hunter_key: str | None = Field(default=None, max_length=2000)
+    fetch_interval_seconds: int | None = Field(default=None, ge=3600, le=7 * 86400)
+    probe_interval_seconds: int | None = Field(default=None, ge=300, le=30 * 86400)
+    probe_concurrency: int | None = Field(default=None, ge=1, le=20)
+    failure_threshold: int | None = Field(default=None, ge=1, le=20)
+    cleanup_days: int | None = Field(default=None, ge=1, le=365)
+
+    @field_validator("hunter_key")
+    @classmethod
+    def strip_hunter_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return str(value).strip()

@@ -8,8 +8,9 @@ from fastapi import HTTPException
 
 from app import main, miit, subdomains
 from app.proxy_pool import (
-    ProxyPoolError, ProxyPoolTransport, manual_proxy_url, manual_proxy_urls,
-    parse_proxy_url, redact_proxy_error, require_proxy_urls,
+    ProxyPoolError, ProxyPoolTransport, managed_proxy_urls, manual_proxy_url,
+    manual_proxy_urls, parse_proxy_url, redact_proxy_error, redact_proxy_url,
+    require_proxy_urls,
 )
 from app.providers.registry import build_providers
 from proxy_helpers import proxy_config
@@ -223,3 +224,90 @@ async def test_subdomain_sources_and_http_probes_both_use_pool(monkeypatch):
     assert await subdomains.collect_subdomains(Repo(), uuid4(), [], {}, lease_id=uuid4()) == []
     assert len(transports) == 2
     assert all(isinstance(transport, ProxyPoolTransport) for transport in transports)
+
+
+def test_managed_pool_nodes_join_active_routes_only():
+    config = {
+        "manual_proxies": [],
+        "proxy_pool_nodes": [
+            {"id": "a", "url": "socks5://1.1.1.1:1080", "status": "active"},
+            {"id": "b", "url": "http://2.2.2.2:8080", "status": "dead"},
+            {"id": "c", "url": "http://3.3.3.3:8080", "status": "probing"},
+            {"id": "d", "url": "socks5://1.1.1.1:1080", "status": "active"},
+        ],
+    }
+    assert managed_proxy_urls(config) == ["socks5://1.1.1.1:1080"]
+    assert require_proxy_urls(config) == ["socks5://1.1.1.1:1080"]
+    config["manual_proxies"] = proxy_config(1)["manual_proxies"]
+    assert require_proxy_urls(config) == [
+        "http://proxy0.test:8080", "socks5://1.1.1.1:1080",
+    ]
+
+
+def test_proxy_url_redaction_keeps_host_but_hides_credentials():
+    assert redact_proxy_url("socks5://user:p%40ss@[::1]:1080") == "socks5://****@[::1]:1080"
+    assert redact_proxy_url("http://host.test:8080") == "http://host.test:8080"
+    assert redact_proxy_url("") == ""
+
+
+def test_all_proxy_pool_routes_are_registered():
+    paths = {route.path for route in main.app.routes}
+    expected = {
+        "/api/v1/proxy-pool",
+        "/api/v1/proxy-pool/manual",
+        "/api/v1/proxy-pool/{node_id}",
+        "/api/v1/proxy-pool/{node_id}/probe",
+        "/api/v1/proxy-pool/probe",
+        "/api/v1/proxy-pool/queries",
+        "/api/v1/proxy-pool/queries/{query_id}",
+        "/api/v1/proxy-pool/queries/{query_id}/run",
+        "/api/v1/proxy-pool/hunter/balance",
+        "/api/v1/proxy-pool/settings",
+        "/api/v1/proxy-pool/batch-delete",
+        "/api/v1/proxy-pool/cleanup",
+    }
+    assert expected <= paths
+
+
+@pytest.mark.asyncio
+async def test_runtime_config_exposes_only_active_managed_nodes():
+    from app.repository import Repository
+
+    class RuntimePool:
+        async def fetch(self, query, *args):
+            if "manual_proxy_nodes" in query:
+                return [{"scheme": "http", "host": "manual.test", "port": 8080,
+                         "username": "", "password": "", "enabled": True, "status": "ready"}]
+            if "proxy_pool_nodes" in query:
+                assert "status='active'" in query
+                return [{"id": uuid4(), "url": "socks5://managed.test:1080", "status": "active"}]
+            return []
+
+        async def fetchrow(self, query, *args):
+            return {"fofa_email": "", "fofa_key": "", "hunter_key": "abc", "updated_at": None}
+
+    repo = Repository(RuntimePool(), None)
+    config = await repo.get_runtime_config()
+    assert config["proxy_pool_nodes"][0]["url"] == "socks5://managed.test:1080"
+    assert require_proxy_urls(config) == [
+        "http://manual.test:8080", "socks5://managed.test:1080",
+    ]
+
+
+def test_proxy_pool_views_redact_credentials_and_compute_running():
+    marker = uuid4()
+    view = main._proxy_pool_node_view({
+        "id": marker, "url": "socks5://user:secret@host.test:1080", "scheme": "socks5",
+        "source": "manual", "hunter_query": "", "status": "active", "latency_ms": 88,
+        "success_count": 2, "fail_count": 0, "last_probe_at": None, "last_ok_at": None,
+        "last_error": "", "created_at": datetime.now(UTC), "disabled_at": None,
+    })
+    assert view.url == "socks5://****@host.test:1080"
+    assert view.has_credentials is True
+    query = main._hunter_query_view({
+        "id": marker, "syntax": 'ip.country="CN"', "label": "x", "page_size": 10,
+        "pages": 1, "enabled": True, "running_at": datetime.now(UTC),
+        "last_run_at": None, "last_hit_count": 0, "last_total": 0, "last_error": "",
+        "created_at": datetime.now(UTC), "updated_at": datetime.now(UTC),
+    })
+    assert query.running is True

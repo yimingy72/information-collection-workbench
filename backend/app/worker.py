@@ -12,6 +12,7 @@ from app.providers.names import normalize_providers
 from app.providers.registry import build_providers
 from app.repository import LeaseLost, Repository, create_pool
 from app.proxy_pool import require_proxy_urls
+from app.hunter_proxy_pool import proxy_pool_loop
 from app.settings import settings
 from app.subdomains import collect_subdomains
 
@@ -181,6 +182,7 @@ async def run_worker() -> None:
         asyncio.create_task(subdomain_worker_loop(repo))
         for _ in range(max(1, settings.subdomain_worker_concurrency))
     )
+    workers.append(asyncio.create_task(proxy_pool_loop(repo)))
     try:
         await asyncio.gather(*workers)
     finally:

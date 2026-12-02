@@ -40,6 +40,39 @@ ORDER BY created_at;
 
 修改地址或认证后需重新检测。关闭节点后重新启用也需要检测；检测成功会启用该节点。
 
+## Hunter 自动代理池
+
+“基础配置 → 代理池配置”中的 Hunter 区使用 `subdomain_api_settings.hunter_key`（与子域名数据源共用），页面只显示 `****` 加后四位。拉取需要至少一个检测通过的国内出口代理；没有代理时会明确报错，不会直连 Hunter。
+
+只读检查：
+
+```sql
+SELECT id, url, source, status, latency_ms, success_count, fail_count,
+       last_probe_at, last_ok_at, disabled_at, last_error
+FROM proxy_pool_nodes
+ORDER BY status, last_probe_at DESC NULLS LAST
+LIMIT 100;
+
+SELECT syntax, label, enabled, page_size, pages, running_at,
+       last_run_at, last_hit_count, last_total, last_error
+FROM hunter_proxy_queries ORDER BY created_at;
+
+SELECT * FROM proxy_pool_settings WHERE id=1;
+```
+
+- 手动“立即拉取”只占用该语法租约，失败原因写回语法行的 `last_error`；自动任务每分钟检查一次，只有到达 `last_fetch_at + fetch_interval_seconds` 才拉取。
+- `40204` 表示 Hunter 权益积分不足；请求本身不带 `start_time` / `end_time`，应使用每日免费积分。若仍频繁出现，确认 Key 的免费额度或降低页数。
+- 探测复用备案官网检测：正常 521 Cookie 挑战页视为连通；遇到 429 写全局冷却并跳过剩余节点，不累加失败次数。`probing` 首次失败直接 dead；`active` 连续失败达到阈值才 dead。
+- 清理只删除 `disabled_at` 超过 `cleanup_days` 的 dead 节点，不清理 `icp_egress_budgets` 历史。
+- 如果 Hunter 返回 403，检查出口是否在国内；如果返回“没有可用代理”，先在手动代理区添加并检测一个国内出口。
+
+验证内置语法时只拉 1 页 10 条，不写数据库：
+
+```bash
+HUNTER_API_KEY=... HUNTER_PROXY=http://user:pass@host:port \
+  python3 scripts/verify_hunter_syntaxes.py --json
+```
+
 ## 速度与连接问题
 
 普通业务 HTTP 请求按节点轮询，复用每入口最多 8 条连接、60 秒 keepalive；连接失败的入口短暂冷却 15 秒，并在池内尝试其余节点。每个来源仍共享原有请求预算，429 进入来源冷却，不通过换代理硬绕过。
@@ -72,7 +105,7 @@ ORDER BY budget_key;
 3. 在 ymicp / worker 日志中对比：预热后首查或同会话续页应为 `page_kind=warm` 且耗时接近热页量级；冷握手（未预热或认证刚过期）为 `page_kind=cold`，可接近冷页超时上限。
 4. 确认预热与续期请求出现在同一入口的 `icp_http_request` / 预算历史中，且未绕过共享限流；上游业务 429 时不要把较短 partial 耗时当作吞吐提升。
 
-当前预算行为 `proxy:节点UUID`，global 保存 429 冷却，历史 IP 行不再领取。迁移 035 / 036 / 037 / 038 / 039 / 040 / 041 / 042 必须在新代码前应用；不删除、清零预算来规避限速。
+当前预算行为 `proxy:节点UUID`，global 保存 429 冷却，历史 IP 行不再领取。迁移 035 / 036 / 037 / 038 / 039 / 040 / 041 / 042 / 043 必须在新代码前应用；不删除、清零预算来规避限速。
 
 在途租约默认 120 秒，20 秒续租。进程死亡后等待租约自然过期，旧持有者无法释放新租约；浏览器断线时仍执行的请求继续持有租约。数据库不可用时明确失败，检查 DATABASE_URL、迁移 033～042 与数据库连接。
 

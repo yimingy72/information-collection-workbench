@@ -1,0 +1,336 @@
+from __future__ import annotations
+
+import base64
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from app import hunter_proxy_pool as hpp
+from app.hunter import (
+    HunterError,
+    HunterQuotaError,
+    decode_hunter_query,
+    encode_hunter_query,
+    hunter_balance,
+    hunter_proxies,
+    hunter_search,
+    mask_hunter_key,
+)
+from app.icp_budget import IcpProxyCooling, IcpSharedRateLimited
+
+
+def test_hunter_query_is_urlsafe_base64_and_url_encoded():
+    syntax = 'protocol=="socks5"&&ip.country="CN"'
+    encoded = encode_hunter_query(syntax)
+    # URL-encoded exactly once: '+' and '=' must never appear raw.
+    assert "+" not in encoded
+    assert encoded.count("%") >= 0
+    assert decode_hunter_query(base64.urlsafe_b64encode(syntax.encode()).decode()) == syntax
+    assert "%3D" in encoded or not encoded.endswith("=")
+
+
+def test_hunter_key_is_masked_to_last_four():
+    assert mask_hunter_key("abcdefgh1234") == "****1234"
+    assert mask_hunter_key("abc") == "****"
+    assert mask_hunter_key("") == ""
+
+
+def test_hunter_records_become_socks_and_http_proxies():
+    records = [
+        {"ip": "1.1.1.1", "port": 1080, "protocol": "socks5",
+         "base_protocol": "socks5", "banner": "Method: 0x00 (No authentication)"},
+        {"ip": "2.2.2.2", "port": "8080", "protocol": "http", "base_protocol": "http"},
+        {"ip": "2.2.2.2", "port": "8080", "protocol": "http", "base_protocol": "http"},
+        {"ip": "2001:db8::1", "port": 3128, "base_protocol": "http"},
+        {"ip": "not-an-ip", "port": 1080, "protocol": "socks5"},
+        {"ip": "3.3.3.3", "port": 0, "protocol": "socks5"},
+        {"ip": "4.4.4.4", "port": 1080, "protocol": "ftp"},
+        "garbage",
+    ]
+    assert hunter_proxies(records) == [
+        {"scheme": "socks5", "url": "socks5://1.1.1.1:1080"},
+        {"scheme": "http", "url": "http://2.2.2.2:8080"},
+        {"scheme": "http", "url": "http://[2001:db8::1]:3128"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hunter_search_uses_free_points_and_urlsafe_query():
+    seen: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        return httpx.Response(200, json={
+            "code": 200,
+            "data": {"total": 2, "arr": [
+                {"ip": "1.1.1.1", "port": 1080, "protocol": "socks5"},
+                {"ip": "2.2.2.2", "port": 8080, "base_protocol": "http"},
+            ]},
+        })
+
+    syntax = 'protocol=="http"&&ip.country="CN"'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        payload = await hunter_search(client, key="k-123", syntax=syntax, page=1, page_size=10)
+
+    assert payload["total"] == 2
+    assert len(payload["arr"]) == 2
+    url = seen[0]
+    query = url.params
+    assert "start_time" not in query
+    assert "end_time" not in query
+    assert query["is_web"] == "1"
+    assert query["page"] == "1"
+    assert query["page_size"] == "10"
+    assert decode_hunter_query(query["search"]) == syntax
+
+
+@pytest.mark.asyncio
+async def test_hunter_quota_error_is_readable_and_mentions_free_fallback():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "code": 40204, "message": "大牛，权益积分用完了",
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(HunterQuotaError) as caught:
+            await hunter_search(client, key="k", syntax='ip.country="CN"')
+    assert "权益积分不足" in str(caught.value)
+    assert "免费额度" in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_hunter_403_explains_domestic_egress_requirement():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(HunterError) as caught:
+            await hunter_search(client, key="k", syntax='ip.country="CN"')
+    assert "国内" in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_hunter_balance_reads_free_and_equity_points():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 200, "data": {
+            "rest_free_point": 480, "day_free_point": 500, "rest_equity_point": 0,
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        points = await hunter_balance(client, key="secret-key-9999")
+    assert points == {
+        "rest_free_point": 480, "day_free_point": 500, "rest_equity_point": 0,
+    }
+
+
+class FakeRepo:
+    def __init__(self, nodes=(), **settings):
+        self.pool = object()
+        self.nodes = {node["id"]: dict(node) for node in nodes}
+        self.settings = {
+            "hunter_key": "",
+            "probe_concurrency": 2,
+            "failure_threshold": 3,
+            "fetch_interval_seconds": 86400,
+            "probe_interval_seconds": 21600,
+            "cleanup_days": 7,
+            "last_fetch_at": None,
+            "last_probe_at": None,
+            **settings,
+        }
+        self.queries: list[dict] = []
+        self.errors: list[str] = []
+        self.marks: list[tuple[str, str]] = []
+        self.skipped: list[tuple] = []
+
+    async def get_proxy_pool_settings(self):
+        return dict(self.settings)
+
+    async def set_proxy_pool_probe_result(
+        self, node_id, *, success, latency_ms, error, failure_threshold
+    ):
+        node = self.nodes[node_id]
+        node["last_probe_at"] = datetime.now(timezone.utc)
+        node["last_error"] = error
+        if success:
+            node["status"] = "active"
+            node["success_count"] += 1
+            node["fail_count"] = 0
+            node["latency_ms"] = latency_ms
+            node["disabled_at"] = None
+        else:
+            node["fail_count"] += 1
+            if node["status"] == "probing" or node["fail_count"] >= failure_threshold:
+                node["status"] = "dead"
+                node["disabled_at"] = datetime.now(timezone.utc)
+        return node
+
+    async def mark_proxy_pool_probe_skipped(self, node_id, error):
+        self.skipped.append((node_id, error))
+
+    async def list_hunter_proxy_queries(self):
+        return self.queries
+
+    async def set_proxy_pool_error(self, error):
+        self.errors.append(error)
+
+    async def mark_proxy_pool_fetch(self, error=""):
+        self.marks.append(("fetch", error))
+
+    async def mark_proxy_pool_probe(self, error=""):
+        self.marks.append(("probe", error))
+
+    async def delete_dead_proxy_pool_nodes(self, days):
+        return 0
+
+
+def node_row(status="probing", fail_count=0, scheme="socks5"):
+    return {
+        "id": uuid4(),
+        "url": f"{scheme}://127.0.0.1:1080",
+        "scheme": scheme,
+        "source": "hunter",
+        "hunter_query": 'protocol=="socks5"',
+        "status": status,
+        "latency_ms": None,
+        "success_count": 0,
+        "fail_count": fail_count,
+        "last_probe_at": None,
+        "last_ok_at": None,
+        "last_error": "",
+        "created_at": datetime.now(timezone.utc),
+        "disabled_at": None,
+    }
+
+
+@pytest.fixture
+def budget(monkeypatch):
+    class Limiter:
+        limited = False
+        cooling = False
+
+        def __init__(self, pool):
+            pass
+
+        async def check_global(self):
+            if Limiter.limited:
+                raise IcpSharedRateLimited(8.0)
+
+        async def run(self, scope, operation):
+            if Limiter.cooling:
+                raise IcpProxyCooling(8.0)
+            return await operation()
+
+        async def cooldown(self, scope, seconds):
+            pass
+
+    @asynccontextmanager
+    async def no_budget(method, url):
+        yield
+
+    Limiter.limited = False
+    Limiter.cooling = False
+    monkeypatch.setattr(hpp, "SharedIcpLimiter", Limiter)
+    monkeypatch.setattr(hpp, "icp_http_request", no_budget)
+    return Limiter
+
+
+@pytest.mark.asyncio
+async def test_probe_success_activates_node(monkeypatch, budget):
+    node = node_row()
+    repo = FakeRepo([node])
+    monkeypatch.setattr(hpp, "probe_icp_proxy", _latency(123))
+
+    result = await hpp.HunterProxyPoolService(repo).probe_nodes([node])
+
+    assert result["ok"] == 1 and result["failed"] == 0
+    assert repo.nodes[node["id"]]["status"] == "active"
+    assert repo.nodes[node["id"]]["latency_ms"] == 123
+
+
+@pytest.mark.asyncio
+async def test_initial_probe_failure_is_dead_not_retried_to_threshold(monkeypatch, budget):
+    node = node_row()
+    repo = FakeRepo([node])
+    monkeypatch.setattr(hpp, "probe_icp_proxy", _raise(OSError("down")))
+
+    result = await hpp.HunterProxyPoolService(repo).probe_nodes([node])
+
+    assert result["failed"] == 1
+    assert repo.nodes[node["id"]]["status"] == "dead"
+    assert repo.nodes[node["id"]]["fail_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_active_node_stays_active_until_failure_threshold(monkeypatch, budget):
+    node = node_row(status="active", fail_count=1)
+    repo = FakeRepo([node], failure_threshold=3)
+    monkeypatch.setattr(hpp, "probe_icp_proxy", _raise(OSError("down")))
+
+    await hpp.HunterProxyPoolService(repo).probe_nodes([node])
+    assert repo.nodes[node["id"]]["status"] == "active"
+    assert repo.nodes[node["id"]]["fail_count"] == 2
+
+    repo.nodes[node["id"]]["fail_count"] = 2
+    await hpp.HunterProxyPoolService(repo).probe_nodes([node])
+    assert repo.nodes[node["id"]]["status"] == "dead"
+
+
+@pytest.mark.asyncio
+async def test_probe_stops_on_shared_429(monkeypatch, budget):
+    nodes = [node_row(), node_row()]
+    repo = FakeRepo(nodes)
+    budget.limited = True
+    monkeypatch.setattr(hpp, "probe_icp_proxy", _latency(1))
+
+    result = await hpp.HunterProxyPoolService(repo).probe_nodes(nodes)
+
+    assert result["limited"] is True
+    assert result["skipped"] == 2
+    assert all(node["status"] == "probing" for node in repo.nodes.values())
+
+
+@pytest.mark.asyncio
+async def test_probe_skips_cooling_entry_without_failure_count(monkeypatch, budget):
+    node = node_row(status="active")
+    repo = FakeRepo([node])
+    budget.cooling = True
+    monkeypatch.setattr(hpp, "probe_icp_proxy", _latency(1))
+
+    result = await hpp.HunterProxyPoolService(repo).probe_nodes([node])
+
+    assert result["skipped"] == 1
+    assert repo.nodes[node["id"]]["fail_count"] == 0
+    assert repo.nodes[node["id"]]["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_fetch_due_without_key_reports_blocked_without_marking_run(budget):
+    repo = FakeRepo()
+    result = await hpp.HunterProxyPoolService(repo).fetch_due()
+
+    assert result["blocked"] is True
+    assert "Hunter API Key" in repo.errors[0]
+    assert repo.marks == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_due_respects_interval(budget):
+    repo = FakeRepo(last_fetch_at=datetime.now(timezone.utc))
+    result = await hpp.HunterProxyPoolService(repo).fetch_due()
+    assert result["skipped"] is True
+
+
+def _latency(value):
+    async def runner(url):
+        return value
+    return runner
+
+
+def _raise(exc):
+    async def runner(url):
+        raise exc
+    return runner

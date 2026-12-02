@@ -11,6 +11,8 @@
 | `backend/app/worker.py` | 数据库任务领取、租约、恢复与独立子域名 worker |
 | `backend/app/collector.py` | 企业来源并发、投资逐层遍历、实时投递 ICP |
 | `backend/app/proxy_pool.py` | 代理 URL 解析、工信部连通性检测、连接池、轮询与故障冷却 |
+| `backend/app/hunter.py` | Hunter URL-safe base64 查询、免费积分请求、余额与代理记录解析 |
+| `backend/app/hunter_proxy_pool.py` | Hunter 拉取、并发探测、自动复检、清理与后台调度 |
 | `backend/app/providers/` | 天眼查企业数据源，统一通过手动代理池发送业务请求 |
 | `backend/app/icp_budget.py` | PostgreSQL 代理入口预算、在途租约与共享冷却 |
 | `backend/app/miit.py` | ICP 分页、固定入口会话、限速、完整性、缓存与保存 |
@@ -35,6 +37,18 @@
 企业数据源使用 `ProxyPoolTransport`。每入口最多 8 条连接、60 秒 keepalive；连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换。
 
 子域名被动来源和 HTTP 探测分别持有使用相同路由列表的客户端；不再先直连再代理兜底。DNS 验证使用系统解析器。
+
+## Hunter 自动代理池
+
+`hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 复用 `subdomain_api_settings.hunter_key`，不新增明文副本。
+
+`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 enabled + ready 的手动节点，再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。
+
+拉取流程：worker 的 `proxy_pool_loop` 按 `last_fetch_at + fetch_interval_seconds` 触发；API 的“立即拉取”通过 `running_at` 抢占同一语法。查询串先做 URL-safe base64，再 URL 编码，固定 `is_web=1`，不发送时间范围。返回的 `data.arr` 解析 `ip` / `port` / `protocol` / `base_protocol`，组装 `socks5://` 或 `http://`，按 URL 去重后以 `probing` upsert。
+
+探测流程：复用 `probe_icp_proxy()` 对备案官网发一次 GET，外层使用 `SharedIcpLimiter.run('proxy:<node UUID>')` 和 `icp_http_request`，因此遵守每入口 5 次 / 8 秒、0.4 秒完成间隔与全局 429 冷却。成功写 `active`、延迟并清零连续失败；`probing` 首次失败直接 `dead`；`active` 达到失败阈值转 `dead` 并写 `disabled_at`；冷却中的节点只记错误、不累加失败。
+
+自动复检按每个节点的 `last_probe_at` 选择到期 active 与未完成 probing，默认并发 20；`cleanup_days` 按 `disabled_at` 删除过期 dead。worker 每分钟检查一次调度条件，实际拉取 / 复检仍由配置间隔决定。
 
 ## 企业与 ICP 数据流
 
@@ -94,6 +108,9 @@ YMICP 原生 `/create/task` 批量执行入口已停用，防止绕过共享预�
 | `entities` / `relationships` / `results` | 企业、投资与 ICP / 来源结果 |
 | `provider_sessions` | 历史登录 Cookie 与有效期（当前无读写，仅保留既有数据） |
 | `manual_proxy_nodes` | 代理协议、地址、认证、状态、工信部检测延迟与错误；历史出口列不再使用 |
+| `proxy_pool_nodes` | Hunter / 手动自动池节点、来源语法、active / probing / dead、延迟、成功失败计数与清理时间 |
+| `hunter_proxy_queries` | Hunter 查询语法、页数 / 每页条数、启停、拉取租约与最近命中 / total |
+| `proxy_pool_settings` | 拉取 / 复检间隔、探测并发、失败阈值、清理天数与最近任务状态 |
 | `icp_company_queries` | 按任务与企业保存待查 / 运行 / 完整 / 不完整状态、数量、尝试与原因 |
 | `icp_egress_budgets` | 各入口请求历史、入口 / 全局冷却、在途租约 |
 | `subdomain_api_settings` | FOFA / Hunter 凭证 |
