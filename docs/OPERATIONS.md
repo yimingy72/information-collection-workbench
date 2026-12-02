@@ -11,15 +11,183 @@ cd ..
 mkdir -p .frontend-dist-local
 cp -R frontend/dist/. .frontend-dist-local/
 docker build -f Dockerfile.local -t asset-workbench-api:latest .
-docker build -f Dockerfile.ymicp -t asset-workbench-ymicp:latest .
-docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml up -d --no-build --force-recreate api worker ymicp
+# 裸进程 YMICP（默认）：更新 /opt/ymicp，不重建 YMICP 镜像
+sudo scripts/install-ymicp.sh
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml \
+  up -d --no-build --force-recreate api worker
+# 或容器回滚：
+# docker build -f Dockerfile.ymicp -t asset-workbench-ymicp:latest .
+# docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml \
+#   -f docker-compose.container-icp.yml --profile container-icp \
+#   up -d --no-build --force-recreate api worker ymicp
 docker compose -p asset-workbench ps
 curl http://127.0.0.1:8000/api/health
 ```
 
-标准生产构建使用 `docker compose -p asset-workbench up -d --build`。当前只运行 postgres、ymicp、api、worker，不再启动 SeaMoon 网关或构建 Go 云函数二进制。若旧部署仍有网关容器，可在确认没有其他依赖后单独停止；已有云函数资源不自动删除。
+标准生产构建默认只运行 postgres、api、worker，YMICP 作为宿主 systemd 进程运行；不再启动 SeaMoon 网关或构建 Go 云函数二进制。若旧部署仍有网关容器，可在确认没有其他依赖后单独停止；已有云函数资源不自动删除。
 
-YMICP 镜像会应用 `ymicp_jsl.py`、`ymicp_patched.py`、`query_routes_patched.py`、`batch_routes_patched.py`，并安装 quickjs / aiohttp-socks / asyncpg。API、worker 和 YMICP 必须使用同一 `DATABASE_URL`，控制令牌 `ICP_PROXY_CONTROL_TOKEN` 也须一致。本次升级需要重建 YMICP 容器以注入数据库配置；热更新脚本在旧容器缺少数据库配置时会改为 Compose 重建。
+YMICP 会应用 `ymicp_jsl.py`、`ymicp_patched.py`、`query_routes_patched.py`、`batch_routes_patched.py`；依赖统一在 `requirements-ymicp.txt`（上游 requirements + quickjs / aiohttp-socks / asyncpg），裸进程和镜像构建共用。安装脚本和镜像构建都会把 `config.yml` 的 `retry_times` 从 10 调到 3。API、worker 和 YMICP 必须使用同一 `DATABASE_URL`，控制令牌 `ICP_PROXY_CONTROL_TOKEN` 也须一致。裸进程更新用安装脚本；容器回滚才需要重建 YMICP 镜像。
+
+## 裸进程部署 ymicp
+
+YMICP 是 `/query/web`、`/internal/warmup` 的无状态 HTTP 适配器。代理不写在 YMICP 配置里：API / worker 每次请求通过 `X-Workbench-Proxy-Url` 传入代理，用 `X-Workbench-Proxy-Token` 校验共享令牌。改成裸进程不改变这条链路，也不会绕过 PostgreSQL 共享预算。
+
+### 前置条件
+
+- Ubuntu / Debian + systemd；Python **3.11+**（推荐 3.12）。补丁路由使用 `asyncio.timeout`，3.10 会在运行时报错。`python3 --version` 低于 3.11 时，用 `YMICP_PYTHON=/usr/bin/python3.12` 指定解释器。
+- quickjs 通常有 manylinux wheel；没有匹配 wheel 时需要 `gcc` 和对应 Python 版本的开发头文件。安装脚本在 Debian / Ubuntu 上会自动安装 `gcc`、`python3-dev`、`pythonX.Y-dev` 和 `pythonX.Y-venv`。
+- PostgreSQL 与 API / worker 同库，迁移 033～042 已应用；`DATABASE_URL`、`ICP_PROXY_CONTROL_TOKEN` 必须一致。
+- `127.0.0.1:16181` 未被旧 YMICP 容器占用。
+
+### 安装与启动
+
+```bash
+sudo scripts/install-ymicp.sh
+# 默认 python3 低于 3.11 时：
+sudo YMICP_PYTHON=/usr/bin/python3.12 scripts/install-ymicp.sh
+# 只铺文件，不创建用户 / unit，不启动：
+scripts/install-ymicp.sh --no-systemd --app-dir "$PWD/.tmp/ymicp" --venv-dir "$PWD/.tmp/ymicp-venv"
+# 依赖没变时强制重装：
+sudo YMICP_FORCE_DEPS=1 scripts/install-ymicp.sh
+```
+
+脚本可重复执行：更新 `/opt/ymicp` 下的上游和补丁文件，保留已有的 `config.yml` 与 `/etc/default/ymicp`，requirements 变更时才重装 venv 依赖，最后 `systemctl enable` 并重启服务。首次安装会生成 `/etc/default/ymicp`，该文件只有 root 和 `ymicp` 组可读。
+
+目录布局严格对应 `Dockerfile.ymicp` 的 COPY 目标：
+
+```text
+/opt/ymicp/                         # third_party/ICP_Query/src/python/
+/opt/ymicp/config.yml               # 保留 retry_times: 3
+/opt/ymicp/templates/
+/opt/ymicp/static/
+/opt/ymicp/ymicp_jsl.py
+/opt/ymicp/ymicp.py                 # scripts/ymicp_patched.py
+/opt/ymicp/routes/query_routes.py   # scripts/query_routes_patched.py
+/opt/ymicp/routes/batch_routes.py   # scripts/batch_routes_patched.py
+/opt/ymicp/icp_budget.py            # backend/app/icp_budget.py
+/opt/ymicp/ymicp_icp_budget.py
+/opt/ymicp/venv/                    # 本机虚拟环境
+```
+
+入口与镜像一致，是 `python3 icpApi.py`，不是 `ymicp.py`：
+
+```bash
+/opt/ymicp/venv/bin/python -u /opt/ymicp/icpApi.py
+```
+
+服务文件是 `scripts/ymicp.service`，安装到 `/etc/systemd/system/ymicp.service`；默认参数在 unit 的 `Environment=`，站点覆盖写在 `/etc/default/ymicp`，由 `EnvironmentFile=` 后读覆盖。常用操作：
+
+```bash
+systemctl status ymicp
+sudo systemctl restart ymicp
+sudo systemctl disable --now ymicp
+journalctl -u ymicp -f
+journalctl -u ymicp --since "10 min ago" --no-pager
+```
+
+YMICP 默认 `log.save_log: false`，日志走控制台并进入 journal；把 `config.log.save_log` 改成 true 后才会写 `/opt/ymicp/logs`。改 `config.yml` 后需要重启服务，安装脚本重跑不会覆盖它。
+
+### 验证
+
+```bash
+curl -fsS http://127.0.0.1:16181/ | head
+curl -sS -X POST http://127.0.0.1:16181/query/web \
+  -H 'Content-Type: application/json' -d '{"search":""}'
+# 预期 {"code":101,"msg":"参数错误,请指定search参数"}，不是 404
+curl -sS -X POST http://127.0.0.1:16181/internal/warmup \
+  -H 'Content-Type: application/json' -d '{}'
+# 预期 {"code":101,"msg":"必须指定有效的 HTTP / SOCKS5 代理"}，不是 404
+```
+
+带合法代理和令牌但没有数据库时会返回结构化的 503“ICP 共享限流数据库未配置”，说明路由和补丁已加载。以上请求不会访问工信部；不要为了验证 API 去刷真实企业目标。确认进程状态、监听端口和启动耗时：
+
+```bash
+systemctl show ymicp -p ActiveState -p SubState -p ActiveEnterTimestamp
+ss -ltnp | grep 16181
+du -sh /opt/ymicp/venv
+journalctl -u ymicp -o short-precise --no-pager | head -30
+```
+
+### 并发参数
+
+先分清三层，避免把无效果的变量塞进错的服务：
+
+1. **YMICP 进程**：没有 worker 数量或线程池参数，aiohttp 事件循环接收请求。可调的是数据库连接、令牌和请求硬超时。
+2. **API / worker 调度**：决定一次批处理多少企业、预热多少入口；环境变量在进程启动时读取。
+3. **PostgreSQL 共享预算**：真正的 ICP 上游闸门，按 `proxy:<节点UUID>` 跨任务、跨进程共享。
+
+YMICP 侧（`/etc/default/ymicp`，改完 `systemctl restart ymicp`）：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `DATABASE_URL` | 本机 workbench | 共享预算数据库；必须与 API / worker 一致 |
+| `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | 内部令牌；必须与 API / worker 一致 |
+| `YMICP_QUERY_HARD_TIMEOUT_SECONDS` | 88 | 单页请求硬超时；应低于后端 `ICP_PAGE_TIMEOUT_SECONDS=90` |
+| `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 60 | `/internal/warmup` 硬超时；应不高于后端预热超时 |
+| `config.yml` `system.detail_concurrency` | 5 | 上游 APP / 小程序详情并发，最大 20；`/query/web` 单页不用它 |
+| `config.yml` `system.port` | 16181 | 监听端口；改后同步 API / worker 的 `MIIT_API_URL` |
+| `ymicp_icp_budget.py` asyncpg pool | min 1 / max 10 | 每 YMICP 进程的数据库连接池，当前硬编码 |
+
+API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / 重启 api、worker）：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | 每个代理的本地调度槽位。同入口仍只有一份数据库预算，调大主要增加排队 |
+| `ICP_CONCURRENCY` | 40（1～40） | 企业批次宽度；数据库全局仍最多 40 个 ICP 在途 |
+| `ICP_WARMUP_CONCURRENCY` | 2（1～32） | 并行调用 `/internal/warmup` 的入口数 |
+| `ICP_WARMUP_TIMEOUT_SECONDS` | 60（5～300） | 后端等待预热的截止时间 |
+| `WORKER_CONCURRENCY` | 2 | worker 任务协程数 |
+| `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 20 / 4 | 企业数据源请求 / 分页并发，不是 ICP 预算 |
+| 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 enabled 且 ready 的行数；每个独立出口增加容量 |
+
+PostgreSQL 共享预算（`backend/app/icp_budget.py` + 迁移 034～041）不是环境变量，也不要在 YMICP unit 里伪造：每入口 5 页 / 8 秒、完成后至少 0.4 秒、单入口一个页面租约、全局最多 40 在途、租约 120 秒且每 20 秒续租，429 按 8 / 16 / 24 秒递增冷却。改这些会同时影响 API、worker、YMICP 和所有副本，属于业务/迁移变更，需单独评审。
+
+本仓库没有 `ICP_PROXY_CONCURRENCY` 这个变量；历史文档里的全局上限现在是 `ICP_CONCURRENCY=40`。`ICP_PROXY_CONCURRENCY_PER_NODE` 才是每入口本地槽位。调并发时优先增加**独立出口**，不要把同一出口拆成多个“节点”，也不要指望调大 `ICP_PROXY_CONCURRENCY_PER_NODE` 突破 5 页 / 8 秒。
+
+生效方式：
+
+- 改 `/etc/default/ymicp`：`sudo systemctl restart ymicp`，然后 `systemctl show ymicp -p ActiveEnterTimestamp` 和 journal 确认。
+- 改 Compose `.env` 里的 `ICP_*` / `WORKER_*`：`docker compose -p asset-workbench up -d --force-recreate api worker`，环境变量只在进程启动时读取。
+- 改 `/opt/ymicp/config.yml`：`sudo systemctl restart ymicp`；重跑安装脚本会保留该文件。
+- 只改代码或补丁：重跑 `sudo scripts/install-ymicp.sh`；不需要重建 YMICP 镜像。
+
+### Compose 集成与回滚
+
+`docker-compose.yml` 中 `ymicp` 服务已加 `profiles: ["container-icp"]`，默认 `docker compose -p asset-workbench up -d` 只启动 postgres、api、worker，不启动 YMICP 容器。API / worker 默认通过 `host.docker.internal:16181` 访问宿主裸进程，compose 已为它们加 `host.docker.internal:host-gateway`。宿主机裸跑 API / worker 时用 `http://127.0.0.1:16181`（settings 默认值）。
+
+回滚到容器：
+
+```bash
+sudo systemctl disable --now ymicp   # 先释放 16181
+docker compose -p asset-workbench \
+  -f docker-compose.yml -f docker-compose.container-icp.yml \
+  --profile container-icp up -d --build
+```
+
+`docker-compose.container-icp.yml` 只把 api / worker 的 `MIIT_API_URL` 改回 `http://ymicp:16181`；如果 `.env` 里显式写了 `MIIT_API_URL`，要删除或改成同一地址。再切回裸进程：
+
+```bash
+docker compose -p asset-workbench stop ymicp
+sudo systemctl enable --now ymicp
+docker compose -p asset-workbench up -d --force-recreate api worker
+```
+
+### 重装与卸载
+
+```bash
+git pull --ff-only
+sudo scripts/install-ymicp.sh
+```
+
+重跑会保留 `config.yml` 和 `/etc/default/ymicp`，按 `requirements-ymicp.txt` 的哈希决定是否重装依赖。卸载：
+
+```bash
+sudo systemctl disable --now ymicp
+sudo rm -f /etc/systemd/system/ymicp.service /etc/default/ymicp
+sudo rm -rf /opt/ymicp
+sudo userdel ymicp 2>/dev/null || true
+sudo systemctl daemon-reload
+```
 
 ## 配置代理
 
@@ -85,7 +253,8 @@ YMICP 原生 `/create/task` 批量执行入口已停用，防止绕过共享预�
 ## 日志与任务
 
 ```bash
-docker compose -p asset-workbench logs --tail 200 api worker ymicp
+docker compose -p asset-workbench logs --tail 200 api worker
+journalctl -u ymicp --since "10 min ago" --no-pager
 ```
 
 ```sql
@@ -154,7 +323,7 @@ docker compose -p asset-workbench exec -T postgres pg_dump -U workbench workbenc
 
 ## 私有服务器部署
 
-以下示例使用 `/opt/asset-workbench`，将 `user@your-server` 替换为实际 SSH 用户和地址。服务器需安装 Docker 与 Docker Compose v2。API 默认只监听 `127.0.0.1:8000`，YMICP 只监听 `127.0.0.1:16181`，不会占用公网 80 / 443。
+以下示例使用 `/opt/asset-workbench`，将 `user@your-server` 替换为实际 SSH 用户和地址。服务器需安装 Docker 与 Docker Compose v2；裸进程 YMICP 还需要 systemd 和 Python 3.11+。API 默认只监听 `127.0.0.1:8000`，YMICP 只监听 `127.0.0.1:16181`，不会占用公网 80 / 443。
 
 ### 首次配置与启动
 
@@ -176,7 +345,13 @@ lines = [line for line in lines if line.split('=', 1)[0] not in values]
 path.write_text('\n'.join(lines + [f'{key}={value}' for key, value in values.items()]) + '\n')
 path.chmod(0o600)
 PYENV
+# 裸进程 YMICP（推荐）：
+sudo scripts/install-ymicp.sh
 docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml up -d --build
+# 或全容器回滚：
+# docker compose -p asset-workbench \
+#   -f docker-compose.yml -f docker-compose.server.yml -f docker-compose.container-icp.yml \
+#   --profile container-icp up -d --build
 ```
 
 随机生成步骤只用于首次部署。已有 PostgreSQL 数据卷时，修改 `.env` 不会同步修改库内密码；升级应保留现有凭据。API、worker、YMICP 的内部令牌必须一致。
@@ -190,17 +365,20 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 
 ### 镜像仓库不可达时
 
-可在能构建镜像的机器上按“本地重建”生成 API / worker 与 YMICP 镜像，再经 SSH 传输。先核对镜像架构与服务器 CPU 架构；以下命令不会自动转换架构。
+可在能构建镜像的机器上按“本地重建”生成 API / worker 镜像；容器回滚还需要 YMICP 镜像。裸进程 YMICP 不需要传输镜像。先核对镜像架构与服务器 CPU 架构；以下命令不会自动转换架构。
 
 ```bash
-docker image inspect asset-workbench-api:latest asset-workbench-ymicp:latest postgres:16-alpine \
+docker image inspect asset-workbench-api:latest postgres:16-alpine \
   --format '{{.RepoTags}} {{.Architecture}}'
+# 容器回滚时再核对：docker image inspect asset-workbench-ymicp:latest
 ssh user@your-server 'uname -m'
-docker save asset-workbench-api:latest asset-workbench-ymicp:latest postgres:16-alpine \
+docker save asset-workbench-api:latest postgres:16-alpine \
   | gzip | ssh user@your-server 'gzip -d | docker load'
+# 仅容器回滚需要：
+# docker save asset-workbench-ymicp:latest | gzip | ssh user@your-server 'gzip -d | docker load'
 ```
 
-服务器使用同一套代码与 `.env`，只加载已有镜像：
+服务器使用同一套代码与 `.env`，只加载已有镜像。裸进程 YMICP 先执行 `sudo scripts/install-ymicp.sh`；API / worker 用：
 
 ```bash
 cd /opt/asset-workbench
