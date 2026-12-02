@@ -20,12 +20,10 @@ import type {
   CollectionValues,
   IcpRow,
   InvestmentRow,
-  ProviderId,
   QueryView,
   Run,
   SettingsView,
 } from './types'
-import { PROVIDER_OPTIONS, SESSION_PROVIDERS } from './types'
 import './styles.css'
 
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((module) => ({
@@ -213,9 +211,7 @@ function Workbench({
         loadedId.current = id
         form.setFieldsValue({
           keyword: view.run.keyword,
-          providers: (view.run.providers ?? [view.run.provider]).filter((providerId): providerId is ProviderId =>
-            PROVIDER_OPTIONS.some((item) => item.value === providerId)
-          ),
+          providers: ['tianyancha'],
           depth: view.run.depth,
           holding_percent: Number(view.run.holding_percent),
         })
@@ -297,16 +293,7 @@ function Workbench({
     }
   }, [page, form])
 
-  const loggedIn = new Set(
-    (settings?.sessions ?? []).filter((item) => item.status === 'logged_in').map((item) => item.provider),
-  )
-
   const submit = async (values: CollectionValues) => {
-    const missing = SESSION_PROVIDERS.filter((item) => values.providers.includes(item.value) && !loggedIn.has(item.value)).map((item) => item.label)
-    if (missing.length) {
-      message.warning(`请先登录${missing.join('、')}`)
-      return
-    }
     setQuerying(true)
     setQuery(null)
     setQueryError(null)

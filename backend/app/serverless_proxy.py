@@ -172,7 +172,7 @@ def manual_proxy_urls(config: dict[str, Any]) -> list[str]:
 
 
 def selected_proxy_pool(config: dict[str, Any]) -> str:
-    """Return the operator-selected ICP/Aiqicha proxy pool.
+    """Return the operator-selected ICP/business proxy pool.
 
     The query page is the only place that chooses among cloud, custom HTTP
     proxies, or direct. Settings pages only store credentials and nodes.

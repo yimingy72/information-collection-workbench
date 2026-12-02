@@ -2,9 +2,6 @@ export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'partial
 
 export const PROVIDER_OPTIONS = [
   { value: 'tianyancha', label: '天眼查' },
-  { value: 'aiqicha', label: '爱企查' },
-  { value: 'kuaicha', label: '快查' },
-  { value: 'riskbird', label: '风鸟' },
 ] as const
 
 export type ProviderId = typeof PROVIDER_OPTIONS[number]['value']
@@ -132,23 +129,6 @@ export type CollectionDelta = {
 }
 
 
-export const SESSION_PROVIDERS = [
-  { value: 'aiqicha', label: '爱企查' },
-  { value: 'kuaicha', label: '快查' },
-  { value: 'riskbird', label: '风鸟' },
-] as const
-
-export type SessionProviderId = typeof SESSION_PROVIDERS[number]['value']
-export type SessionStatus = 'logged_out' | 'logged_in' | 'expired'
-
-export type ProviderSession = {
-  provider: SessionProviderId
-  label: string
-  status: SessionStatus
-  expires_at?: string | null
-  updated_at?: string | null
-}
-
 export type ManualProxy = {
   id: string
   scheme: 'http' | 'https' | 'socks5' | 'socks5h'
@@ -196,27 +176,9 @@ export type SubdomainApiValues = {
 }
 
 export type SettingsView = {
-  sessions: ProviderSession[]
   manual_proxies: ManualProxy[]
   proxy_pool: 'manual'
   subdomain_api: SubdomainApiSettings
-}
-
-export type LoginValues = {
-  cookie: string
-  expires_at?: string | null
-}
-
-export type QrStart = {
-  session_id: string
-  image_base64: string
-  expires_in: number
-}
-
-export type QrPollStatus = 'pending' | 'scanned' | 'success' | 'failed' | 'expired'
-
-export type QrPoll = {
-  status: QrPollStatus
 }
 
 export type SubdomainOptions = {

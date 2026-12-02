@@ -5,13 +5,10 @@ from typing import Literal
 PROVIDER_LABELS: dict[str, str] = {
     "tianyancha": "天眼查",
     "tianyancha-anonymous": "天眼查",
-    "aiqicha": "爱企查",
-    "kuaicha": "快查",
-    "riskbird": "风鸟",
 }
 
-ProviderId = Literal["tianyancha", "aiqicha", "kuaicha", "riskbird"]
-ENABLED_PROVIDERS: tuple[ProviderId, ...] = ("tianyancha", "aiqicha", "kuaicha", "riskbird")
+ProviderId = Literal["tianyancha"]
+ENABLED_PROVIDERS: tuple[ProviderId, ...] = ("tianyancha",)
 
 
 def provider_label(provider_id: str) -> str:

@@ -256,16 +256,8 @@ body,
   border-color: var(--ant-color-error);
 }
 
-.query-providers {
-  min-width: 360px;
-}
-
 .query-proxy {
   width: 148px;
-}
-
-.query-providers .ant-select-selection-overflow {
-  flex-wrap: nowrap;
 }
 
 .query-recents-wrap {
@@ -352,16 +344,6 @@ body,
   white-space: nowrap;
 }
 
-.qr-image {
-  width: 168px;
-  height: 168px;
-  object-fit: contain;
-  border: 1px solid rgba(5, 5, 5, 0.1);
-  border-radius: 8px;
-  background: #fff;
-}
-
-
 .source-tags {
   flex-wrap: nowrap;
   white-space: nowrap;
@@ -442,10 +424,6 @@ body,
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-}
-
-.settings-source-table {
-  margin-top: 0;
 }
 
 .settings-source-page {

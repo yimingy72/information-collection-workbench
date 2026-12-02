@@ -40,8 +40,6 @@ from app.models import (
     ManualProxyTestResponse,
     ManualProxyView,
     InvestmentRow,
-    ProviderSessionRequest,
-    ProviderSessionView,
     QueryResponse,
     RelationshipItem,
     ResultItem,
@@ -60,11 +58,8 @@ from app.models import (
     ShareholderRow,
 )
 from app.providers.names import normalize_providers, provider_label
-from app.providers.registry import build_providers, login_required_errors
-from app.qr_login import cancel_qr, poll_qr, start_qr
+from app.providers.registry import build_providers
 from app.repository import Repository, create_pool
-from app.runtime import SESSION_PROVIDERS, cookie_active
-from app.session_refresh import refresh_provider_sessions
 from app.proxy_pool import (
     ProxyPoolError, manual_proxy_url, parse_proxy_batch, parse_proxy_url, redact_proxy_error, require_proxy_urls,
     ICP_PROBE_URL,
@@ -116,13 +111,6 @@ class DeleteHistoryRequest(BaseModel):
     items: list[HistoryDeleteItem] = Field(min_length=1)
 
 
-
-def session_status(row: dict) -> str:
-    if not str(row.get("cookie") or "").strip():
-        return "logged_out"
-    return "logged_in" if cookie_active(row) else "expired"
-
-
 def _manual_proxy_view(row: dict) -> ManualProxyView:
     return ManualProxyView(
         id=row["id"],
@@ -163,22 +151,8 @@ def _require_query_proxies(config: dict) -> None:
 
 
 def settings_view(config: dict) -> SettingsResponse:
-    raw = config.get("sessions") or {}
-    sessions = []
-    for provider in SESSION_PROVIDERS:
-        row = raw.get(provider) or {"cookie": "", "expires_at": None, "updated_at": None}
-        sessions.append(
-            ProviderSessionView(
-                provider=provider,
-                label=provider_label(provider),
-                status=session_status(row),
-                expires_at=row.get("expires_at"),
-                updated_at=row.get("updated_at"),
-            )
-        )
     api = config.get("subdomain_api") or {}
     return SettingsResponse(
-        sessions=sessions,
         manual_proxies=[_manual_proxy_view(row) for row in config.get("manual_proxies") or []],
         proxy_pool="manual",
         subdomain_api=SubdomainApiSettingsView(
@@ -253,7 +227,7 @@ def _source_from(payload) -> str:
     return "天眼查"
 
 
-SOURCE_ORDER = ("天眼查", "爱企查", "风鸟", "快查")
+SOURCE_ORDER = ("天眼查",)
 
 
 def _merge_sources(*values: str) -> str:
@@ -362,12 +336,9 @@ async def lifespan(_: FastAPI):
     except Exception:  # noqa: BLE001 - SSE retains a polling fallback
         logger.exception("PostgreSQL 事件监听启动失败，SSE 将回退为短轮询")
         event_hub = None
-    refresh_task = asyncio.create_task(_session_refresh_loop())
     try:
         yield
     finally:
-        refresh_task.cancel()
-        await asyncio.gather(refresh_task, return_exceptions=True)
         hub = event_hub
         event_hub = None
         if hub is not None:
@@ -375,16 +346,6 @@ async def lifespan(_: FastAPI):
         await pool.close()
         pool = None
         repo = None
-
-
-async def _session_refresh_loop() -> None:
-    await asyncio.sleep(30)
-    while True:
-        try:
-            await refresh_provider_sessions(current_repo())
-        except Exception:  # noqa: BLE001 - keep the loop alive
-            logger.exception("自动续期失败")
-        await asyncio.sleep(15 * 60)
 
 
 app = FastAPI(title="信息收集工作台 API", version="0.1.0", lifespan=lifespan)
@@ -416,16 +377,13 @@ async def create_run(request: CollectionRequest) -> RunSummary:
 @app.post("/api/v1/queries", response_model=QueryResponse)
 async def run_query(request: CollectionRequest) -> QueryResponse:
     store = current_repo()
-    config = await refresh_provider_sessions(store)
+    config = await store.get_runtime_config()
     _require_query_proxies(config)
-    login_errors = login_required_errors(request.providers, config)
     providers = build_providers(request.providers, config)
-    if not providers:
-        raise HTTPException(400, "；".join(login_errors) or "请先登录对应数据源")
     payload = json.loads(request.model_dump_json())
     run_id = await store.create_run(payload)
     await store.start_sync(run_id)
-    errors: list[str] = list(login_errors)
+    errors: list[str] = []
     try:
         spec = RunSpec(
             id=run_id, keyword=request.keyword, depth=request.depth,
@@ -1086,60 +1044,6 @@ async def save_subdomain_api(request: SubdomainApiSettingsRequest) -> SettingsRe
         hunter_key=hunter_key,
     )
     return settings_view(await store.get_runtime_config())
-
-
-@app.put("/api/v1/settings/sessions/{provider}", response_model=SettingsResponse)
-async def save_session(provider: str, request: ProviderSessionRequest) -> SettingsResponse:
-    if provider not in SESSION_PROVIDERS:
-        raise HTTPException(404, "不支持的数据源")
-    store = current_repo()
-    await store.upsert_provider_session(provider, request.cookie, request.expires_at)
-    return settings_view(await store.get_runtime_config())
-
-
-@app.delete("/api/v1/settings/sessions/{provider}", response_model=SettingsResponse)
-async def clear_session(provider: str) -> SettingsResponse:
-    if provider not in SESSION_PROVIDERS:
-        raise HTTPException(404, "不支持的数据源")
-    store = current_repo()
-    await store.clear_provider_session(provider)
-    return settings_view(await store.get_runtime_config())
-
-
-@app.post("/api/v1/settings/sessions/{provider}/qr/start")
-async def start_qr_login(provider: str) -> dict[str, object]:
-    if provider not in SESSION_PROVIDERS:
-        raise HTTPException(404, "不支持的数据源")
-    try:
-        return await start_qr(provider)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"二维码获取失败：{exc}") from exc
-
-
-@app.get("/api/v1/settings/sessions/{provider}/qr/{session_id}")
-async def poll_qr_login(provider: str, session_id: str) -> dict[str, str]:
-    if provider not in SESSION_PROVIDERS:
-        raise HTTPException(404, "不支持的数据源")
-    try:
-        result = await poll_qr(provider, session_id)
-    except KeyError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"扫码状态获取失败：{exc}") from exc
-    if result.status == "success":
-        store = current_repo()
-        await store.upsert_provider_session(provider, result.cookie, result.expires_at)
-    return {"status": result.status}
-
-
-@app.delete("/api/v1/settings/sessions/{provider}/qr/{session_id}")
-async def cancel_qr_login(provider: str, session_id: str) -> dict[str, str]:
-    if provider not in SESSION_PROVIDERS:
-        raise HTTPException(404, "不支持的数据源")
-    await cancel_qr(provider, session_id)
-    return {"status": "cancelled"}
 
 
 _frontend = frontend_dir()

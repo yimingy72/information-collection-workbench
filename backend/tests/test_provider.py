@@ -431,7 +431,7 @@ def test_collect_run_queries_providers_in_parallel(monkeypatch):
         async def entity_names_for_run(self, run_id):
             return ["root"]
 
-    first, second = SlowProvider("tianyancha", 0.25), SlowProvider("kuaicha", 0.25)
+    first, second = SlowProvider("tianyancha", 0.25), SlowProvider("secondary", 0.25)
     asyncio.run(collect_run(FakeRepo(), [first, second], RunSpec(uuid4(), "root", 1, 100, ["invest"])))
     assert first.started is not None and second.started is not None
     assert first.finished is not None and second.finished is not None

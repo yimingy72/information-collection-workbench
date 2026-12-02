@@ -21,15 +21,8 @@ export const formatPercent = (value?: number | null, maximumFractionDigits = 2) 
 export const providerLabel = (id: string) =>
   PROVIDER_OPTIONS.find((item) => item.value === id)?.label ?? (id === 'tianyancha-anonymous' ? '天眼查' : id)
 
-const SOURCE_ORDER = ['天眼查', '爱企查', '风鸟', '快查']
-
 export const sourceTags = (value: string) =>
   [...new Set(value.split(/[、,]/).map((item) => providerLabel(item.trim())).filter(Boolean))]
-    .sort((a, b) => {
-      const left = SOURCE_ORDER.indexOf(a)
-      const right = SOURCE_ORDER.indexOf(b)
-      return (left === -1 ? SOURCE_ORDER.length : left) - (right === -1 ? SOURCE_ORDER.length : right)
-    })
 
 export const formatDuration = (startedAt?: string | null, finishedAt?: string | null) => {
   if (!startedAt) return '—'

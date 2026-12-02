@@ -9,7 +9,7 @@ import asyncpg
 from app.collector import RunSpec, collect_run
 from app.miit import collect_icp
 from app.providers.names import normalize_providers
-from app.providers.registry import build_providers, login_required_errors
+from app.providers.registry import build_providers
 from app.repository import LeaseLost, Repository, create_pool
 from app.proxy_pool import require_proxy_urls
 from app.settings import settings
@@ -86,7 +86,6 @@ async def worker_loop(repo: Repository) -> None:
             continue
         provider_ids = normalize_providers(run["providers"] if "providers" in run.keys() and run["providers"] else [run["provider"]])
         config = await repo.get_runtime_config()
-        login_errors = login_required_errors(provider_ids, config)
         providers = []
         spec = RunSpec(
             id=run["id"], keyword=run["keyword"], depth=run["depth"],
@@ -100,10 +99,7 @@ async def worker_loop(repo: Repository) -> None:
                 await repo.finish(spec.id,'partial' if errors else 'succeeded','；'.join(errors) or None,lease_id=spec.lease_id)
                 continue
             providers = build_providers(provider_ids, config)
-            if not providers:
-                await repo.finish(spec.id, "failed", "；".join(login_errors) or "请先登录对应数据源", lease_id=spec.lease_id)
-                continue
-            errors = list(login_errors)
+            errors: list[str] = []
             errors.extend(await _collect_run_with_heartbeat(repo, spec, providers))
             status = "partial" if errors else "succeeded"
             await repo.finish(spec.id, status, "；".join(errors) if errors else None, lease_id=spec.lease_id)

@@ -1,146 +1,25 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ApiOutlined,
   DatabaseOutlined,
-  LogoutOutlined,
-  QrcodeOutlined,
   SaveOutlined,
 } from '@ant-design/icons'
 import {
-  Alert,
   App,
   Button,
   Card,
-  Flex,
   Form,
   Input,
   Segmented,
-  Space,
-  Table,
-  Tag,
-  Typography,
 } from 'antd'
-import type { TableProps } from 'antd'
 import {
-  cancelQrLogin,
-  clearSession,
   getSettings,
-  pollQrLogin,
   saveSubdomainApi,
-  startQrLogin,
 } from '../api'
-import { formatDate } from '../formatters'
-import type { SessionProviderId, SettingsView, SubdomainApiValues } from '../types'
+import type { SettingsView, SubdomainApiValues } from '../types'
 import { ProxySettingsPage } from './ProxySettingsPage'
 
 type SettingsSection = 'sources' | 'proxy'
-
-const sessionTag = (status: SettingsView['sessions'][number]['status']) => {
-  if (status === 'logged_in') return <Tag color="success">已登录</Tag>
-  if (status === 'expired') return <Tag color="warning">已过期</Tag>
-  return <Tag>未登录</Tag>
-}
-
-function QrLogin({ provider, onSuccess }: { provider: SessionProviderId; onSuccess: () => void }) {
-  const { message } = App.useApp()
-  const [starting, setStarting] = useState(false)
-  const [qr, setQr] = useState<{ sessionId: string; image: string } | null>(null)
-  const [scanned, setScanned] = useState(false)
-  const timer = useRef<number | null>(null)
-  const cancelled = useRef(false)
-
-  const clearTimer = () => {
-    if (timer.current !== null) {
-      window.clearTimeout(timer.current)
-      timer.current = null
-    }
-  }
-
-  useEffect(
-    () => () => {
-      cancelled.current = true
-      clearTimer()
-    },
-    [],
-  )
-
-  const poll = async (sessionId: string) => {
-    try {
-      const result = await pollQrLogin(provider, sessionId)
-      if (cancelled.current) return
-      if (result.status === 'scanned') {
-        setScanned(true)
-        timer.current = window.setTimeout(() => void poll(sessionId), 1200)
-        return
-      }
-      if (result.status === 'success') {
-        clearTimer()
-        setQr(null)
-        setScanned(false)
-        onSuccess()
-        message.success('扫码登录成功')
-        return
-      }
-      if (result.status === 'failed' || result.status === 'expired') {
-        clearTimer()
-        setQr(null)
-        setScanned(false)
-        message.warning(result.status === 'expired' ? '二维码已过期，请重新获取' : '扫码登录失败，请重试')
-        return
-      }
-      timer.current = window.setTimeout(() => void poll(sessionId), 1200)
-    } catch {
-      if (cancelled.current) return
-      timer.current = window.setTimeout(() => void poll(sessionId), 2500)
-    }
-  }
-
-  const start = async () => {
-    setStarting(true)
-    try {
-      const data = await startQrLogin(provider)
-      cancelled.current = false
-      setScanned(false)
-      setQr({ sessionId: data.session_id, image: data.image_base64 })
-      void poll(data.session_id)
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '二维码获取失败')
-    } finally {
-      setStarting(false)
-    }
-  }
-
-  const cancel = async () => {
-    cancelled.current = true
-    clearTimer()
-    const current = qr
-    setQr(null)
-    setScanned(false)
-    if (current) {
-      try {
-        await cancelQrLogin(provider, current.sessionId)
-      } catch {
-        // The server-side QR session expires automatically.
-      }
-    }
-  }
-
-  if (qr) {
-    return (
-      <Flex vertical gap={8} align="center">
-        <img className="qr-image" src={`data:image/png;base64,${qr.image}`} alt="扫码登录" />
-        <Typography.Text type="secondary">{scanned ? '已扫码，请在手机上确认' : '手机扫码确认登录'}</Typography.Text>
-        <Button size="small" onClick={() => void cancel()}>取消</Button>
-      </Flex>
-    )
-  }
-
-  return (
-    <Button size="small" icon={<QrcodeOutlined />} loading={starting} onClick={() => void start()}>
-      扫码登录
-    </Button>
-  )
-}
 
 export function SettingsPage() {
   const { message } = App.useApp()
@@ -148,7 +27,6 @@ export function SettingsPage() {
   const [settings, setSettings] = useState<SettingsView | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('sources')
   const [loading, setLoading] = useState(true)
-  const [loggingOut, setLoggingOut] = useState<SessionProviderId | null>(null)
   const [savingSubdomainApi, setSavingSubdomainApi] = useState(false)
 
   const applySettings = (next: SettingsView) => {
@@ -199,72 +77,12 @@ export function SettingsPage() {
     }
   }
 
-  const onLogout = async (sessionProvider: SessionProviderId) => {
-    setLoggingOut(sessionProvider)
-    try {
-      applySettings(await clearSession(sessionProvider))
-      message.success('已退出')
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '退出失败')
-    } finally {
-      setLoggingOut(null)
-    }
-  }
-
-  const sessionColumns: TableProps<SettingsView['sessions'][number]>['columns'] = [
-    { title: '数据源', dataIndex: 'label', width: 160 },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      width: 100,
-      render: (status: SettingsView['sessions'][number]['status']) => sessionTag(status),
-    },
-    {
-      title: '过期时间',
-      dataIndex: 'expires_at',
-      width: 220,
-      render: (value: string | null | undefined, row) => {
-        if (row.status === 'logged_out') return '-'
-        return value ? formatDate(value) : '未记录'
-      },
-    },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 140,
-      render: (_: unknown, row) => (
-        row.status === 'logged_in' ? (
-          <Button
-            type="link"
-            size="small"
-            icon={<LogoutOutlined />}
-            loading={loggingOut === row.provider}
-            onClick={() => void onLogout(row.provider)}
-          >
-            退出
-          </Button>
-        ) : (
-          <QrLogin provider={row.provider} onSuccess={() => void refresh()} />
-        )
-      ),
-    },
-  ]
-
   const dataSourceTab = (
     <div className="settings-source-page">
-      <Card title="数据源登录" size="small" loading={loading}>
-        <Table
-          className="settings-source-table"
-          rowKey="provider"
-          size="small"
-          pagination={false}
-          dataSource={settings?.sessions ?? []}
-          columns={sessionColumns}
-        />
-      </Card>
       <Card
         title="子域名情报源"
         size="small"
+        loading={loading}
         extra={(
           <Button size="small" icon={<SaveOutlined />} loading={savingSubdomainApi} onClick={() => void saveSubdomainApiSettings()}>
             保存

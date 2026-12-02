@@ -54,17 +54,31 @@ def test_pool_ignores_cloud_and_direct_settings_and_rejects_unready_nodes():
 
 
 @pytest.mark.asyncio
-async def test_every_business_provider_uses_same_pool():
+async def test_business_provider_uses_same_pool():
     config = proxy_config(2)
     config['manual_proxies'][1]['scheme'] = 'socks5'
-    config['sessions'] = {name: {'cookie': 'session=1'} for name in ['aiqicha', 'kuaicha', 'riskbird']}
-    providers = build_providers(['tianyancha', 'aiqicha', 'kuaicha', 'riskbird'], config)
+    providers = build_providers(['tianyancha'], config)
     try:
-        assert len(providers) == 4
+        assert len(providers) == 1
         assert all(isinstance(p.client._transport, ProxyPoolTransport) for p in providers)
         assert all(len(p.client._transport.transports) == 2 for p in providers)
     finally:
         await asyncio.gather(*(p.close() for p in providers))
+
+
+def test_registry_builds_only_tianyancha():
+    from app.providers.names import normalize_providers, provider_label
+    from app.providers.tianyancha import AnonymousTianyancha
+
+    assert normalize_providers(['tianyancha', 'legacy-source']) == ['tianyancha']
+    assert provider_label('tianyancha') == '天眼查'
+    config = {**proxy_config(1), 'sessions': {'legacy-source': {'cookie': 'x=1', 'expires_at': None}}}
+    providers = build_providers(['tianyancha', 'legacy-source'], config)
+    try:
+        assert len(providers) == 1
+        assert isinstance(providers[0], AnonymousTianyancha)
+    finally:
+        asyncio.run(providers[0].close())
 
 
 @pytest.mark.asyncio

@@ -2,8 +2,6 @@ import type {
   CollectionValues,
   HistoryItem,
   HistoryList,
-  QrPoll,
-  QrStart,
   QueryView,
   IcpCompanies,
   Run,
@@ -11,7 +9,6 @@ import type {
   ManualProxy,
   ManualProxyTest,
   ManualProxyImport,
-  SessionProviderId,
   SettingsView,
   SubdomainApiValues,
   IcpDomainRun,
@@ -188,18 +185,6 @@ export const toggleManualProxy = (proxyId: string) =>
 
 export const testManualProxy = (proxyId: string) =>
   api<ManualProxyTest>(`/api/v1/settings/manual-proxies/${proxyId}/test`, { method: 'POST' })
-
-export const clearSession = (provider: SessionProviderId) =>
-  api<SettingsView>(`/api/v1/settings/sessions/${provider}`, { method: 'DELETE' })
-
-export const startQrLogin = (provider: SessionProviderId) =>
-  api<QrStart>(`/api/v1/settings/sessions/${provider}/qr/start`, { method: 'POST' })
-
-export const pollQrLogin = (provider: SessionProviderId, sessionId: string) =>
-  api<QrPoll>(`/api/v1/settings/sessions/${provider}/qr/${sessionId}`)
-
-export const cancelQrLogin = (provider: SessionProviderId, sessionId: string) =>
-  api<{ status: string }>(`/api/v1/settings/sessions/${provider}/qr/${sessionId}`, { method: 'DELETE' })
 
 
 export const createSubdomainRun = (values: {
