@@ -37,6 +37,9 @@ HUNTER_TIMEOUT = httpx.Timeout(25.0, connect=10.0, read=20.0, write=10.0, pool=5
 AUTO_TICK_SECONDS = 60.0
 HUNTER_QUERY_GAP_SECONDS = 8.0
 MAX_PROBE_BATCH = 500
+# A syntax that matches millions of ordinary web servers cannot be a proxy
+# source. Refuse it before storing any row; one page has already been billed.
+HUNTER_MAX_TOTAL = 5000
 
 _background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -51,6 +54,10 @@ class HunterProxyPoolBlocked(HunterProxyPoolError):
 
 class HunterProxyPoolQuotaError(HunterProxyPoolError):
     """Hunter refused the request because no billable points are available."""
+
+
+class HunterProxyPoolTooBroad(HunterProxyPoolError):
+    """The syntax matched too many ordinary hosts to be a proxy source."""
 
 
 def _background_done(task: asyncio.Task[Any]) -> None:
@@ -150,6 +157,11 @@ class HunterProxyPoolService:
                     )
                     if page == 1:
                         total = int(payload.get("total") or 0)
+                        if total > HUNTER_MAX_TOTAL:
+                            raise HunterProxyPoolTooBroad(
+                                f"语法过宽，疑似未过滤代理特征：total={total} "
+                                f"超过上限 {HUNTER_MAX_TOTAL}，已拒绝拉取"
+                            )
                     page_records = payload.get("arr") or []
                     records.extend(page_records)
                     if len(page_records) < page_size:

@@ -436,3 +436,41 @@ async def test_fetch_query_releases_lease_and_reports_quota(monkeypatch, budget)
         await service.fetch_query(repo.query)
     assert repo.released[0] == 0 and repo.released[1] == 0
     assert "权益积分不足" in repo.released[2]
+
+
+@pytest.mark.asyncio
+async def test_fetch_query_rejects_overly_broad_syntax_before_storing(monkeypatch, budget):
+    repo = FetchRepo(hunter_key="key")
+    service = hpp.HunterProxyPoolService(repo)
+
+    @asynccontextmanager
+    async def fake_client():
+        yield object()
+
+    async def broad(client, **kwargs):
+        return {"total": hpp.HUNTER_MAX_TOTAL + 1, "arr": [
+            {"ip": "1.1.1.1", "port": 8080, "protocol": "http"},
+        ]}
+
+    monkeypatch.setattr(service, "_hunter_client", fake_client)
+    monkeypatch.setattr(hpp, "hunter_search", broad)
+    with pytest.raises(hpp.HunterProxyPoolTooBroad) as caught:
+        await service.fetch_query(repo.query)
+    assert "语法过宽" in str(caught.value)
+    assert "未过滤代理特征" in str(caught.value)
+    assert repo.upserted is None
+    assert repo.released[0] == 0 and repo.released[1] == 0
+    assert "语法过宽" in repo.released[2]
+
+
+def test_builtin_http_syntaxes_filter_connect_tunnels():
+    from pathlib import Path
+
+    migrations = Path(__file__).resolve().parent.parent / "migrations"
+    builtin = (migrations / "043_hunter_proxy_pool.sql").read_text()
+    cleanup = (migrations / "044_remove_broad_hunter_http_syntaxes.sql").read_text()
+    assert 'protocol=="http"&&ip.country="CN"&&ip.isp="中国电信"' not in builtin
+    assert 'protocol=="http"&&ip.country="CN"&&ip.isp="中国联通"' not in builtin
+    assert 'protocol=="http"&&protocol.banner="HTTP/1.1 200 OK"' not in builtin
+    assert builtin.count('HTTP/1.1 200 Connection established') == 3
+    assert cleanup.count('HTTP/1.1 200 Connection established') == 3
