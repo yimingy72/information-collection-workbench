@@ -361,3 +361,78 @@ def test_hunter_client_is_an_async_context_manager():
     manager = service._hunter_client()
     assert hasattr(manager, "__aenter__")
     assert hasattr(manager, "__aexit__")
+
+
+class FetchRepo(FakeRepo):
+    def __init__(self, nodes=(), **settings):
+        super().__init__(nodes, **settings)
+        self.query = {
+            "id": uuid4(), "syntax": 'protocol=="socks5"', "label": "socks",
+            "page_size": 10, "pages": 1, "enabled": True,
+            "running_at": None, "last_run_at": None, "last_hit_count": 0,
+            "last_total": 0, "last_error": "", "created_at": datetime.now(timezone.utc),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        self.released = None
+        self.upserted = None
+
+    async def claim_hunter_proxy_query(self, query_id):
+        return self.query
+
+    async def release_hunter_proxy_query(self, query_id, *, hit_count, total, error=""):
+        self.released = (hit_count, total, error)
+        return {**self.query, "running_at": None, "last_hit_count": hit_count,
+                "last_total": total, "last_error": error}
+
+    async def upsert_hunter_proxy_nodes(self, values, hunter_query):
+        self.upserted = (values, hunter_query)
+        return [{**node_row(), "url": item["url"], "scheme": item["scheme"]}
+                for item in values]
+
+
+@pytest.mark.asyncio
+async def test_fetch_query_parses_records_and_releases_lease(monkeypatch, budget):
+    repo = FetchRepo(hunter_key="key")
+    service = hpp.HunterProxyPoolService(repo)
+
+    @asynccontextmanager
+    async def fake_client():
+        yield object()
+
+    async def fake_search(client, *, key, syntax, page, page_size):
+        return {"total": 2, "arr": [
+            {"ip": "1.1.1.1", "port": 1080, "protocol": "socks5"},
+            {"ip": "2.2.2.2", "port": 8080, "base_protocol": "http"},
+        ]}
+
+    monkeypatch.setattr(service, "_hunter_client", fake_client)
+    monkeypatch.setattr(hpp, "hunter_search", fake_search)
+    result = await service.fetch_query(repo.query, probe_inline=False, background_probe=False)
+
+    assert result["total"] == 2
+    assert result["records"] == 2
+    assert repo.upserted[1] == 'protocol=="socks5"'
+    assert {item["url"] for item in repo.upserted[0]} == {
+        "socks5://1.1.1.1:1080", "http://2.2.2.2:8080",
+    }
+    assert repo.released == (2, 2, "")
+
+
+@pytest.mark.asyncio
+async def test_fetch_query_releases_lease_and_reports_quota(monkeypatch, budget):
+    repo = FetchRepo(hunter_key="key")
+    service = hpp.HunterProxyPoolService(repo)
+
+    @asynccontextmanager
+    async def fake_client():
+        yield object()
+
+    async def quota(client, **kwargs):
+        raise HunterQuotaError("Hunter 权益积分不足，已回退免费额度")
+
+    monkeypatch.setattr(service, "_hunter_client", fake_client)
+    monkeypatch.setattr(hpp, "hunter_search", quota)
+    with pytest.raises(hpp.HunterProxyPoolQuotaError):
+        await service.fetch_query(repo.query)
+    assert repo.released[0] == 0 and repo.released[1] == 0
+    assert "权益积分不足" in repo.released[2]
