@@ -17,6 +17,9 @@ services:
       timeout: 5s
       retries: 20
   ymicp:
+    # Container fallback. Bare-host install is the default; enable this only
+    # with: docker compose --profile container-icp up -d ymicp
+    profiles: ["container-icp"]
     image: asset-workbench-ymicp:latest
     container_name: ymicp
     build:
@@ -38,6 +41,8 @@ services:
     environment:
       DATABASE_URL: postgresql://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
       ICP_PROXY_CONTROL_TOKEN: ${ICP_PROXY_CONTROL_TOKEN:-asset-workbench-local}
+      YMICP_QUERY_HARD_TIMEOUT_SECONDS: ${YMICP_QUERY_HARD_TIMEOUT_SECONDS:-88}
+      YMICP_WARMUP_HARD_TIMEOUT_SECONDS: ${YMICP_WARMUP_HARD_TIMEOUT_SECONDS:-60}
   api:
     image: asset-workbench-api:latest
     build: .
@@ -48,22 +53,30 @@ services:
       PROVIDER_REQUEST_CONCURRENCY: ${PROVIDER_REQUEST_CONCURRENCY:-20}
       PROVIDER_PAGE_CONCURRENCY: ${PROVIDER_PAGE_CONCURRENCY:-4}
       TIANYANCHA_BASE_URL: ${TIANYANCHA_BASE_URL:-https://capi.tianyancha.com}
-      MIIT_API_URL: ${MIIT_API_URL:-http://ymicp:16181}
+      # Default targets a bare-host YMICP. For the container fallback set
+      # MIIT_API_URL=http://ymicp:16181, or use docker-compose.container-icp.yml.
+      MIIT_API_URL: ${MIIT_API_URL:-http://host.docker.internal:16181}
       ICP_PROXY_CONTROL_TOKEN: ${ICP_PROXY_CONTROL_TOKEN:-asset-workbench-local}
       ICP_COMPANY_MAX_ATTEMPTS: ${ICP_COMPANY_MAX_ATTEMPTS:-2}
       ICP_COMPANY_RETRY_BACKOFF_SECONDS: ${ICP_COMPANY_RETRY_BACKOFF_SECONDS:-0.5}
       ICP_CACHE_ENABLED: ${ICP_CACHE_ENABLED:-true}
       ICP_CACHE_TTL_HOURS: ${ICP_CACHE_TTL_HOURS:-24}
       ICP_ZERO_CACHE_TTL_HOURS: ${ICP_ZERO_CACHE_TTL_HOURS:-6}
+      ICP_CONCURRENCY: ${ICP_CONCURRENCY:-40}
+      ICP_WARMUP_CONCURRENCY: ${ICP_WARMUP_CONCURRENCY:-2}
+      ICP_WARMUP_TIMEOUT_SECONDS: ${ICP_WARMUP_TIMEOUT_SECONDS:-60}
       ICP_PROXY_CONCURRENCY_PER_NODE: ${ICP_PROXY_CONCURRENCY_PER_NODE:-1}
     ports:
     - 127.0.0.1:8000:8000
+    extra_hosts:
+    - host.docker.internal:host-gateway
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       ymicp:
         condition: service_healthy
+        required: false
     healthcheck:
       test:
       - CMD-SHELL
@@ -84,23 +97,31 @@ services:
       PROVIDER_REQUEST_CONCURRENCY: ${PROVIDER_REQUEST_CONCURRENCY:-20}
       PROVIDER_PAGE_CONCURRENCY: ${PROVIDER_PAGE_CONCURRENCY:-4}
       TIANYANCHA_BASE_URL: ${TIANYANCHA_BASE_URL:-https://capi.tianyancha.com}
-      MIIT_API_URL: ${MIIT_API_URL:-http://ymicp:16181}
+      # Default targets a bare-host YMICP. For the container fallback set
+      # MIIT_API_URL=http://ymicp:16181, or use docker-compose.container-icp.yml.
+      MIIT_API_URL: ${MIIT_API_URL:-http://host.docker.internal:16181}
       ICP_PROXY_CONTROL_TOKEN: ${ICP_PROXY_CONTROL_TOKEN:-asset-workbench-local}
       ICP_COMPANY_MAX_ATTEMPTS: ${ICP_COMPANY_MAX_ATTEMPTS:-2}
       ICP_COMPANY_RETRY_BACKOFF_SECONDS: ${ICP_COMPANY_RETRY_BACKOFF_SECONDS:-0.5}
       ICP_CACHE_ENABLED: ${ICP_CACHE_ENABLED:-true}
       ICP_CACHE_TTL_HOURS: ${ICP_CACHE_TTL_HOURS:-24}
       ICP_ZERO_CACHE_TTL_HOURS: ${ICP_ZERO_CACHE_TTL_HOURS:-6}
+      ICP_CONCURRENCY: ${ICP_CONCURRENCY:-40}
+      ICP_WARMUP_CONCURRENCY: ${ICP_WARMUP_CONCURRENCY:-2}
+      ICP_WARMUP_TIMEOUT_SECONDS: ${ICP_WARMUP_TIMEOUT_SECONDS:-60}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       SUBDOMAIN_WORKER_CONCURRENCY: ${SUBDOMAIN_WORKER_CONCURRENCY:-2}
       WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-120}
       WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-1}
       ICP_PROXY_CONCURRENCY_PER_NODE: ${ICP_PROXY_CONCURRENCY_PER_NODE:-1}
+    extra_hosts:
+    - host.docker.internal:host-gateway
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       ymicp:
         condition: service_healthy
+        required: false
 volumes:
   postgres_data: null
