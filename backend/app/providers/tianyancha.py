@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -13,13 +15,17 @@ import httpx
 from app.providers.pagination import ProviderError, ProviderRateLimited, all_pages, bounded_request, reported_total
 from app.settings import settings
 
+logger = logging.getLogger(__name__)
+
 SEARCH_URL = "/cloud-tempest/web/searchCompanyV4"
 INVEST_URL = "/cloud-company-background/company/investListV2"
 PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
 
-# The investment endpoint allows 60 responses per minute per exit IP. Measure
-# with a sliding window: a fixed per-minute bucket lets a burst straddle the
-# boundary and still hit 302004.
+# The investment endpoint allows 60 responses per minute per exit IP. The
+# shared PostgreSQL budget keeps the current and previous 60 s buckets and
+# decays the previous count by elapsed time, so a burst at the boundary cannot
+# become 2x the budget. The process-local fallback keeps the exact sliding
+# window because it is cheap there.
 INVEST_WINDOW_SECONDS = 60.0
 # Measured self-healing bound after the investment login wall (34 s still
 # blocked, 51 s clean). Never probe an exit inside this window.
@@ -145,13 +151,19 @@ def egress_cooldown_remaining(route: str) -> float:
     return max(0.0, _EGRESS_COOLDOWNS.get(route or "", 0.0) - time.monotonic())
 
 
-# Process-local per-exit investment budget. It is intentionally not persisted:
-# a restart never grants a fresh minute window to a still-hot exit, because the
-# first request after a restart waits for the measured recovery window anyway.
+# Process-local per-exit investment budget. This is the fallback when the
+# PostgreSQL pool is not configured or the shared budget query fails.
 _invest_sent: dict[str, list[float]] = {}
 _invest_cooldown_until: dict[str, float] = {}
 _invest_clock: Callable[[], float] = time.monotonic
 _invest_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+# Shared budget bookkeeping. One row per exit, hashed so credentials never
+# reach PostgreSQL or logs. A stale row is removed opportunistically at most
+# once per hour; the 10 minute threshold is well beyond the 60 s window.
+INVEST_SHARED_CLEANUP_INTERVAL_SECONDS = 3600.0
+INVEST_SHARED_STALE_SECONDS = 600.0
+_invest_limiter: "SharedInvestmentBudget | None" = None
 
 
 def reset_investment_budget() -> None:
@@ -168,6 +180,60 @@ def investment_budget() -> int:
 
 def _invest_key(route: str) -> str:
     return f"invest:{route or 'direct'}"
+
+
+def investment_scope(route: str) -> str:
+    """Opaque scope key: never persist a proxy URL that may carry credentials."""
+    digest = hashlib.sha256((route or "direct").encode("utf-8")).hexdigest()[:16]
+    return f"tianyancha:invest:{digest}"
+
+
+class SharedInvestmentBudget:
+    """Two-bucket sliding-window budget stored in PostgreSQL.
+
+    ``claim_provider_rate_slot`` locks the scope row, rolls the current/previous
+    buckets, and compares ``used + CEIL(prev_used * remaining_weight)`` against
+    the limit. Concurrent API and worker processes therefore serialise on one
+    row and cannot overspend. A denied claim returns the time until the next
+    slot can open; the caller drops the connection back into the pool and
+    sleeps in asyncio instead of holding a row lock.
+    """
+
+    def __init__(self, pool: Any) -> None:
+        self.pool = pool
+        self._last_cleanup = 0.0
+
+    async def claim(self, route: str, *, limit: int | None = None) -> tuple[bool, float]:
+        budget = investment_budget() if limit is None else max(1, min(60, int(limit)))
+        row = await self.pool.fetchrow(
+            "SELECT granted, wait_seconds FROM claim_provider_rate_slot($1, $2, $3)",
+            investment_scope(route), budget, INVEST_WINDOW_SECONDS,
+        )
+        if row is None:
+            raise RuntimeError("provider rate slot function returned no row")
+        granted = bool(row["granted"])
+        delay = max(0.0, float(row["wait_seconds"] or 0.0))
+        if granted:
+            await self._cleanup_if_due()
+        return granted, delay
+
+    async def _cleanup_if_due(self) -> None:
+        now = _invest_clock()
+        if now - self._last_cleanup < INVEST_SHARED_CLEANUP_INTERVAL_SECONDS:
+            return
+        self._last_cleanup = now
+        try:
+            await self.pool.execute(
+                "SELECT cleanup_provider_rate_windows($1)", INVEST_SHARED_STALE_SECONDS
+            )
+        except Exception:  # noqa: BLE001 - a granted slot must survive cleanup trouble
+            logger.warning("天眼查共享投资预算清理失败；本轮窗口仍然有效", exc_info=True)
+
+
+def configure_investment_budget(pool: Any | None) -> None:
+    """Attach the API/worker pool used by the cross-process investment budget."""
+    global _invest_limiter
+    _invest_limiter = SharedInvestmentBudget(pool) if pool is not None else None
 
 
 def investment_cooldown_remaining(route: str) -> float:
@@ -187,12 +253,34 @@ async def reserve_investment_slot(route: str, *, limit: int | None = None) -> fl
     """Wait for a free slot in the exit's 60 s window, then spend it.
 
     Returns the seconds spent waiting, which makes the behavior observable in
-    tests and logs. Waiting happens before the request is sent, so the caller
-    never walks into a known 302004.
+    tests and logs. The cross-process budget is authoritative when configured;
+    a database failure logs a warning and falls back to the process-local
+    sliding window so collection never fails just because the DB is unstable.
     """
     key = _invest_key(route)
     budget = investment_budget() if limit is None else max(1, min(60, int(limit)))
     waited = 0.0
+    limiter = _invest_limiter
+    if limiter is not None:
+        try:
+            while True:
+                cooldown = _invest_cooldown_until.get(key, 0.0) - _invest_clock()
+                if cooldown > 0:
+                    await _invest_sleep(cooldown)
+                    waited += cooldown
+                    continue
+                granted, delay = await limiter.claim(route, limit=budget)
+                if granted:
+                    return waited
+                delay = max(0.05, delay)
+                await _invest_sleep(delay)
+                waited += delay
+        except Exception:  # noqa: BLE001 - never fail collection on a DB blip
+            logger.warning(
+                "天眼查共享投资预算不可用，回退到进程内预算（route_scope=%s）",
+                investment_scope(route), exc_info=True,
+            )
+
     while True:
         cooldown = _invest_cooldown_until.get(key, 0.0) - _invest_clock()
         if cooldown > 0:
@@ -341,18 +429,29 @@ class AnonymousTianyancha:
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if path == INVEST_URL:
+            # Pin the route once. Buying a ticket for one exit and then reading
+            # current_proxy again in _send races with _rotate_proxy(): the
+            # ticket could be charged to A while the request left through B.
+            route = self.current_proxy
             # Spend the per-exit minute budget before the HTTP call: a 302004
             # must never be provoked on purpose.
-            await reserve_investment_slot(self.current_proxy)
+            await reserve_investment_slot(route)
+            return await self._send(method, path, route=route, **kwargs)
         return await self._send(method, path, **kwargs)
 
     @bounded_request
-    async def _send(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    async def _send(
+        self, method: str, path: str, *, route: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
         attempts = max(1, self.retries + 1)
         last_error: Exception | None = None
+        # A caller that supplied a route keeps it for every retry of this
+        # request. Only a direct _send call without a pinned route may read the
+        # mutable current_proxy.
+        pinned_route = self.current_proxy if route is None else route
         for attempt in range(attempts):
             client = self.client
-            route = self.current_proxy
+            route = pinned_route
             try:
                 self._client_users[client] = self._client_users.get(client, 0) + 1
                 try:
