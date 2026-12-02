@@ -347,12 +347,19 @@ class AnonymousTianyancha:
         timeout: float = 20.0,
         retries: int = 4,
         proxy: str | list[str] = "",
+        transport_factory: Callable[[str], httpx.AsyncBaseTransport | None] | None = None,
     ) -> None:
         if isinstance(proxy, str):
             self._proxy_routes = [proxy] if proxy else []
         else:
             self._proxy_routes = list(dict.fromkeys(route for route in proxy if route))
         self._proxy_index = 0
+        # One client per exit. The exit that pays for a slot is therefore the
+        # exit that carries the request: sharing one client with a round-robin
+        # transport made the budget and cooldown keys point at an exit that
+        # never sent anything.
+        self._clients: dict[str, httpx.AsyncClient] = {}
+        self._transport_factory = transport_factory
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._headers = {
@@ -366,7 +373,6 @@ class AnonymousTianyancha:
             "Origin": "https://www.tianyancha.com",
             "Referer": "https://www.tianyancha.com/",
         }
-        self.client = self._make_client()
         self._client_lock = asyncio.Lock()
         self._retired_clients: list[httpx.AsyncClient] = []
         self._client_users: dict[httpx.AsyncClient, int] = {}
@@ -379,37 +385,112 @@ class AnonymousTianyancha:
     def current_proxy(self) -> str:
         return self._proxy_routes[self._proxy_index % len(self._proxy_routes)] if self._proxy_routes else ""
 
-    def _make_client(self) -> httpx.AsyncClient:
+    @property
+    def client(self) -> httpx.AsyncClient:
+        """Client bound to the currently selected exit."""
+        return self._client_for(self.current_proxy)
+
+    @client.setter
+    def client(self, value: httpx.AsyncClient) -> None:
+        # Tests and callers that replace the client replace exactly one exit;
+        # every other exit keeps its own pinned client.
+        self._clients[self.current_proxy] = value
+
+    def _make_client(self, route: str = "") -> httpx.AsyncClient:
+        client_headers = dict(self._headers)
+        factory = self._transport_factory
+        transport = factory(route) if factory is not None else None
+        if transport is not None:
+            return httpx.AsyncClient(
+                base_url=self._base_url,
+                timeout=self._timeout,
+                headers=client_headers,
+                transport=transport,
+                trust_env=False,
+                follow_redirects=True,
+            )
         from app.runtime import make_client
         return make_client(
             base_url=self._base_url,
             timeout=self._timeout,
-            proxy=(self._proxy_routes[self._proxy_index:] + self._proxy_routes[:self._proxy_index]) if self._proxy_routes else "",
-            headers=self._headers,
+            proxy=route,
+            headers=client_headers,
         )
+
+    def _client_for(self, route: str) -> httpx.AsyncClient:
+        """Return the client pinned to ``route``, creating it on first use.
+
+        Synchronous on purpose: no await separates the exit chosen for the
+        budget ticket from the client that carries the request, so a rotation
+        in another task cannot swap the exit underneath it.
+        """
+        client = self._clients.get(route)
+        if client is None:
+            client = self._make_client(route)
+            self._clients[route] = client
+        return client
+
+    def _route_is_usable(self, index: int, *, investment: bool = False) -> bool:
+        route = self._proxy_routes[index]
+        if egress_cooldown_remaining(route) > 0:
+            return False
+        return not (investment and investment_cooldown_remaining(route) > 0)
+
+    def _select_route_index(self, *, investment: bool = False) -> int | None:
+        """First exit to the right of the cursor that may send right now."""
+        count = len(self._proxy_routes)
+        for offset in range(count):
+            index = (self._proxy_index + offset) % count
+            if self._route_is_usable(index, investment=investment):
+                return index
+        return None
 
     def _next_route_index(self) -> int:
         """Advance to the next exit, skipping any still inside a ban cooldown."""
         count = len(self._proxy_routes)
         for offset in range(1, count + 1):
             index = (self._proxy_index + offset) % count
-            if egress_cooldown_remaining(self._proxy_routes[index]) <= 0:
+            if self._route_is_usable(index):
                 return index
         return (self._proxy_index + 1) % count
+
+    def _select_invest_route(self) -> str:
+        """Pin one exit for an investment page and return it.
+
+        Exits cooling down after a 302004 are skipped so the next page does not
+        walk straight back into the wall. When every exit is cooling, prefer
+        one that only burned its minute quota (waiting recovers it) over one
+        that is still banned."""
+        if not self._proxy_routes:
+            return ""
+        index = self._select_route_index(investment=True)
+        if index is not None:
+            self._proxy_index = index
+            return self._proxy_routes[index]
+        allowed = [
+            index for index in range(len(self._proxy_routes))
+            if egress_cooldown_remaining(self._proxy_routes[index]) <= 0
+        ]
+        if allowed:
+            index = min(allowed, key=lambda item: investment_cooldown_remaining(self._proxy_routes[item]))
+            self._proxy_index = index
+        return self.current_proxy
 
     async def _rotate_proxy(self) -> None:
         if not self._proxy_routes:
             return
-        # A new client also resets a stale keep-alive connection. With several
-        # routes, advance to the next exit; with one route, simply recreate the
-        # connection without pretending the public IP changed.
-        # Do not close the previous client immediately: concurrent investment
-        # requests may still be reading from it.
+        # Every exit already owns a client, so with several routes switching
+        # the cursor is enough. With one route there is nothing to switch to:
+        # rebuild the connection so a stale keep-alive tunnel is dropped.
+        # Do not close the replaced client immediately: a concurrent request
+        # may still be reading from it.
         async with self._client_lock:
-            previous = self.client
             if len(self._proxy_routes) > 1:
                 self._proxy_index = self._next_route_index()
-            self.client = self._make_client()
+                return
+            route = self._proxy_routes[0]
+            previous = self._client_for(route)
+            self._clients[route] = self._make_client(route)
             in_use = self._client_users.get(previous, 0) > 0
             if in_use:
                 self._retired_clients.append(previous)
@@ -418,7 +499,9 @@ class AnonymousTianyancha:
 
     async def close(self) -> None:
         async with self._client_lock:
-            clients = [self.client, *self._retired_clients]
+            clients = list(self._clients.values())
+            self._clients = {}
+            clients.extend(self._retired_clients)
             self._retired_clients = []
         for client in clients:
             await client.aclose()
@@ -429,10 +512,10 @@ class AnonymousTianyancha:
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if path == INVEST_URL:
-            # Pin the route once. Buying a ticket for one exit and then reading
-            # current_proxy again in _send races with _rotate_proxy(): the
-            # ticket could be charged to A while the request left through B.
-            route = self.current_proxy
+            # Pin the route once and hand it to _send, which fetches the client
+            # pinned to that same route. The ticket and the request therefore
+            # always belong to the exit that really pays.
+            route = self._select_invest_route()
             # Spend the per-exit minute budget before the HTTP call: a 302004
             # must never be provoked on purpose.
             await reserve_investment_slot(route)
@@ -450,7 +533,7 @@ class AnonymousTianyancha:
         # mutable current_proxy.
         pinned_route = self.current_proxy if route is None else route
         for attempt in range(attempts):
-            client = self.client
+            client = self._client_for(pinned_route)
             route = pinned_route
             try:
                 self._client_users[client] = self._client_users.get(client, 0) + 1

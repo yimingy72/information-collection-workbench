@@ -23,7 +23,7 @@ async def test_tianyancha_retired_client_closes_when_last_request_finishes(monke
     old = httpx.AsyncClient(base_url="https://example.test", transport=httpx.MockTransport(handler))
     provider.client = old
     new = httpx.AsyncClient(base_url="https://example.test", transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(provider, "_make_client", lambda: new)
+    monkeypatch.setattr(provider, "_make_client", lambda route="": new)
     task = asyncio.create_task(provider._request("GET", "/page"))
     try:
         await asyncio.wait_for(started.wait(), 1)

@@ -883,7 +883,12 @@ def test_manual_proxy_is_used_by_tianyancha_when_configured():
     providers = registry.build_providers(["tianyancha"], config)
     try:
         assert len(providers) == 1
-        assert providers[0].client._transport.transports
+        provider = providers[0]
+        assert provider._proxy_routes == [f"http://proxy{index}.test:8080" for index in range(5)]
+        assert provider.client is provider._client_for(provider.current_proxy)
+        # The exit is pinned in the client, not hidden inside a shared
+        # round-robin transport.
+        assert not hasattr(provider.client._transport, "transports")
     finally:
         asyncio.run(providers[0].close())
 
