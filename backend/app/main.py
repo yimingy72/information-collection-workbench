@@ -76,6 +76,7 @@ from app.models import (
 )
 from app.providers.names import normalize_providers, provider_label
 from app.providers.registry import build_providers
+from app.providers.tianyancha import configure_investment_budget
 from app.repository import Repository, create_pool
 from app.proxy_pool import (
     ProxyPoolError, manual_proxy_url, parse_proxy_batch, parse_proxy_url, redact_proxy_error,
@@ -415,6 +416,9 @@ async def lifespan(_: FastAPI):
     )
     repo = Repository(pool, Path(__file__).parent.parent / "migrations")
     await repo.migrate()
+    # The investment quota is charged per exit IP, so API and worker must
+    # share one PostgreSQL window instead of each owning 50/minute.
+    configure_investment_budget(pool)
     event_hub = PostgresEventHub(pool)
     try:
         await event_hub.start()
@@ -428,6 +432,7 @@ async def lifespan(_: FastAPI):
         event_hub = None
         if hub is not None:
             await hub.close()
+        configure_investment_budget(None)
         await pool.close()
         pool = None
         repo = None

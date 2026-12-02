@@ -23,9 +23,11 @@ from app.settings import settings
 def _reset_guard_state():
     tianyancha.reset_egress_cooldowns()
     tianyancha.reset_investment_budget()
+    tianyancha.configure_investment_budget(None)
     yield
     tianyancha.reset_egress_cooldowns()
     tianyancha.reset_investment_budget()
+    tianyancha.configure_investment_budget(None)
 
 
 class FakeClock:
@@ -300,6 +302,84 @@ async def test_investment_budget_defaults_below_the_measured_limit():
     assert settings.tianyancha_invest_max_per_minute == 60
     assert settings.tianyancha_invest_budget_per_minute == 50
     assert tianyancha.investment_budget() == 50
+
+
+@pytest.mark.asyncio
+async def test_rotation_between_buying_a_ticket_and_sending_keeps_the_pinned_route(monkeypatch):
+    seen = []
+    bought = []
+    sent = []
+    current_reads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"state": "ok", "data": {"result": []}})
+
+    provider = await build_provider(
+        handler, proxy=["http://first.test:8080", "http://second.test:8080"]
+    )
+
+    def current_proxy_once(self):
+        current_reads.append(True)
+        if len(current_reads) > 1:
+            raise AssertionError("_send must not read current_proxy after the ticket")
+        return "http://first.test:8080"
+
+    async def rotate_only() -> None:
+        provider._proxy_index = 1
+
+    async def reserve_for_rotation(route, *, limit=None):
+        bought.append(route)
+        # Simulate another task rotating the exit while this request waits for
+        # its budget slot.
+        await provider._rotate_proxy()
+        return 0.0
+
+    original_send = provider._send
+
+    async def tracking_send(method, path, *, route=None, **kwargs):
+        sent.append(route)
+        return await original_send(method, path, route=route, **kwargs)
+
+    monkeypatch.setattr(type(provider), "current_proxy", property(current_proxy_once))
+    monkeypatch.setattr(provider, "_rotate_proxy", rotate_only)
+    monkeypatch.setattr(provider, "_send", tracking_send)
+    monkeypatch.setattr(tianyancha, "reserve_investment_slot", reserve_for_rotation)
+
+    try:
+        rows, total = await provider.investments("1")
+        assert rows == [] and total is None
+        assert bought == ["http://first.test:8080"]
+        assert sent == bought
+        assert current_reads == [True]
+        assert provider._proxy_index == 1
+        assert len(seen) == 1
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_send_uses_an_explicit_route_without_rereading_current_proxy(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "state": "ok",
+            "data": {"companyList": [{"id": "1", "name": "目标公司"}]},
+        })
+
+    provider = await build_provider(handler)
+
+    def forbidden(self):
+        raise AssertionError("current_proxy must not be read for a pinned route")
+
+    monkeypatch.setattr(type(provider), "current_proxy", property(forbidden))
+    try:
+        data = await provider._send(
+            "POST", tianyancha.SEARCH_URL, route="http://pinned.test:8080",
+            json={"key": "目标公司"},
+        )
+        assert data["state"] == "ok"
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio

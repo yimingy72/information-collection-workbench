@@ -10,6 +10,7 @@ from app.collector import RunSpec, collect_run
 from app.miit import collect_icp
 from app.providers.names import normalize_providers
 from app.providers.registry import build_providers
+from app.providers.tianyancha import configure_investment_budget
 from app.repository import LeaseLost, Repository, create_pool
 from app.proxy_pool import require_proxy_urls
 from app.hunter_proxy_pool import proxy_pool_loop
@@ -173,6 +174,7 @@ async def run_worker() -> None:
     pool = await wait_for_db()
     repo = Repository(pool, Path(__file__).parent.parent / "migrations")
     await repo.migrate()
+    configure_investment_budget(pool)
     workers = [asyncio.create_task(recover_loop(repo))]
     workers.extend(
         asyncio.create_task(worker_loop(repo))
@@ -189,6 +191,7 @@ async def run_worker() -> None:
         for task in workers:
             task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        configure_investment_budget(None)
         await pool.close()
 
 
