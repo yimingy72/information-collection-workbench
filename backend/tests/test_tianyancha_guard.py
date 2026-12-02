@@ -13,6 +13,7 @@ from app.providers.pagination import IncompletePagination, ProviderError
 from app.providers.tianyancha import (
     AnonymousTianyancha,
     EgressBanned,
+    TianyanchaInvestQuotaExhausted,
     TianyanchaLoginRequired,
     WafBlocked,
 )
@@ -89,29 +90,135 @@ async def test_mustlogin_state_raises_and_is_not_retried(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_error_code_302004_is_not_retried(monkeypatch):
-    seen = []
-    rotations = []
+async def test_302004_rotates_to_another_exit_and_succeeds():
+    routes = ["http://quota.test:8080", "http://clean.test:8080"]
+    sent: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(200, json={
-            "state": "error",
-            "errorCode": 302004,
-            "message": "请登录以使用完整功能",
-        })
+    def factory(route: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(route)
+            if route == "http://quota.test:8080":
+                return httpx.Response(200, json={
+                    "state": "error",
+                    "errorCode": 302004,
+                    "message": "请登录以使用完整功能",
+                })
+            return httpx.Response(200, json={
+                "state": "ok",
+                "data": {
+                    "result": [{"id": "child-1", "name": "子公司", "percent": "60%"}],
+                    "total": 1,
+                },
+            })
+        return httpx.MockTransport(handler)
 
-    provider = await build_provider(handler, proxy="http://proxy.test:8080")
-    monkeypatch.setattr(provider, "_rotate_proxy", lambda: rotations.append(True))
-
+    provider = AnonymousTianyancha(
+        "https://example.test", proxy=routes, transport_factory=factory
+    )
     try:
-        with pytest.raises(TianyanchaLoginRequired) as error:
+        rows, total = await provider.investments("1")
+        # The per-exit quota must not turn a healthy alternative into a failed
+        # company: the request succeeds on the clean exit.
+        assert [(row.external_id, row.name) for row in rows] == [("child-1", "子公司")]
+        assert total == 1
+        assert sent == ["http://quota.test:8080", "http://clean.test:8080"]
+        assert tianyancha.investment_cooldown_remaining("http://quota.test:8080") > 0
+        assert tianyancha.investment_cooldown_remaining("http://clean.test:8080") == 0
+        assert tianyancha.investment_quota_strikes("http://quota.test:8080") == 1
+        assert tianyancha.investment_quota_strikes("http://clean.test:8080") == 0
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_all_exits_302004_reports_quota_exhaustion_not_login():
+    routes = ["http://a.test:8080", "http://b.test:8080", "http://c.test:8080"]
+    sent: list[str] = []
+
+    def factory(route: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(route)
+            return httpx.Response(200, json={
+                "state": "error",
+                "errorCode": 302004,
+                "message": "请登录以使用完整功能",
+            })
+        return httpx.MockTransport(handler)
+
+    provider = AnonymousTianyancha(
+        "https://example.test", proxy=routes, transport_factory=factory
+    )
+    try:
+        with pytest.raises(TianyanchaInvestQuotaExhausted) as error:
             await provider.investments("1")
+        message = str(error.value)
+        assert "所有出口投资配额均已用尽" in message
+        assert "秒后重试" in message
+        assert "请登录" not in message
         assert error.value.error_code == "302004"
-        assert error.value.retryable is False
-        assert "302004" in str(error.value)
-        assert len(seen) == 1
+        assert sent == routes
+        assert all(tianyancha.investment_cooldown_remaining(route) > 0 for route in routes)
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_302004_retries_stop_at_the_configured_limit(monkeypatch):
+    monkeypatch.setattr(settings, "tianyancha_invest_quota_retries", 2)
+    routes = [f"http://quota-{index}.test:8080" for index in range(5)]
+    sent: list[str] = []
+
+    def factory(route: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(route)
+            return httpx.Response(200, json={
+                "state": "error",
+                "errorCode": 302004,
+                "message": "请登录以使用完整功能",
+            })
+        return httpx.MockTransport(handler)
+
+    provider = AnonymousTianyancha(
+        "https://example.test", proxy=routes, transport_factory=factory
+    )
+    try:
+        with pytest.raises(TianyanchaInvestQuotaExhausted) as error:
+            await provider.investments("1")
+        # One initial send plus at most two retries, even with five exits.
+        assert len(sent) == 3
+        assert "重试已达上限" in str(error.value)
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_investment_mustlogin_is_not_retried_or_rotated(monkeypatch):
+    routes = ["http://wall.test:8080", "http://clean.test:8080"]
+    sent: list[str] = []
+    rotations: list[bool] = []
+
+    def factory(route: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(route)
+            return httpx.Response(200, json={
+                "state": "warn",
+                "special": "mustlogin",
+                "message": "登录后，可查看更多信息",
+                "data": {"result": []},
+            })
+        return httpx.MockTransport(handler)
+
+    provider = AnonymousTianyancha(
+        "https://example.test", proxy=routes, transport_factory=factory
+    )
+    monkeypatch.setattr(provider, "_rotate_proxy", lambda: rotations.append(True))
+    try:
+        with pytest.raises(TianyanchaLoginRequired, match="登录"):
+            await provider.investments("1")
+        # state=mustlogin is a real login wall, unlike the per-exit 302004.
+        assert sent == ["http://wall.test:8080"]
         assert rotations == []
+        assert tianyancha.investment_cooldown_remaining("http://wall.test:8080") == 0
     finally:
         await provider.close()
 
@@ -433,17 +540,17 @@ async def test_cooled_down_exit_is_not_selected_for_the_next_investment_page(mon
 
     monkeypatch.setattr(tianyancha, "reserve_investment_slot", record_ticket)
     try:
-        with pytest.raises(TianyanchaLoginRequired):
-            await provider.investments("1")
-        assert sent == ["http://wall.test:8080"]
+        rows, total = await provider.investments("1")
+        assert rows == [] and total is None
+        assert sent == ["http://wall.test:8080", "http://clean.test:8080"]
         assert tianyancha.investment_cooldown_remaining("http://wall.test:8080") > 0
 
-        # The exit that hit the login wall must not be picked again while a
-        # healthy exit is available.
+        # The exit that hit the quota must not be picked again while a healthy
+        # exit is available, even on later pages.
         for _ in range(3):
             rows, total = await provider.investments("1")
             assert rows == [] and total is None
-        assert sent == ["http://wall.test:8080", *(["http://clean.test:8080"] * 3)]
+        assert sent == ["http://wall.test:8080", *(["http://clean.test:8080"] * 4)]
         assert bought == sent
     finally:
         await provider.close()
@@ -499,35 +606,36 @@ async def test_61st_investment_request_waits_instead_of_being_sent(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_302004_cools_the_exit_for_the_measured_recovery_window(monkeypatch):
-    _, sleeps = install_fake_invest_clock(monkeypatch, start=2000.0)
+async def test_repeated_302004_on_the_same_exit_escalates_the_cooldown(monkeypatch):
+    clock, sleeps = install_fake_invest_clock(monkeypatch, start=2000.0)
     seen = []
-    rotations = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        if len(seen) == 1:
-            return httpx.Response(200, json={
-                "state": "error",
-                "errorCode": 302004,
-                "message": "请登录以使用完整功能",
-            })
-        return httpx.Response(200, json={"state": "ok", "data": {"result": []}})
+        return httpx.Response(200, json={
+            "state": "error",
+            "errorCode": 302004,
+            "message": "请登录以使用完整功能",
+        })
 
     provider = await build_provider(handler)
-    monkeypatch.setattr(provider, "_rotate_proxy", lambda: rotations.append(True))
     try:
-        with pytest.raises(TianyanchaLoginRequired):
+        with pytest.raises(TianyanchaInvestQuotaExhausted):
             await provider.investments("1")
         assert len(seen) == 1
-        assert rotations == []
         assert sleeps == []
         assert tianyancha.investment_cooldown_remaining("") >= 51.0
-        rows, _ = await provider.investments("1")
-        assert rows == []
+        assert tianyancha.investment_quota_strikes("") == 1
+
+        # After the measured recovery window the same exit answers 302004
+        # again: it is a repeat offender, so its next cooldown is longer.
+        clock.now += tianyancha.INVEST_QUOTA_RECOVERY_SECONDS
+        assert tianyancha.investment_cooldown_remaining("") == 0
+        with pytest.raises(TianyanchaInvestQuotaExhausted):
+            await provider.investments("1")
         assert len(seen) == 2
-        # Wait before the second request, never after hitting the wall again.
-        assert sleeps and sleeps[0] >= 51.0
+        assert tianyancha.investment_quota_strikes("") == 2
+        assert tianyancha.investment_cooldown_remaining("") >= 102.0
     finally:
         await provider.close()
 
