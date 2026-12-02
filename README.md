@@ -79,11 +79,11 @@ http://[2001:db8::1]:8080
 | 冷热观测 | `icp_page_result` / `icp_page_fetch` / `icp_warmup_*` 记录 `page_kind`（cold/warm）、认证年龄、剩余有效期、uses、续期标记与分段耗时；响应可带脱敏 `diagnostics` |
 | WAF 拦截 | 按入口增加等待，8 / 16 / 24 秒起，当前最多 80 秒，并应用自适应平滑；真实业务成功后重置 |
 | 实际业务 429 | 隔离返回 429 的入口并写入全局冷却；无明确等待时按连续受限次数以 8 秒递增，明确的较长 `Retry-After` 优先 |
-| 任务恢复 | 保留待查队列，在共享冷却结束后最多恢复 2 轮；仍受限则保留未完成状态，支持后续定向补查 |
+| 任务恢复 | 保留待查队列，在共享冷却结束后最多恢复 2 轮；命中全局冷却的企业重新入队不算失败（默认最多 3 次，超限才报“全局冷却重试 N 次后仍失败”）；仍受限则保留未完成状态，支持后续定向补查 |
 
 冷却结束不代表入口自动恢复，需检测并按实际业务结果核验；官网检测成功不清零业务受限次数。重启、刷新认证和删除代理不会清空请求历史。仅收到共享冷却通知的其他入口不会被误隔离，也不会通过切换代理硬绕过 429。
 
-普通业务 HTTP 复用每入口连接池；连接失败的入口短暂冷却 15 秒，只在已配置池内恢复。增加本地槽位或 worker 数量不会增加同一入口的 ICP 数据库额度。API、worker 和 YMICP 必须使用同一数据库及相同的内部控制令牌。
+普通业务 HTTP 复用每入口连接池；连接失败的入口短暂冷却 15 秒，只在已配置池内恢复。天眼查按出口各持一个客户端，投资预算票与 302004 / 419 / 418 冷却都以真实出包出口为键，已冷却出口会被后续请求跳过；不会出现“记在 A 出口、从 B 出口发包”的情况。增加本地槽位或 worker 数量不会增加同一入口的 ICP 数据库额度。API、worker 和 YMICP 必须使用同一数据库及相同的内部控制令牌。
 
 ### Hunter 驱动的自动代理池
 
@@ -236,10 +236,12 @@ npm run build
 | `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭 |
+| `ICP_COOLDOWN_MAX_REQUEUES` | 3（0～10） | 本轮内被全局冷却挡住的企业最多重新入队几次；超限才以“全局冷却重试 N 次后仍失败”记失败 |
 | `ICP_CACHE_ENABLED` | true | 复用经完整性验证的缓存 |
 | `ICP_CACHE_TTL_HOURS` / `ICP_ZERO_CACHE_TTL_HOURS` | 24 / 6 | 非零 / 零结果缓存小时数 |
 | `WORKER_POLL_SECONDS` / `WORKER_LEASE_SECONDS` | 1 / 120 | 任务轮询秒数 / 租约秒数 |
 | `WORKER_CONCURRENCY` / `SUBDOMAIN_WORKER_CONCURRENCY` | 2 / 2 | 工作协程数量 |
+| `WORKER_SHUTDOWN_TIMEOUT_SECONDS` / `WORKER_LOOP_MAX_FAILURES` / `WORKER_LOOP_RESTART_SECONDS` | 30 / 10 / 2 | SIGTERM 后等在途任务的上限秒数 / 单个后台循环连续异常多少次才退出进程 / 循环重启退避基数 |
 | `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 20 / 4 | 每来源总请求 / 单企业分页并发 |
 
 ## 文档与使用范围

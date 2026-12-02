@@ -39,10 +39,12 @@ class FakeClock:
 
 
 async def build_provider(handler, proxy="", retries: int = 4) -> AnonymousTianyancha:
-    provider = AnonymousTianyancha("https://example.test", proxy=proxy, retries=retries)
-    await provider.client.aclose()
-    provider.client = httpx.AsyncClient(
-        base_url="https://example.test", transport=httpx.MockTransport(handler)
+    """Provider whose every exit answers through the same in-memory handler."""
+    provider = AnonymousTianyancha(
+        "https://example.test",
+        proxy=proxy,
+        retries=retries,
+        transport_factory=lambda route: httpx.MockTransport(handler),
     )
     return provider
 
@@ -184,6 +186,25 @@ async def test_http_418_cools_and_rotates_the_exit_without_retry(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_rotation_skips_a_banned_exit_even_when_the_current_one_is_healthy():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"state": "ok", "data": {"result": []}})
+
+    provider = await build_provider(
+        handler,
+        proxy=["http://first.test:8080", "http://ban.test:8080", "http://third.test:8080"],
+    )
+    tianyancha.cooldown_egress("http://ban.test:8080")
+    try:
+        await provider._rotate_proxy()
+        # The cursor was on a healthy exit, but the next hop is banned: the
+        # rotation must not walk straight into it.
+        assert provider.current_proxy == "http://third.test:8080"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_search_ok_without_company_list_is_an_error():
     seen = []
 
@@ -305,28 +326,21 @@ async def test_investment_budget_defaults_below_the_measured_limit():
 
 
 @pytest.mark.asyncio
-async def test_rotation_between_buying_a_ticket_and_sending_keeps_the_pinned_route(monkeypatch):
-    seen = []
-    bought = []
+async def test_rotation_during_the_budget_wait_still_sends_through_the_pinned_exit(monkeypatch):
     sent = []
-    current_reads = []
+    bought = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(200, json={"state": "ok", "data": {"result": []}})
+    def factory(route):
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(route)
+            return httpx.Response(200, json={"state": "ok", "data": {"result": []}})
+        return httpx.MockTransport(handler)
 
-    provider = await build_provider(
-        handler, proxy=["http://first.test:8080", "http://second.test:8080"]
+    provider = AnonymousTianyancha(
+        "https://example.test",
+        proxy=["http://first.test:8080", "http://second.test:8080"],
+        transport_factory=factory,
     )
-
-    def current_proxy_once(self):
-        current_reads.append(True)
-        if len(current_reads) > 1:
-            raise AssertionError("_send must not read current_proxy after the ticket")
-        return "http://first.test:8080"
-
-    async def rotate_only() -> None:
-        provider._proxy_index = 1
 
     async def reserve_for_rotation(route, *, limit=None):
         bought.append(route)
@@ -335,25 +349,102 @@ async def test_rotation_between_buying_a_ticket_and_sending_keeps_the_pinned_rou
         await provider._rotate_proxy()
         return 0.0
 
-    original_send = provider._send
-
-    async def tracking_send(method, path, *, route=None, **kwargs):
-        sent.append(route)
-        return await original_send(method, path, route=route, **kwargs)
-
-    monkeypatch.setattr(type(provider), "current_proxy", property(current_proxy_once))
-    monkeypatch.setattr(provider, "_rotate_proxy", rotate_only)
-    monkeypatch.setattr(provider, "_send", tracking_send)
     monkeypatch.setattr(tianyancha, "reserve_investment_slot", reserve_for_rotation)
 
     try:
         rows, total = await provider.investments("1")
         assert rows == [] and total is None
         assert bought == ["http://first.test:8080"]
+        # The request left through the exit that paid, not through whatever
+        # the cursor points at after the rotation.
         assert sent == bought
-        assert current_reads == [True]
-        assert provider._proxy_index == 1
-        assert len(seen) == 1
+        assert provider.current_proxy == "http://second.test:8080"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_investment_budget_is_charged_to_the_exit_that_carries_the_request(monkeypatch):
+    """P0: one exit per client, so the ticket and the packet share an exit.
+
+    The old code handed every route to one round-robin ``ProxyPoolTransport``
+    while ``reserve_investment_slot`` was charged to ``_proxy_routes[index]``,
+    so the budget landed on an exit that never sent anything.
+    """
+    routes = ["http://first.test:8080", "http://second.test:8080", "http://third.test:8080"]
+    sent: list[str] = []
+    bought: list[str] = []
+
+    def factory(route: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(route)
+            return httpx.Response(200, json={"state": "ok", "data": {"result": []}})
+        return httpx.MockTransport(handler)
+
+    provider = AnonymousTianyancha(
+        "https://example.test", proxy=routes, transport_factory=factory
+    )
+
+    async def record_ticket(route, *, limit=None):
+        bought.append(route)
+        return 0.0
+
+    monkeypatch.setattr(tianyancha, "reserve_investment_slot", record_ticket)
+    try:
+        for _ in range(6):
+            rows, total = await provider.investments("1")
+            assert rows == [] and total is None
+            await provider._rotate_proxy()
+    finally:
+        await provider.close()
+
+    assert len(sent) == len(bought) == 6
+    assert [(ticket, packet) for ticket, packet in zip(bought, sent) if ticket != packet] == []
+    # The rotation really did spread the six pages over every exit, so the
+    # assertion above is not a constant-exit coincidence.
+    assert set(sent) == set(routes)
+
+
+@pytest.mark.asyncio
+async def test_cooled_down_exit_is_not_selected_for_the_next_investment_page(monkeypatch):
+    routes = ["http://wall.test:8080", "http://clean.test:8080"]
+    sent: list[str] = []
+    bought: list[str] = []
+
+    def factory(route: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(route)
+            if route == "http://wall.test:8080":
+                return httpx.Response(200, json={
+                    "state": "error",
+                    "errorCode": 302004,
+                    "message": "请登录以使用完整功能",
+                })
+            return httpx.Response(200, json={"state": "ok", "data": {"result": []}})
+        return httpx.MockTransport(handler)
+
+    provider = AnonymousTianyancha(
+        "https://example.test", proxy=routes, transport_factory=factory
+    )
+
+    async def record_ticket(route, *, limit=None):
+        bought.append(route)
+        return 0.0
+
+    monkeypatch.setattr(tianyancha, "reserve_investment_slot", record_ticket)
+    try:
+        with pytest.raises(TianyanchaLoginRequired):
+            await provider.investments("1")
+        assert sent == ["http://wall.test:8080"]
+        assert tianyancha.investment_cooldown_remaining("http://wall.test:8080") > 0
+
+        # The exit that hit the login wall must not be picked again while a
+        # healthy exit is available.
+        for _ in range(3):
+            rows, total = await provider.investments("1")
+            assert rows == [] and total is None
+        assert sent == ["http://wall.test:8080", *(["http://clean.test:8080"] * 3)]
+        assert bought == sent
     finally:
         await provider.close()
 

@@ -55,14 +55,21 @@ def test_pool_ignores_cloud_and_direct_settings_and_rejects_unready_nodes():
 
 
 @pytest.mark.asyncio
-async def test_business_provider_uses_same_pool():
+async def test_business_provider_pins_one_client_per_exit():
     config = proxy_config(2)
     config['manual_proxies'][1]['scheme'] = 'socks5'
     providers = build_providers(['tianyancha'], config)
     try:
         assert len(providers) == 1
-        assert all(isinstance(p.client._transport, ProxyPoolTransport) for p in providers)
-        assert all(len(p.client._transport.transports) == 2 for p in providers)
+        provider = providers[0]
+        assert provider._proxy_routes == ['http://proxy0.test:8080', 'socks5://proxy1.test:1080'
+                                          .replace(':1080', ':8080')]
+        clients = [provider._client_for(route) for route in provider._proxy_routes]
+        # One client per exit: no shared round-robin transport can send a
+        # request through an exit that was not charged for it.
+        assert len({id(client) for client in clients}) == 2
+        assert not any(isinstance(client._transport, ProxyPoolTransport) for client in clients)
+        assert provider.client is clients[0]
     finally:
         await asyncio.gather(*(p.close() for p in providers))
 

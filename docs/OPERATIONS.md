@@ -151,6 +151,8 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `ICP_WARMUP_TIMEOUT_SECONDS` | 60（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭。两轮后仍失败才计入 partial |
 | `WORKER_CONCURRENCY` | 2 | worker 任务协程数 |
+| `WORKER_SHUTDOWN_TIMEOUT_SECONDS` | 30（1～600） | 收到 SIGTERM / SIGINT 后停止领取新任务，等在途任务结束的上限；超时后取消并释放租约。必须小于 compose 的 `stop_grace_period`（40 秒） |
+| `WORKER_LOOP_MAX_FAILURES` / `WORKER_LOOP_RESTART_SECONDS` | 10 / 2 | 单个后台循环连续异常次数上限 / 重启退避基数（秒）；未到上限时只重启该循环，不退出进程 |
 | `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 20 / 4 | 企业数据源请求 / 分页并发，不是 ICP 预算 |
 | `TIANYANCHA_MAX_PAGES` | 50（1～500） | 单次投资穿透的绝对分页上限；到顶按“结果不完整”报错，不静默截断 |
 | `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；按 50 次预留余量，超预算主动等待 |
@@ -331,6 +333,8 @@ FROM subdomain_runs ORDER BY created_at DESC LIMIT 20;
 ```
 
 任务等待时检查 worker 是否运行；运行任务依赖 120 秒租约与独立心跳。停止会释放租约并保留已有结果，已经完成的单页写入可能短暂继续。
+
+发版 / 重启时 worker 收到 SIGTERM 后不再领取新任务，等在途任务最多 `WORKER_SHUTDOWN_TIMEOUT_SECONDS`（默认 30 秒）；超时则取消并停止心跳，把仍在 `running` 的任务按 `lease_id` 放回 `queued`，然后关闭连接池。日志里看到 `收到 SIGTERM` / `退出前已把 N 个在途任务放回队列` 即为这条路径；如果只剩 `worker lease expired; requeued`，说明进程是被 SIGKILL 或 `stop_grace_period` 太短。带 `worker 正在重启，任务已重新排队` 错误的 run 是主动交还，不是失败。单个后台循环报 `后台循环 <名字> 连续异常 i/N 次` 时会退避重启该循环，进程继续领任务；只有连续 `WORKER_LOOP_MAX_FAILURES` 次才退出。
 
 ## 完整性与缓存
 

@@ -425,6 +425,24 @@ class Repository:
 
         await self.close_icp_companies(run_id)
 
+    async def release_run(self, run_id: UUID, lease_id: UUID) -> bool:
+        """Hand a still-running collection lease back to the queue.
+
+        Used on graceful shutdown: without it the run stays ``running`` until
+        ``recover_stale`` notices the expired lease (120 s by default) and the
+        UI shows a frozen progress bar for that whole time.
+        """
+        result = await self.pool.execute(
+            """
+            UPDATE collection_runs
+               SET status='queued', lease_id=NULL, heartbeat_at=NULL,
+                   error='worker 正在重启，任务已重新排队'
+             WHERE id=$1 AND status='running' AND lease_id=$2
+            """,
+            run_id, lease_id,
+        )
+        return result == "UPDATE 1"
+
     async def close_icp_companies(self, run_id: UUID) -> None:
         await self.pool.execute(
             """UPDATE icp_company_queries SET status=CASE WHEN page_requests>0 THEN 'incomplete' ELSE 'pending' END,
@@ -965,6 +983,19 @@ class Repository:
         )
         if result == "UPDATE 0":
             raise LeaseLost(str(run_id))
+
+    async def release_subdomain_run(self, run_id: UUID, lease_id: UUID) -> bool:
+        """Hand a still-running subdomain lease back to the queue."""
+        result = await self.pool.execute(
+            """
+            UPDATE subdomain_runs
+               SET status='queued', phase='queued', lease_id=NULL, heartbeat_at=NULL,
+                   error='worker 正在重启，任务已重新排队'
+             WHERE id=$1 AND status='running' AND lease_id=$2
+            """,
+            run_id, lease_id,
+        )
+        return result == "UPDATE 1"
 
     async def get_subdomain_source_cache(
         self, root_domain: str, source: str

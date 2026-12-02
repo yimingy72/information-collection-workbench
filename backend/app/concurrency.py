@@ -10,6 +10,24 @@ T = TypeVar("T")
 _semaphores: WeakKeyDictionary = WeakKeyDictionary()
 
 
+async def sleep_or_stop(stop: asyncio.Event, seconds: float) -> bool:
+    """Sleep, but wake up as soon as ``stop`` is set.
+
+    Returns True when the caller should stop: either the event was already
+    set or it became set during the sleep. Long backoff/poll sleeps must not
+    delay a graceful shutdown by their full duration.
+    """
+    if stop.is_set():
+        return True
+    if seconds <= 0:
+        return False
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except TimeoutError:
+        return stop.is_set()
+    return True
+
+
 def shared_semaphore(name: str, concurrency: int) -> asyncio.Semaphore:
     """One budget per process/event loop, including simultaneous runs."""
     budgets = _semaphores.setdefault(asyncio.get_running_loop(), {})

@@ -38,6 +38,10 @@ def make_client(
     if base_url:
         kwargs["base_url"] = base_url
     if isinstance(proxy, list):
+        # Round-robin across every exit. Providers that bill or cool down a
+        # single exit (Tianyancha's investment quota) must NOT use this form:
+        # the caller cannot know which exit actually carried the request, so
+        # they must own one client per route instead.
         kwargs["transport"] = ProxyPoolTransport(proxy)
     elif proxy:
         kwargs["proxy"] = proxy

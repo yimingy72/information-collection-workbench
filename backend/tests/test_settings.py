@@ -19,6 +19,15 @@ def test_icp_lane_throttle_defaults(monkeypatch):
     assert configured.icp_batch_pause_seconds == 8.0
 
 
+def test_icp_cooldown_requeue_budget_defaults_to_three(monkeypatch):
+    monkeypatch.delenv("ICP_COOLDOWN_MAX_REQUEUES", raising=False)
+    configured = Settings(_env_file=None)
+    assert configured.icp_cooldown_max_requeues == 3
+    assert Settings(_env_file=None, icp_cooldown_max_requeues=0).icp_cooldown_max_requeues == 0
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, icp_cooldown_max_requeues=11)
+
+
 def test_icp_lane_throttle_reads_environment(monkeypatch):
     monkeypatch.setenv("ICP_PROXY_REQUEST_LIMIT", "9")
     monkeypatch.setenv("ICP_PROXY_REQUEST_GAP_SECONDS", "1.25")

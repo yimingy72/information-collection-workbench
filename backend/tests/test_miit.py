@@ -118,9 +118,140 @@ async def test_icp_repeated_rate_limits_have_bounded_task_resumption(monkeypatch
     monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
     monkeypatch.setattr(miit, 'ICP_RATE_LIMIT_MAX_PAUSES', 1)
     monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_BACKOFF_SECONDS', 0)
-    errors = await asyncio.wait_for(miit._collect_icp(CacheRepo(), uuid4(), ['A', 'B', 'C']), 4)
+    errors = await asyncio.wait_for(miit._collect_icp(CacheRepo(), uuid4(), ['A', 'B', 'C']), 6)
     assert len(calls) == 2 and calls[1]-calls[0] >= 0.99
     assert '上限' in errors[0] and '429' in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_global_cooldown_race_requeues_instead_of_failing_the_enterprise(monkeypatch):
+    """P0-2: a 429 armed between two awaits must not kill a queued company."""
+    calls: list[str] = []
+    armed = False
+    original_record = miit._record_company
+
+    async def record(repo, run_id, name, status, **values):
+        nonlocal armed
+        await original_record(repo, run_id, name, status, **values)
+        if status == 'running' and not armed:
+            # Another lane hits 429 while this enterprise is already marked
+            # running: exactly the window that used to fail it for good.
+            armed = True
+            loop = asyncio.get_running_loop()
+            miit._icp_cooldowns[loop] = loop.time() + 0.05
+
+    async def fetch(client, keyword, page, **kwargs):
+        calls.append(keyword)
+        return {'rows': [], 'pages': 1, 'total': 0}
+
+    monkeypatch.setattr(miit, '_record_company', record)
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_COOLDOWN_MAX_REQUEUES', 3)
+    monkeypatch.setattr(miit.settings, 'icp_proxy_request_gap_seconds', 0)
+    monkeypatch.setattr(miit.settings, 'icp_batch_pause_seconds', 0)
+    miit._icp_cooldowns.clear()
+    try:
+        errors = await asyncio.wait_for(miit._collect_icp(CacheRepo(), uuid4(), ['A']), 4)
+    finally:
+        miit._icp_cooldowns.clear()
+
+    assert armed
+    assert calls == ['A']
+    assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_enterprise_fails_only_after_the_cooldown_requeue_limit(monkeypatch):
+    calls: list[str] = []
+    statuses: list[str] = []
+    original_record = miit._record_company
+
+    async def record(repo, run_id, name, status, **values):
+        await original_record(repo, run_id, name, status, **values)
+        statuses.append(status)
+        if status == 'running':
+            # The run-wide cooldown is re-armed before every first page.
+            loop = asyncio.get_running_loop()
+            miit._icp_cooldowns[loop] = loop.time() + 0.01
+
+    async def fetch(client, keyword, page, **kwargs):
+        calls.append(keyword)
+        return {'rows': [], 'pages': 1, 'total': 0}
+
+    monkeypatch.setattr(miit, '_record_company', record)
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_COOLDOWN_MAX_REQUEUES', 2)
+    monkeypatch.setattr(miit.settings, 'icp_proxy_request_gap_seconds', 0)
+    monkeypatch.setattr(miit.settings, 'icp_batch_pause_seconds', 0)
+    miit._icp_cooldowns.clear()
+    try:
+        errors = await asyncio.wait_for(miit._collect_icp(CacheRepo(), uuid4(), ['A']), 4)
+    finally:
+        miit._icp_cooldowns.clear()
+
+    # Two requeues, then an explicit failure that names the reason. No page
+    # was ever requested, so the enterprise stays pending for a later retry.
+    assert calls == []
+    assert statuses.count('running') == 3
+    assert 'pending' in statuses
+    assert '全局冷却重试 2 次后仍失败' in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_cooldown_requeue_inside_a_retry_round_is_still_the_same_round(monkeypatch, caplog):
+    """A deferral must not turn one retry round into two.
+
+    Round 0 fails A, the retry round arms the run-wide cooldown before A's
+    first page, and the requeue puts A back in the *same* round queue. The
+    final report therefore still says one retry round, not two.
+    """
+    calls: list[str] = []
+    round_takes: list[bool] = []
+    retry_round_started = False
+    original_record = miit._record_company
+
+    async def record(repo, run_id, name, status, **values):
+        nonlocal retry_round_started
+        await original_record(repo, run_id, name, status, **values)
+        if status == 'running' and len(calls) == 1:
+            # Round 0 already failed once: this is the retry-round take.
+            retry_round_started = True
+            round_takes.append(True)
+            loop = asyncio.get_running_loop()
+            miit._icp_cooldowns[loop] = loop.time() + 0.01
+
+    async def fetch(client, keyword, page, **kwargs):
+        calls.append(keyword)
+        raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+
+    monkeypatch.setattr(miit, '_record_company', record)
+    monkeypatch.setattr(miit, '_fetch_page', fetch)
+    monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_MAX_ATTEMPTS', 1)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_ROUNDS', 1)
+    monkeypatch.setattr(miit, 'ICP_PROXY_ERROR_RETRIES', 0)
+    monkeypatch.setattr(miit, 'ICP_COOLDOWN_MAX_REQUEUES', 2)
+    monkeypatch.setattr(miit.settings, 'icp_proxy_request_gap_seconds', 0)
+    monkeypatch.setattr(miit.settings, 'icp_batch_pause_seconds', 0)
+    miit._icp_cooldowns.clear()
+    try:
+        with caplog.at_level('WARNING', logger='app.miit'):
+            errors = await asyncio.wait_for(miit._collect_icp(CacheRepo(), uuid4(), ['A']), 6)
+    finally:
+        miit._icp_cooldowns.clear()
+
+    assert retry_round_started
+    # Round 0 spent the only page request; every retry-round take met the armed
+    # cooldown, so the requeues sent nothing and ended in the requeue cap.
+    assert calls == ['A']
+    assert '全局冷却重试 2 次后仍失败' in errors[0]
+    assert '二轮重试仍失败' in errors[0]
+    assert '因全局冷却重新入队 2 次' in errors[0]
+    failure_log = [item for item in caplog.text.splitlines() if 'icp_company_failure' in item]
+    # The deferral must not turn one retry round into two.
+    assert failure_log and '"retry_rounds": 1' in failure_log[-1]
 
 
 def icp_row(domain: str = "example.com", licence: str = "京ICP备1号") -> dict:
