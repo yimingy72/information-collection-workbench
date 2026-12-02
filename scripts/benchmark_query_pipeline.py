@@ -21,8 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app import subdomains
-from app.providers.aiqicha import AnonymousAiqicha
-from app.providers.tianyancha import Investment
+from app.providers.tianyancha import AnonymousTianyancha, Investment
 
 
 def baseline_module(revision: str, path: str, name: str):
@@ -33,7 +32,7 @@ def baseline_module(revision: str, path: str, name: str):
     return module
 
 
-async def pagination(provider_class):
+async def pagination(provider_factory):
     calls = 0
 
     async def fetch(page):
@@ -42,7 +41,7 @@ async def pagination(provider_class):
         await asyncio.sleep(0.02)
         return [Investment(str(i), str(i), 100, {}) for i in range((page - 1) * 10, page * 10)], 120
 
-    provider = provider_class()
+    provider = provider_factory()
     try:
         start = time.perf_counter()
         rows = await provider.all_pages(fetch)
@@ -57,6 +56,15 @@ async def pipeline(module):
     class Repo:
         def __init__(self):
             self.rows = {}
+
+        async def get_runtime_config(self):
+            return {
+                "manual_proxies": [{
+                    "scheme": "http", "host": "proxy.test", "port": 8080,
+                    "username": "", "password": "", "enabled": True, "status": "ready",
+                }],
+                "subdomain_api": {},
+            }
 
         async def update_subdomain_progress(self, *args, **kwargs):
             pass
@@ -110,10 +118,14 @@ async def pipeline(module):
 
 async def main(args):
     baseline_source = baseline_module(args.baseline, "backend/app/subdomains.py", "benchmark_old_subdomains")
-    baseline_provider = baseline_module(args.baseline, "backend/app/providers/aiqicha.py", "benchmark_old_aiqicha")
+    baseline_provider = baseline_module(args.baseline, "backend/app/providers/tianyancha.py", "benchmark_old_tianyancha")
     output = {"baseline": args.baseline, "repeats": args.repeats, "network": "simulated only", "cases": {}}
     for name, old, new in [
-        ("investment_12_pages_20ms", lambda: pagination(baseline_provider.AnonymousAiqicha), lambda: pagination(AnonymousAiqicha)),
+        (
+            "investment_12_pages_20ms",
+            lambda: pagination(lambda: baseline_provider.AnonymousTianyancha("https://example.test")),
+            lambda: pagination(lambda: AnonymousTianyancha("https://example.test")),
+        ),
         ("subdomain_1000_hosts_two_slow_sites", lambda: pipeline(baseline_source), lambda: pipeline(subdomains)),
     ]:
         before, after = [], []
