@@ -172,7 +172,8 @@ def test_lane_expansion_does_not_multiply_egress_budgets():
     assert scheduler.lane_slots == [0, 1, 0, 1]
     # Budget state is per egress (2), session state is per lane (4).
     assert len(scheduler.used) == len(scheduler.successful) == 2
-    assert len(scheduler.failures) == len(scheduler.disabled) == 2
+    assert len(scheduler.health) == len(scheduler.probe_locks) == 2
+    assert len(scheduler.disabled) == 2
     assert len(scheduler.busy) == len(scheduler.generations) == len(scheduler.lane_slots) == 4
 
 
@@ -227,3 +228,23 @@ async def test_failed_egress_ranks_behind_a_proven_one():
     _, index, _ = await scheduler.acquire()
     assert index == 1
     await scheduler.release(index)
+
+
+@pytest.mark.asyncio
+async def test_lanes_on_one_egress_share_health_and_quarantine():
+    """Health is per egress: a dead exit takes both of its lanes with it."""
+    scheduler = miit._IcpProxyPoolScheduler(
+        ["http://a.test:8080", "http://a.test:8080", "http://b.test:8080"], 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=1, recovery_seconds=600, success_threshold=1,
+        probe=lambda route: asyncio.sleep(0),
+    )
+    _, index, generation = await scheduler.acquire(0)
+    await scheduler.release(index)
+    await scheduler.rotate(index, generation, failed=True)
+
+    assert scheduler.health[0].state == "dead"
+    route, chosen, _ = await scheduler.acquire()
+    assert route == "http://b.test:8080" and chosen == 2
+    await scheduler.release(chosen)
+    assert scheduler.live_egress_count() == 1

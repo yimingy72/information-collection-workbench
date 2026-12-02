@@ -11,6 +11,16 @@ class Settings(BaseSettings):
     icp_proxy_request_limit: int = Field(default=5, ge=1, le=50)
     icp_proxy_request_gap_seconds: float = Field(default=0.4, ge=0.05, le=10.0)
     icp_batch_pause_seconds: float = Field(default=8.0, ge=0.5, le=120.0)
+    # Per-egress health: 3 consecutive failures quarantine an exit, it gets one
+    # cheap probe after 10 minutes, and two consecutive successes restore it.
+    icp_egress_failure_threshold: int = Field(default=3, ge=1, le=10)
+    icp_egress_recovery_seconds: float = Field(default=600.0, ge=30.0, le=3600.0)
+    icp_egress_success_threshold: int = Field(default=2, ge=1, le=5)
+    # Cheap TCP + MIIT homepage probe before handing an exit a page lane.
+    # Disable only for local tests; disabled probes never quarantine an exit.
+    icp_probe_enabled: bool = True
+    icp_probe_connect_timeout_seconds: float = Field(default=3.0, ge=1.0, le=15.0)
+    icp_probe_http_timeout_seconds: float = Field(default=8.0, ge=1.0, le=60.0)
     icp_company_max_attempts: int = Field(default=2, ge=1, le=10)
     icp_company_retry_backoff_seconds: float = Field(default=0.5, ge=0.0, le=60.0)
     # Extra full retry rounds for companies that still failed after the rolling

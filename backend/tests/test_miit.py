@@ -211,7 +211,7 @@ async def test_fresh_complete_cache_skips_live_request(monkeypatch):
 async def test_live_icp_warms_ready_proxies_before_queries(monkeypatch):
     warmups = []
 
-    async def warmup(client, proxies, *, run_id=None, on_lane_ready=None):
+    async def warmup(client, proxies, *, run_id=None, on_lane_ready=None, skip_route=None):
         warmups.append((list(proxies), run_id))
         if on_lane_ready is not None:
             for index in range(len(proxies)):
@@ -493,7 +493,7 @@ async def test_queries_start_before_every_proxy_finishes_warmup(monkeypatch):
     release_warmup = asyncio.Event()
     queried = asyncio.Event()
 
-    async def warmup(client, routes, *, run_id=None, on_lane_ready=None):
+    async def warmup(client, routes, *, run_id=None, on_lane_ready=None, skip_route=None):
         warmup_started.set()
         await on_lane_ready(0)
         await release_warmup.wait()
@@ -729,3 +729,26 @@ async def test_second_round_prefers_a_surviving_egress(monkeypatch):
     attempts = [proxy for name, proxy in seen if name == "偶发失败"]
     assert len(attempts) == 2
     assert attempts[0] != attempts[1]
+
+
+@pytest.mark.asyncio
+async def test_warmup_skips_dead_egress_without_shifting_lane_indices(monkeypatch):
+    """Dead exits are skipped by URL; warm callbacks keep scheduler lane indices."""
+    ready = []
+    sessions = []
+
+    class Client:
+        async def post(self, _path, **kwargs):
+            import httpx
+            sessions.append(kwargs["json"]["session_key"])
+            return httpx.Response(200, json={"code": 200})
+
+    summary = await miit._warmup_ready_proxies(
+        Client(), ["http://a", "http://a", "http://b", "http://b"],
+        on_lane_ready=ready.append,
+        skip_route=lambda route: route == "http://a",
+    )
+
+    assert ready == [2, 3]
+    assert summary["requested"] == 2 and summary["egresses"] == 1
+    assert len(set(sessions)) == 2

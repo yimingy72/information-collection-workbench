@@ -140,6 +140,12 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `ICP_PROXY_REQUEST_LIMIT` | 5（1～50） | 每入口本地连续请求上限；调大主要增加排队，PostgreSQL 仍按 5 页 / 8 秒放行 |
 | `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口本地最小间隔；调小更快但共享预算仍强制完成后至少 0.4 秒，且更易触发 429 / 创宇盾 |
 | `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满本地上限后的冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易撞 429 / WAF，调大更保守、吞吐下降 |
+| `ICP_EGRESS_FAILURE_THRESHOLD` | 3（1～10） | 同一出口连续失败多少次后标 `dead` 并停止选路；调小发现更快但更容易误 quarantine 瞬时抖动 |
+| `ICP_EGRESS_RECOVERY_SECONDS` | 600（30～3600） | `dead` 后多久做一次恢复探测；探测通过立即恢复 `healthy`，失败则继续隔离并重新计时 |
+| `ICP_EGRESS_SUCCESS_THRESHOLD` | 2（1～5） | 失败过（`suspect`）的出口需要连续成功几次才恢复 `healthy`；最后一次成功仍会把连续失败计数清零 |
+| `ICP_PROBE_ENABLED` | true | 车道分配前是否做 TCP + 工信部首页存活探测；关闭后不探测、不隔离，但也不会因探测失败而降级 |
+| `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` | 3（1～15） | 探测第一步 TCP 连接超时 |
+| `ICP_PROBE_HTTP_TIMEOUT_SECONDS` | 8（1～60） | 探测第二步 `GET https://beian.miit.gov.cn/` 超时；只接受 200 / 521 |
 | `ICP_CONCURRENCY` | 40（1～40） | 企业批次宽度；数据库全局仍最多 40 个 ICP 在途 |
 | `ICP_WARMUP_CONCURRENCY` | 4（1～32） | 并行预热的出口数；每条车道热完就立刻开始查询，其余入口后台继续 |
 | `ICP_WARMUP_TIMEOUT_SECONDS` | 60（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
@@ -151,6 +157,12 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 enabled 且 ready 的行数；每个独立出口增加容量 |
 
 `ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 是 API / worker 进程内的 lane 节流，不是数据库预算。把间隔或冷却调得比默认更小会更快发请求，但 PostgreSQL 仍按每入口 5 页 / 8 秒和完成后 0.4 秒放行，所以通常不会真正提速，反而更快撞协议层 429 / 创宇盾；调大则更保守。共享预算本身（`backend/app/icp_budget.py` + 迁移 034～041）不是环境变量：每入口 5 页 / 8 秒、完成后至少 0.4 秒、单入口一个页面租约、全局最多 40 在途、租约 120 秒且每 20 秒续租，429 按 8 / 16 / 24 秒递增冷却。改这些会同时影响 API、worker、YMICP 和所有副本，属于业务/迁移变更，需单独评审。
+
+出口健康是 API / worker 进程内的快速失败保护，和提速参数分开：同一出口（按 URL 去重，不是按 lane 槽位）连续失败 3 次进入 `dead`，选路直接跳过；失败 1～2 次为 `suspect`，仍可选但排到队尾；成功一次即清零连续失败，连续成功 2 次恢复 `healthy`；`dead` 满 10 分钟（`ICP_EGRESS_RECOVERY_SECONDS`）且选路需要恢复容量时做一次廉价探测，通过才恢复。创宇盾计入失败/排队但不会单独把出口标 `dead`，共享冷却（`proxy_cooling`）和 429 不改变出口健康。状态只在本进程内、单次 run 的生命周期内有意义，进程重启或新 run 从 `healthy` 重新开始；同一出口的数据库预算和冷却仍跨任务 / 进程共享。
+
+车道分配前会对每个出口做存活探测：先 TCP 连接 3 秒，通过后再 `GET https://beian.miit.gov.cn/` 8 秒，只接受 200 / 521。探测同样领取页面租约、计入每入口 5 页 / 8 秒的共享预算，并发不超过 `ICP_WARMUP_CONCURRENCY`；探测失败只把出口降级，不中断任务。全部出口都探测失败时本轮返回明确错误并停止，不发送页面请求，也不静默直连。页面请求失败（含超时）会立即解绑该公司的会话（轮换代次、换新 YMICP 会话键），下一次重试重新选一个 `healthy` 出口，不等 `_page_sessions` 的 180 秒 TTL；WAF 仍按原规则先冷却、重建隧道。
+
+选路时若所有出口都已 `dead`，`acquire` 立即抛 `IcpEgressUnavailable`（错误信息含“出口均已失效”），不会死循环或静默返回空；企业级重试不再重复消耗。恢复探测通过 `SharedIcpLimiter.run(proxy:节点UUID)` 执行，数据库不可用或入口冷却时只跳过探测、保留原健康状态，不影响采集。
 
 本仓库没有 `ICP_PROXY_CONCURRENCY` 这个变量；历史文档里的全局上限现在是 `ICP_CONCURRENCY=40`。`ICP_PROXY_CONCURRENCY_PER_NODE` 才是每入口本地槽位。调并发时优先增加**独立出口**，不要把同一出口拆成多个“节点”，也不要指望调大 `ICP_PROXY_CONCURRENCY_PER_NODE` 突破 5 页 / 8 秒。
 
@@ -261,7 +273,7 @@ ICP 按 `proxy:节点UUID` 分别保持 5 页 / 8 秒、完成后至少 0.4 秒�
 
 `ICP_PROXY_CONCURRENCY_PER_NODE` 保持默认 1。多个入口可以并发，同入口增加本地槽位不会增加数据库额度：YMICP 的 `claim_icp_budget` 对每个 `proxy:<节点UUID>` 只发一个页面租约，第二条车道只能排队；而且同一出口的多条会话会各自过期（验证码认证 20 秒 / 5 次），反而增加冷启动。要提速只能增加**独立出口**。独立出口由用户确认；同出口只启用一个入口。所有副本共用数据库，企业来源不再被全局任务锁串行化。
 
-即使把 `ICP_PROXY_CONCURRENCY_PER_NODE` 调到 2，后端调度器的 `used`、`cooldown_until`、`disabled` 仍按出口 URL 去重，PostgreSQL 也按同一出口 5 页 / 8 秒放行。该行为由 `backend/tests/test_icp_proxy_throttle.py::test_two_lanes_per_egress_share_one_burst_window`（同一出口第 6 页必须等到第 1 页后 8 秒）和 `test_lane_expansion_does_not_multiply_egress_budgets`（预算数组只按出口数展开）锁定。
+即使把 `ICP_PROXY_CONCURRENCY_PER_NODE` 调到 2，后端调度器的 `used`、`cooldown_until`、`health`、`disabled` 仍按出口 URL 去重，PostgreSQL 也按同一出口 5 页 / 8 秒放行。该行为由 `backend/tests/test_icp_proxy_throttle.py::test_two_lanes_per_egress_share_one_burst_window`（同一出口第 6 页必须等到第 1 页后 8 秒）和 `test_lane_expansion_does_not_multiply_egress_budgets`（预算数组只按出口数展开）锁定。
 
 预热是流水线：`_warmup_ready_proxies` 每热完一条车道就调用 `activate_lane`，查询 worker 立即领取；全部预热结束（含失败）后还会统一激活一次，不会因为某个入口预热异常把企业队列卡死。回归测试见 `test_miit.py::test_queries_start_before_every_proxy_finishes_warmup` 与 `test_warmup_activates_lane_when_upstream_fails`。失败主体补查由 `ICP_COMPANY_RETRY_ROUNDS` 控制，测试见 `test_second_round_recovers_a_failed_company` / `test_second_round_exhaustion_marks_the_final_failure`。
 
