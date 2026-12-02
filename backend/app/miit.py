@@ -69,6 +69,10 @@ ICP_PROXY_TIMEOUT_RETRIES = 2
 # change. Old cache rows remain available for audit but can no longer suppress
 # a live query after the algorithm changes.
 ICP_CACHE_VERSION = "miit-web-page26-record-key-v1"
+# Soft-fail entry warmup before live queries; respects YMICP SharedIcpLimiter.
+ICP_WARMUP_ENABLED = True
+ICP_WARMUP_CONCURRENCY = 2
+ICP_WARMUP_TIMEOUT_SECONDS = 60.0
 
 class IcpPageError(RuntimeError):
     """An ICP page request failed."""
@@ -284,6 +288,92 @@ def _http_error(response: httpx.Response) -> IcpPageError:
     return IcpPageError(f"HTTP {status}")
 
 
+def _proxy_session_key(route_proxy: str, generation: int = 0) -> str:
+    route_key = hashlib.sha256(route_proxy.encode()).hexdigest()[:24]
+    return f"pool_{route_key}_{int(generation)}"
+
+
+async def _warmup_ready_proxies(
+    client: httpx.AsyncClient,
+    route_proxies: list[str],
+    *,
+    run_id: UUID | None = None,
+) -> dict[str, Any]:
+    """Best-effort JSL/captcha warmup for ready proxies into YMICP session pool."""
+    unique_proxies = list(dict.fromkeys(proxy for proxy in route_proxies if proxy))
+    summary: dict[str, Any] = {
+        "requested": len(unique_proxies),
+        "warmed": 0,
+        "reused": 0,
+        "failed": 0,
+        "skipped": 0,
+    }
+    if not ICP_WARMUP_ENABLED or not unique_proxies:
+        summary["skipped"] = len(unique_proxies)
+        return summary
+
+    semaphore = asyncio.Semaphore(max(1, ICP_WARMUP_CONCURRENCY))
+
+    async def warm_one(proxy: str) -> None:
+        session_key = _proxy_session_key(proxy, 0)
+        async with semaphore:
+            started = asyncio.get_running_loop().time()
+            try:
+                async with asyncio.timeout(ICP_WARMUP_TIMEOUT_SECONDS):
+                    response = await client.post(
+                        "/internal/warmup",
+                        json={"proxy_url": proxy, "session_key": session_key},
+                        headers={
+                            "X-Workbench-Proxy-Token": settings.icp_proxy_control_token,
+                            "X-Workbench-Proxy-Url": proxy,
+                        },
+                        timeout=ICP_WARMUP_TIMEOUT_SECONDS,
+                    )
+                data = response.json() if response.content else {}
+                elapsed = round(asyncio.get_running_loop().time() - started, 3)
+                if response.status_code >= 400 or not isinstance(data, dict) or data.get("code") not in (0, 200):
+                    summary["failed"] += 1
+                    log.info("icp_warmup_entry=%s", json.dumps({
+                        "run_id": str(run_id) if run_id else None,
+                        "ok": False,
+                        "elapsed_seconds": elapsed,
+                        "code": data.get("code") if isinstance(data, dict) else response.status_code,
+                        "message": redact_proxy_error(
+                            ValueError(str((data or {}).get("message") or (data or {}).get("msg") or response.status_code))
+                        ),
+                        "diagnostics": data.get("diagnostics") if isinstance(data, dict) else None,
+                    }, ensure_ascii=False))
+                    return
+                if data.get("reused"):
+                    summary["reused"] += 1
+                else:
+                    summary["warmed"] += 1
+                log.info("icp_warmup_entry=%s", json.dumps({
+                    "run_id": str(run_id) if run_id else None,
+                    "ok": True,
+                    "reused": bool(data.get("reused")),
+                    "elapsed_seconds": elapsed,
+                    "session_key": session_key,
+                    "auth_remaining_seconds": data.get("remaining_seconds"),
+                    "auth_uses": data.get("uses"),
+                    "diagnostics": data.get("diagnostics"),
+                }, ensure_ascii=False))
+            except Exception as exc:  # noqa: BLE001 - warmup must not block ICP
+                summary["failed"] += 1
+                log.info("icp_warmup_entry=%s", json.dumps({
+                    "run_id": str(run_id) if run_id else None,
+                    "ok": False,
+                    "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 3),
+                    "message": redact_proxy_error(exc) or type(exc).__name__,
+                }, ensure_ascii=False))
+
+    await asyncio.gather(*(warm_one(proxy) for proxy in unique_proxies))
+    log.info("icp_warmup_summary=%s", json.dumps({
+        "run_id": str(run_id) if run_id else None, **summary,
+    }, ensure_ascii=False))
+    return summary
+
+
 async def _fetch_page(
     client: httpx.AsyncClient,
     keyword: str,
@@ -304,6 +394,7 @@ async def _fetch_page(
         write=timeout_seconds,
         pool=timeout_seconds,
     )
+    fetch_started = asyncio.get_running_loop().time()
 
     try:
         async with asyncio.timeout(timeout_seconds):
@@ -355,7 +446,35 @@ async def _fetch_page(
                     raise ValueError("negative total")
             except (TypeError, ValueError) as exc:
                 raise IcpPageError("ICP JSON 总数字段无效") from exc
-            return {"rows": rows, "pages": pages, "total": total}
+            elapsed_seconds = round(asyncio.get_running_loop().time() - fetch_started, 3)
+            diagnostics = data.get("diagnostics") if isinstance(data.get("diagnostics"), dict) else {}
+            page_kind = diagnostics.get("page_kind")
+            if page_kind not in {"cold", "warm"}:
+                # Client-side fallback when YMICP omitted kind: warm pages are typically 3-4s.
+                page_kind = "cold" if elapsed_seconds >= 8.0 else "warm"
+            log.info("icp_page_fetch=%s", json.dumps({
+                "company": keyword,
+                "page": page,
+                "page_kind": page_kind,
+                "elapsed_seconds": elapsed_seconds,
+                "timeout_seconds": timeout_seconds,
+                "session_key": session_key or None,
+                "auth_age_seconds": diagnostics.get("auth_age_seconds"),
+                "auth_remaining_seconds": diagnostics.get("auth_remaining_seconds"),
+                "auth_uses": diagnostics.get("auth_uses"),
+                "auth_renewed": diagnostics.get("auth_renewed"),
+                "timings_ms": diagnostics.get("timings_ms"),
+            }, ensure_ascii=False))
+            return {
+                "rows": rows,
+                "pages": pages,
+                "total": total,
+                "diagnostics": {
+                    **diagnostics,
+                    "page_kind": page_kind,
+                    "elapsed_seconds": elapsed_seconds,
+                },
+            }
     except IcpPageError:
         raise
     except httpx.TimeoutException as exc:
@@ -796,8 +915,9 @@ async def _collect_icp_from_queue(
                                 fetch_options["route_proxy"] = request_route_proxy
                                 if request_generation is not None:
                                     # Reuse authentication and TCP connections on the same fixed proxy lane.
-                                    route_key = hashlib.sha256(request_route_proxy.encode()).hexdigest()[:24]
-                                    fetch_options["session_key"] = f"pool_{route_key}_{request_generation}"
+                                    fetch_options["session_key"] = _proxy_session_key(
+                                        request_route_proxy, request_generation
+                                    )
                             attempted_pages += 1
                             loop = asyncio.get_running_loop()
                             remaining_cooldown = _icp_cooldowns.get(loop, 0.0) - loop.time()
@@ -1005,8 +1125,18 @@ async def _collect_icp_from_queue(
             elapsed_seconds: dict[str, float] = {}
             live_names: list[str] = []
             seen_names: set[str] = set()
+            warmup_done = False
 
             queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+            async def ensure_warmup() -> None:
+                nonlocal warmup_done
+                if warmup_done:
+                    return
+                warmup_done = True
+                # Prefill JSL/captcha for generation-0 sessions so first live pages
+                # stay warm. Failures are logged only; queries still proceed.
+                await _warmup_ready_proxies(client, route_proxies, run_id=run_id)
 
             async def worker() -> None:
                 while True:
@@ -1067,6 +1197,8 @@ async def _collect_icp_from_queue(
                         await register(run_id, batch)
                     cache_hits, misses = ([], batch) if force_live else await _restore_icp_cache(repo, run_id, batch)
                     await _record_icp_cache_stats(repo, run_id, len(cache_hits), len(misses))
+                    if misses:
+                        await ensure_warmup()
                     for name in misses:
                         live_names.append(name)
                         attempt_counts.setdefault(name, 0)

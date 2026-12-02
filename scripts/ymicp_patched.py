@@ -108,6 +108,57 @@ def _proxy_with_lane(proxy, session_key=""):
     return proxy
 
 
+# Captcha auth is ~20s / 5 uses. Renew before the hard floor so the next page
+# stays warm, but keep the existing 5s send reserve and global auth pacing so
+# Cyberspace / WAF hits are not stacked by overlapping cold handshakes.
+AUTH_CAPTCHA_TTL_SECONDS = 20.0
+AUTH_MAX_USES = 5
+AUTH_SEND_RESERVE_SECONDS = 5.0
+AUTH_RENEW_LEAD_SECONDS = 8.0
+AUTH_RENEW_USE_THRESHOLD = 4
+
+
+def _auth_reusable(auth, now=None, *, mode=None):
+    """Return True when cached auth can still serve a query without renewing."""
+    if not auth:
+        return False
+    if mode is not None and auth.get("mode") != mode:
+        return False
+    now = time.time() if now is None else now
+    if auth.get("expires_at", 0) <= now + AUTH_SEND_RESERVE_SECONDS:
+        return False
+    if auth.get("uses", 0) >= AUTH_MAX_USES:
+        return False
+    return True
+
+
+def _auth_should_renew(auth, now=None, *, mode=None):
+    """Renew before hard expiry / use limit while the lane is still warm."""
+    if not _auth_reusable(auth, now, mode=mode):
+        return True
+    now = time.time() if now is None else now
+    if auth.get("expires_at", 0) <= now + AUTH_RENEW_LEAD_SECONDS:
+        return True
+    if auth.get("uses", 0) >= AUTH_RENEW_USE_THRESHOLD:
+        return True
+    return False
+
+
+def _auth_diagnostics(auth, *, page_kind, renewed, timings_ms=None):
+    now = time.time()
+    payload = {
+        "mode": auth.get("mode"),
+        "age_seconds": round(now - auth.get("created_at", now), 3),
+        "remaining_seconds": round(auth.get("expires_at", 0) - now, 3),
+        "uses": auth.get("uses", 0),
+        "page_kind": page_kind,
+        "renewed": bool(renewed),
+    }
+    if timings_ms:
+        payload["timings_ms"] = timings_ms
+    return payload
+
+
 def _guard_proxy_session(session, socks=False):
     original_request = session._request
 
@@ -689,6 +740,140 @@ class beian:
         if delay:
             await asyncio.sleep(delay)
 
+    async def _solve_captcha_auth(self, proxy, session_key, session):
+        """Solve captcha into the page session. Caller holds the session lock."""
+        cache_key = session_key or proxy or "direct"
+        if self.check_img_cache.get(cache_key):
+            self.check_img_cache.pop(cache_key, None)
+        await self._pace_auth_start()
+        auth_started = time.time()
+        success, p_uuid, token, sign, auth_header = await self.check_img(proxy, session_key, session)
+        if not success:
+            return False, p_uuid, None, round((time.time() - auth_started) * 1000, 3)
+        created = self.check_img_cache.get(cache_key, {}).get("time", time.time())
+        auth = {
+            "mode": "captcha",
+            "uuid": p_uuid,
+            "token": token,
+            "sign": sign,
+            "base_header": auth_header.copy(),
+            # A reusable TCP session must not extend the existing 20s captcha cache.
+            "expires_at": created + AUTH_CAPTCHA_TTL_SECONDS,
+            "created_at": created,
+            "uses": 0,
+        }
+        return True, None, auth, round((time.time() - auth_started) * 1000, 3)
+
+    async def _solve_token_auth(self, proxy, session_key, session):
+        cache_key = session_key or proxy or "direct"
+        await self._pace_auth_start()
+        auth_started = time.time()
+        success, token, auth_header = await self.get_token(proxy, session_key, session)
+        if not success:
+            return False, token, None, round((time.time() - auth_started) * 1000, 3)
+        auth = {
+            "mode": "token",
+            "token": token,
+            "sign": self.sign,
+            "base_header": auth_header.copy(),
+            "expires_at": self._token_cache.get(cache_key, (None, 0))[1] / 1000,
+            "created_at": time.time(),
+            "uses": 0,
+        }
+        return True, None, auth, round((time.time() - auth_started) * 1000, 3)
+
+    def _peek_warm_auth(self, session_key, proxy=""):
+        """Return reusable session auth without claiming upstream budget."""
+        if not session_key:
+            return None
+        state = self._page_sessions.get(session_key)
+        if state is None or state.get("proxy") != _proxy_with_lane(proxy, session_key):
+            return None
+        auth = state.get("auth")
+        use_captcha = getattr(getattr(config, "captcha", object()), "enable", False)
+        mode = "captcha" if use_captcha else "token"
+        if _auth_should_renew(auth, time.time(), mode=mode):
+            return None
+        return auth
+
+    async def warmup_session(self, proxy="", session_key=""):
+        """Pre-solve JSL + captcha into the page session pool for a ready proxy."""
+        if not session_key:
+            return {"code": 101, "message": "预热需要分页会话标识"}
+        started = time.time()
+        proxy = _proxy_with_lane(proxy, session_key)
+        use_captcha = getattr(getattr(config, "captcha", object()), "enable", False)
+        mode = "captcha" if use_captcha else "token"
+
+        now = time.time()
+        existing = self._peek_warm_auth(session_key, proxy)
+        if existing is not None:
+            diag = _auth_diagnostics(existing, page_kind="warm", renewed=False, timings_ms={"total_ms": 0.0})
+            return {
+                "code": 200,
+                "warmed": True,
+                "reused": True,
+                "session_key": session_key,
+                "expires_at": existing.get("expires_at"),
+                "remaining_seconds": diag["remaining_seconds"],
+                "uses": existing.get("uses", 0),
+                "auth_mode": existing.get("mode"),
+                "elapsed_seconds": 0.0,
+                "_workbench_auth": diag,
+            }
+
+        state = await self._get_page_session(session_key, proxy)
+        try:
+            async with state["lock"]:
+                # Another warmup/query may have filled auth while we waited.
+                cached = state.get("auth")
+                now = time.time()
+                if not _auth_should_renew(cached, now, mode=mode):
+                    auth = cached
+                    renewed = False
+                    auth_ms = 0.0
+                else:
+                    if use_captcha:
+                        success, err, auth, auth_ms = await self._solve_captcha_auth(
+                            proxy, session_key, state["session"]
+                        )
+                    else:
+                        success, err, auth, auth_ms = await self._solve_token_auth(
+                            proxy, session_key, state["session"]
+                        )
+                    if not success:
+                        return {"code": 500, "message": err or "预热认证失败"}
+                    state["auth"] = auth
+                    renewed = True
+                state["last_used"] = time.monotonic()
+        except Exception:
+            await self._close_page_session(session_key, state)
+            raise
+
+        elapsed = round(time.time() - started, 3)
+        diag = _auth_diagnostics(
+            auth,
+            page_kind="cold" if renewed else "warm",
+            renewed=renewed,
+            timings_ms={"auth_ms": auth_ms, "total_ms": round(elapsed * 1000, 3)},
+        )
+        logger.info("icp_warmup_result=%s", ujson.dumps({
+            "session_key": session_key, "reused": not renewed,
+            "elapsed_seconds": elapsed, "auth": diag,
+        }, ensure_ascii=False))
+        return {
+            "code": 200,
+            "warmed": True,
+            "reused": not renewed,
+            "session_key": session_key,
+            "expires_at": auth.get("expires_at"),
+            "remaining_seconds": diag["remaining_seconds"],
+            "uses": auth.get("uses", 0),
+            "auth_mode": auth.get("mode"),
+            "elapsed_seconds": elapsed,
+            "_workbench_auth": diag,
+        }
+
     async def getbeian(self, name, sp, pageNum, pageSize, proxy="", session_key=""):
         info = ujson.loads(self.typj.get(sp))
         info["pageNum"] = pageNum
@@ -697,35 +882,26 @@ class beian:
         use_captcha = getattr(getattr(config, 'captcha', object()), 'enable', False)
         proxy = _proxy_with_lane(proxy, session_key)
         state = await self._get_page_session(session_key, proxy) if session_key else None
+        page_meta = {"page_kind": "cold", "renewed": False, "timings_ms": {}}
 
         async def query_with_session(session, cached_auth=None):
+            auth_ms = 0.0
+            now = time.time()
             if use_captcha:
-                auth = cached_auth if (cached_auth and cached_auth.get("mode") == "captcha"
-                                       and cached_auth.get("expires_at", 0) > time.time() + 5
-                                       and cached_auth.get("uses", 0) < 5) else None
+                renew = _auth_should_renew(cached_auth, now, mode="captcha")
+                auth = None if renew else cached_auth
                 if auth is None:
-                    if cached_auth and cached_auth.get("uses", 0) >= 5:
-                        self.check_img_cache.pop(session_key or proxy or "direct", None)
-                    await self._pace_auth_start()
-                    success, p_uuid, token, sign, auth_header = await self.check_img(proxy, session_key, session)
+                    success, err, auth, auth_ms = await self._solve_captcha_auth(
+                        proxy, session_key, session
+                    )
                     if not success:
-                        logger.info(f"打码失败：{p_uuid}")
-                        return False, p_uuid, None
-                    auth = {
-                        "mode": "captcha",
-                        "uuid": p_uuid,
-                        "token": token,
-                        "sign": sign,
-                        "base_header": auth_header.copy(),
-                        # A reusable TCP session must not extend the existing 20s captcha cache.
-                        "expires_at": self.check_img_cache.get(
-                            session_key or proxy or "direct", {}
-                        ).get("time", time.time()) + 20,
-                        "created_at": self.check_img_cache.get(
-                            session_key or proxy or "direct", {}
-                        ).get("time", time.time()),
-                        "uses": 0,
-                    }
+                        logger.info(f"打码失败：{err}")
+                        return False, err, None
+                    page_meta["page_kind"] = "cold"
+                    page_meta["renewed"] = bool(cached_auth)
+                else:
+                    page_meta["page_kind"] = "warm"
+                    page_meta["renewed"] = False
                 p_uuid = auth["uuid"]
                 token = auth["token"]
                 sign = auth["sign"]
@@ -738,46 +914,53 @@ class beian:
                     "sign": sign,
                 })
                 auth["uses"] = auth.get("uses", 0) + 1
+                query_started = time.time()
                 async with session.post(
                     self.queryByCondition,
                     data=body,
                     headers=base_header,
                     proxy=proxy if proxy else None,
                 ) as req:
-                    return True, await req.text(), auth
+                    text = await req.text()
+                page_meta["timings_ms"] = {
+                    "auth_ms": auth_ms,
+                    "query_ms": round((time.time() - query_started) * 1000, 3),
+                }
+                return True, text, auth
 
-            auth = cached_auth if (cached_auth and cached_auth.get("mode") == "token"
-                                   and cached_auth.get("expires_at", 0) > time.time() + 5) else None
+            renew = _auth_should_renew(cached_auth, now, mode="token")
+            auth = None if renew else cached_auth
             if auth is None:
-                await self._pace_auth_start()
-                success, token, auth_header = await self.get_token(proxy, session_key, session)
+                success, err, auth, auth_ms = await self._solve_token_auth(
+                    proxy, session_key, session
+                )
                 if not success:
                     logger.info("获取 token 失败")
-                    return False, token, None
-                auth = {
-                    "mode": "token",
-                    "token": token,
-                    "sign": self.sign,
-                    "base_header": auth_header.copy(),
-                    "expires_at": self._token_cache.get(
-                        session_key or proxy or "direct", (None, 0)
-                    )[1] / 1000,
-                    "created_at": time.time(),
-                    "uses": 0,
-                }
+                    return False, err, None
+                page_meta["page_kind"] = "cold"
+                page_meta["renewed"] = bool(cached_auth)
+            else:
+                page_meta["page_kind"] = "warm"
+                page_meta["renewed"] = False
             p_uuid = ""
             token = auth["token"]
             sign = auth["sign"]
             base_header = auth["base_header"].copy()
             base_header.update({"token": token, "sign": sign})
             auth["uses"] = auth.get("uses", 0) + 1
+            query_started = time.time()
             async with session.post(
                 f"{self.queryByCondition}/",
                 json=info,
                 headers=base_header,
                 proxy=proxy if proxy else None,
             ) as req:
-                return True, await req.text(), auth
+                text = await req.text()
+            page_meta["timings_ms"] = {
+                "auth_ms": auth_ms,
+                "query_ms": round((time.time() - query_started) * 1000, 3),
+            }
+            return True, text, auth
 
         try:
             if state is not None:
@@ -819,12 +1002,16 @@ class beian:
                 return False, "当前访问已被创宇盾拦截"
 
             result = ujson.loads(res)
-            result["_workbench_auth"] = {
-                "mode": auth.get("mode"),
-                "age_seconds": round(time.time() - auth.get("created_at", time.time()), 3),
-                "remaining_seconds": round(auth.get("expires_at", 0) - time.time(), 3),
-                "uses": auth.get("uses", 0),
-            }
+            timings = dict(page_meta.get("timings_ms") or {})
+            timings.setdefault("total_ms", round(
+                (timings.get("auth_ms") or 0) + (timings.get("query_ms") or 0), 3
+            ))
+            result["_workbench_auth"] = _auth_diagnostics(
+                auth,
+                page_kind=page_meta["page_kind"],
+                renewed=page_meta["renewed"],
+                timings_ms=timings,
+            )
         except asyncio.CancelledError:
             # Outer HTTP timeout should not destroy a still-warming lane.
             raise

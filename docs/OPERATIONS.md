@@ -63,7 +63,14 @@ ORDER BY budget_key;
 
 迁移 040 撤销 039 的统一 3 秒完成间距及默认统一平滑，恢复健康入口的 5 次 / 8 秒滚动窗口和 0.4 秒完成间隔；不清空请求历史、租约或冷却。冷却恢复最多 2 轮；查看 `icp_task_pause` 的次数与恢复标记。验证码认证最多复用 5 次；刷新认证不重置页面或 HTTP 历史。
 
-迁移 038 将限流补到每次上游 HTTP，包含认证与 JS 验证。定位 429 查看 `icp_rate_limit_detail` 的原始脱敏业务消息，以及 `icp_page_result` 的认证年龄和 `icp_http_request` 的实际请求时间；日志不记录认证 Cookie、token 或代理密码。全量复测前确认共享冷却为零，运行中持续保存日志，完成后再重建 worker，避免丢失诊断。
+迁移 038 将限流补到每次上游 HTTP，包含认证与 JS 验证。定位 429 查看 `icp_rate_limit_detail` 的原始脱敏业务消息，以及 `icp_page_result` / `icp_page_fetch` 的 `page_kind`（cold/warm）、认证年龄、uses、续期标记和 `icp_http_request` 的实际请求时间；入口预热看 `icp_warmup_summary` / `icp_warmup_entry`。日志不记录认证 Cookie、token 或代理密码。全量复测前确认共享冷却为零，运行中持续保存日志，完成后再重建 worker，避免丢失诊断。
+
+### 验证冷页 / 热页耗时（短期预热与续期）
+
+1. 重建并重启 `ymicp`、`api`、`worker`，确认三者共用同一 `DATABASE_URL` 与 `ICP_PROXY_CONTROL_TOKEN`。
+2. 清空目标企业的完整缓存后发起一次授权范围内的小批量实时查询。
+3. 在 ymicp / worker 日志中对比：预热后首查或同会话续页应为 `page_kind=warm` 且耗时接近热页量级；冷握手（未预热或认证刚过期）为 `page_kind=cold`，可接近冷页超时上限。
+4. 确认预热与续期请求出现在同一入口的 `icp_http_request` / 预算历史中，且未绕过共享限流；上游业务 429 时不要把较短 partial 耗时当作吞吐提升。
 
 当前预算行为 `proxy:节点UUID`，global 保存 429 冷却，历史 IP 行不再领取。迁移 035 / 036 / 037 / 038 / 039 / 040 / 041 / 042 必须在新代码前应用；不删除、清零预算来规避限速。
 

@@ -181,7 +181,11 @@ async def test_fresh_complete_cache_skips_live_request(monkeypatch):
     async def should_not_fetch(*_args, **_kwargs):
         raise AssertionError("完整缓存命中后不应请求 ICP 接口")
 
+    async def should_not_warmup(*_args, **_kwargs):
+        raise AssertionError("完整缓存命中后不应预热 ICP 入口")
+
     monkeypatch.setattr(miit, "_fetch_page", should_not_fetch)
+    monkeypatch.setattr(miit, "_warmup_ready_proxies", should_not_warmup)
     errors = await miit._collect_icp(repo, run_id, [" 示例公司 "])
 
     assert errors == []
@@ -189,6 +193,60 @@ async def test_fresh_complete_cache_skips_live_request(monkeypatch):
     assert len(repo.results) == 1
     assert repo.results[0][2]["domain"] == "example.com"
     assert repo.cache_writes == []
+
+
+@pytest.mark.asyncio
+async def test_live_icp_warms_ready_proxies_before_queries(monkeypatch):
+    warmups = []
+
+    async def warmup(client, proxies, *, run_id=None):
+        warmups.append((list(proxies), run_id))
+        return {"requested": len(proxies), "warmed": len(proxies), "reused": 0, "failed": 0, "skipped": 0}
+
+    async def fetch(*_args, **_kwargs):
+        return {"rows": [], "pages": 1, "total": 0}
+
+    monkeypatch.setattr(miit, "_warmup_ready_proxies", warmup)
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    run_id = uuid4()
+    errors = await miit._collect_icp(CacheRepo(), run_id, ["示例公司"])
+    assert errors == []
+    assert len(warmups) == 1
+    assert warmups[0][1] == run_id
+    assert warmups[0][0]
+
+
+@pytest.mark.asyncio
+async def test_fetch_page_surfaces_cold_warm_diagnostics(caplog):
+    class Client:
+        async def get(self, *_args, **_kwargs):
+            import httpx
+            return httpx.Response(200, json={
+                "code": 200,
+                "params": {"list": [], "pages": 1, "total": 0},
+                "diagnostics": {
+                    "page_kind": "warm",
+                    "auth_age_seconds": 1.5,
+                    "auth_remaining_seconds": 18.2,
+                    "auth_uses": 2,
+                    "auth_renewed": False,
+                    "timings_ms": {"auth_ms": 0, "query_ms": 900, "total_ms": 900},
+                },
+            })
+
+    with caplog.at_level("INFO"):
+        result = await miit._fetch_page(Client(), "示例公司", 1, session_key="pool_x_0")
+    assert result["diagnostics"]["page_kind"] == "warm"
+    assert result["diagnostics"]["auth_uses"] == 2
+    payload = next(
+        record.message.split("=", 1)[1]
+        for record in caplog.records
+        if record.message.startswith("icp_page_fetch=")
+    )
+    import json
+    body = json.loads(payload)
+    assert body["page_kind"] == "warm" and body["auth_uses"] == 2
 
 
 def test_cache_requires_exact_complete_deduplicated_snapshot():
