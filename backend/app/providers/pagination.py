@@ -78,6 +78,9 @@ async def all_pages(
     errors: dict[int, str] = {}
     inconsistent = False
     rate_limited = False
+    # A non-retryable block (banned exit, WAF, login wall) must stop the rest
+    # of the scheduled windows instead of hammering the same blocked source.
+    blocked: str | None = None
 
     def merge(page: int, chunk: list[Any]) -> int:
         before = len(rows)
@@ -102,7 +105,7 @@ async def all_pages(
         raise AssertionError("unreachable")
 
     async def read(numbers: list[int]) -> None:
-        nonlocal expected, inconsistent, rate_limited
+        nonlocal expected, inconsistent, rate_limited, blocked
         # Allocate only one window, even for a source reporting millions of rows.
         tasks = [asyncio.create_task(load(page)) for page in numbers]
         try:
@@ -115,7 +118,10 @@ async def all_pages(
         for page, chunk, total, error in results:
             if error:
                 errors[page] = str(error)
-                rate_limited = rate_limited or not error.retryable
+                if isinstance(error, ProviderRateLimited):
+                    rate_limited = True
+                elif not error.retryable:
+                    blocked = blocked or str(error)
                 continue
             errors.pop(page, None)
             pages[page] = chunk
@@ -145,6 +151,8 @@ async def all_pages(
             await read(numbers)
             if rate_limited:
                 fail("来源限流冷却，未读取的分页需要稍后重查")
+            if blocked:
+                fail(f"来源拒绝继续读取（{blocked}），剩余分页需要换出口或换时间重查")
             page = numbers[-1] + 1
         # A changing total must never be disguised by slicing the accumulated rows.
         if inconsistent:
@@ -155,7 +163,7 @@ async def all_pages(
             # One bounded recovery pass merges overlapping page snapshots.
             for start in range(1, page, width):
                 await read(list(range(start, min(page, start + width))))
-                if rate_limited:
+                if rate_limited or blocked:
                     break
             if inconsistent or errors or len(rows) != expected:
                 fail("分页重叠、缺页或总数变化，补全后仍未对齐")
@@ -164,8 +172,15 @@ async def all_pages(
         return list(rows.values())
 
     # With no authoritative total, only a terminal short/empty page can end
-    # traversal; a repeated full page is an anomaly, never a success signal.
-    while len(pages[page - 1]) >= page_size:
+    # traversal. Judge "short" by the page width the source actually served,
+    # never by the requested page_size: a source that caps pages below our
+    # request would otherwise look complete after page 1 and truncate silently.
+    # A repeated full page is an anomaly, never a success signal.
+    def served_width() -> int:
+        widths = [len(chunk) for chunk in pages.values()]
+        return min(page_size, max(widths)) if widths else page_size
+
+    while pages[page - 1] and len(pages[page - 1]) >= served_width():
         if max_pages is not None and page > max_pages:
             fail(f"超过显式页数限制 {max_pages}")
         before = len(rows)

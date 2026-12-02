@@ -145,6 +145,8 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `ICP_WARMUP_TIMEOUT_SECONDS` | 60（5～300） | 后端等待预热的截止时间 |
 | `WORKER_CONCURRENCY` | 2 | worker 任务协程数 |
 | `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 20 / 4 | 企业数据源请求 / 分页并发，不是 ICP 预算 |
+| `TIANYANCHA_MAX_PAGES` | 50（1～500） | 单次投资穿透的绝对分页上限；到顶按“结果不完整”报错，不静默截断 |
+| `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；按 50 次预留余量，超预算主动等待 |
 | 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 enabled 且 ready 的行数；每个独立出口增加容量 |
 
 `ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 是 API / worker 进程内的 lane 节流，不是数据库预算。把间隔或冷却调得比默认更小会更快发请求，但 PostgreSQL 仍按每入口 5 页 / 8 秒和完成后 0.4 秒放行，所以通常不会真正提速，反而更快撞协议层 429 / 创宇盾；调大则更保守。共享预算本身（`backend/app/icp_budget.py` + 迁移 034～041）不是环境变量：每入口 5 页 / 8 秒、完成后至少 0.4 秒、单入口一个页面租约、全局最多 40 在途、租约 120 秒且每 20 秒续租，429 按 8 / 16 / 24 秒递增冷却。改这些会同时影响 API、worker、YMICP 和所有副本，属于业务/迁移变更，需单独评审。

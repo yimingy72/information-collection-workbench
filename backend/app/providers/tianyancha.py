@@ -3,18 +3,29 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 
 
 from app.providers.pagination import ProviderError, ProviderRateLimited, all_pages, bounded_request, reported_total
+from app.settings import settings
 
 SEARCH_URL = "/cloud-tempest/web/searchCompanyV4"
 INVEST_URL = "/cloud-company-background/company/investListV2"
 PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
+
+# The investment endpoint allows 60 responses per minute per exit IP. Measure
+# with a sliding window: a fixed per-minute bucket lets a burst straddle the
+# boundary and still hit 302004.
+INVEST_WINDOW_SECONDS = 60.0
+# Measured self-healing bound after the investment login wall (34 s still
+# blocked, 51 s clean). Never probe an exit inside this window.
+INVEST_QUOTA_RECOVERY_SECONDS = 51.0
+# A banned (419) or WAF-marked (418) exit is skipped for this long.
+EGRESS_BLOCK_COOLDOWN_SECONDS = 60.0
 
 
 def clean_text(value: str) -> str:
@@ -47,6 +58,40 @@ class Shareholder:
     payload: dict[str, Any]
 
 
+class TianyanchaLoginRequired(ProviderError):
+    """Login wall (state=mustlogin / errorCode=302004).
+
+    Retrying or changing egress cannot help, so this must never enter the
+    generic retry loop.
+    """
+
+    retryable = False
+
+    def __init__(self, message: str, *, error_code: str = "") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class EgressBanned(ProviderError):
+    """HTTP 419 bannedLocation: this exit IP is outside the allowed region."""
+
+    retryable = False
+
+    def __init__(self, message: str, *, route: str = "") -> None:
+        super().__init__(message)
+        self.route = route
+
+
+class WafBlocked(ProviderError):
+    """HTTP 418 WAF interception page: the request tripped the edge filter."""
+
+    retryable = False
+
+    def __init__(self, message: str, *, route: str = "") -> None:
+        super().__init__(message)
+        self.route = route
+
+
 def _provider_message(data: dict[str, Any] | None, fallback: str = "provider error") -> str:
     if not isinstance(data, dict):
         return fallback
@@ -55,7 +100,151 @@ def _provider_message(data: dict[str, Any] | None, fallback: str = "provider err
 
 def _is_login_required(message: str) -> bool:
     text = message.casefold()
-    return any(token in text for token in ("请登录", "mustlogin", "需要登陆", "需要登录"))
+    return any(
+        token in text
+        for token in ("请登录", "登录后", "未登录", "mustlogin", "需要登陆", "需要登录")
+    )
+
+
+def _response_detail(response: httpx.Response, limit: int = 200) -> str:
+    """Keep the original provider wording for diagnosis, including 419/418."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        parts = [
+            f"{key}={data[key]}"
+            for key in ("state", "errorCode", "special", "message")
+            if data.get(key) not in (None, "")
+        ]
+        if parts:
+            return "，".join(parts)
+    snippet = re.sub(r"\s+", " ", response.text or "")[:limit]
+    return snippet or "无响应正文"
+
+
+# A banned exit is shared by every provider instance in this process.
+_EGRESS_COOLDOWNS: dict[str, float] = {}
+
+
+def reset_egress_cooldowns() -> None:
+    _EGRESS_COOLDOWNS.clear()
+
+
+def cooldown_egress(route: str, seconds: float = EGRESS_BLOCK_COOLDOWN_SECONDS) -> None:
+    if seconds <= 0:
+        return
+    key = route or ""
+    _EGRESS_COOLDOWNS[key] = max(
+        _EGRESS_COOLDOWNS.get(key, 0.0), time.monotonic() + seconds
+    )
+
+
+def egress_cooldown_remaining(route: str) -> float:
+    return max(0.0, _EGRESS_COOLDOWNS.get(route or "", 0.0) - time.monotonic())
+
+
+# Process-local per-exit investment budget. It is intentionally not persisted:
+# a restart never grants a fresh minute window to a still-hot exit, because the
+# first request after a restart waits for the measured recovery window anyway.
+_invest_sent: dict[str, list[float]] = {}
+_invest_cooldown_until: dict[str, float] = {}
+_invest_clock: Callable[[], float] = time.monotonic
+_invest_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
+def reset_investment_budget() -> None:
+    _invest_sent.clear()
+    _invest_cooldown_until.clear()
+
+
+def investment_budget() -> int:
+    """Planned requests per minute per exit, always below the provider's 60."""
+    hard = int(settings.tianyancha_invest_max_per_minute)
+    planned = int(settings.tianyancha_invest_budget_per_minute)
+    return max(1, min(60, hard, planned))
+
+
+def _invest_key(route: str) -> str:
+    return f"invest:{route or 'direct'}"
+
+
+def investment_cooldown_remaining(route: str) -> float:
+    return max(0.0, _invest_cooldown_until.get(_invest_key(route), 0.0) - _invest_clock())
+
+
+def cool_down_investment_quota(
+    route: str, seconds: float = INVEST_QUOTA_RECOVERY_SECONDS
+) -> None:
+    key = _invest_key(route)
+    _invest_cooldown_until[key] = max(
+        _invest_cooldown_until.get(key, 0.0), _invest_clock() + max(0.0, seconds)
+    )
+
+
+async def reserve_investment_slot(route: str, *, limit: int | None = None) -> float:
+    """Wait for a free slot in the exit's 60 s window, then spend it.
+
+    Returns the seconds spent waiting, which makes the behavior observable in
+    tests and logs. Waiting happens before the request is sent, so the caller
+    never walks into a known 302004.
+    """
+    key = _invest_key(route)
+    budget = investment_budget() if limit is None else max(1, min(60, int(limit)))
+    waited = 0.0
+    while True:
+        cooldown = _invest_cooldown_until.get(key, 0.0) - _invest_clock()
+        if cooldown > 0:
+            await _invest_sleep(cooldown)
+            waited += cooldown
+            continue
+        # No await between the check and the append: asyncio runs this section
+        # atomically, so concurrent investment pages cannot overspend a slot.
+        now = _invest_clock()
+        stamps = [
+            stamp
+            for stamp in _invest_sent.get(key, [])
+            if now - stamp < INVEST_WINDOW_SECONDS
+        ]
+        if len(stamps) < budget:
+            stamps.append(now)
+            _invest_sent[key] = stamps
+            return waited
+        delay = max(0.05, INVEST_WINDOW_SECONDS - (now - stamps[0]))
+        await _invest_sleep(delay)
+        waited += delay
+
+
+def _login_required(data: dict[str, Any]) -> bool:
+    state = str(data.get("state") or "").casefold()
+    special = str(data.get("special") or "").casefold()
+    return (
+        state == "mustlogin"
+        or special == "mustlogin"
+        or _is_login_required(_provider_message(data, ""))
+    )
+
+
+def _validate_envelope(data: dict[str, Any]) -> None:
+    """Reject any response that is not a clean ok, including HTTP 200 blocks."""
+    raw_code = data.get("errorCode")
+    error_code = "" if raw_code in (None, "", 0, "0", False) else str(raw_code)
+    message = _provider_message(data, "provider error")
+    if error_code:
+        if error_code == "302004" or _login_required(data):
+            raise TianyanchaLoginRequired(
+                f"天眼查需要登录（errorCode={error_code}）：{message}",
+                error_code=error_code,
+            )
+        raise ProviderError(f"天眼查业务错误（errorCode={error_code}）：{message}")
+    state = data.get("state")
+    if state is not None and state not in ("", "ok"):
+        if _login_required(data):
+            raise TianyanchaLoginRequired(
+                f"天眼查需要登录（state={state}）：{message}"
+            )
+        raise ProviderError(f"天眼查返回异常状态（state={state}）：{message}")
 
 
 class AnonymousTianyancha:
@@ -111,6 +300,15 @@ class AnonymousTianyancha:
             headers=self._headers,
         )
 
+    def _next_route_index(self) -> int:
+        """Advance to the next exit, skipping any still inside a ban cooldown."""
+        count = len(self._proxy_routes)
+        for offset in range(1, count + 1):
+            index = (self._proxy_index + offset) % count
+            if egress_cooldown_remaining(self._proxy_routes[index]) <= 0:
+                return index
+        return (self._proxy_index + 1) % count
+
     async def _rotate_proxy(self) -> None:
         if not self._proxy_routes:
             return
@@ -122,7 +320,7 @@ class AnonymousTianyancha:
         async with self._client_lock:
             previous = self.client
             if len(self._proxy_routes) > 1:
-                self._proxy_index = (self._proxy_index + 1) % len(self._proxy_routes)
+                self._proxy_index = self._next_route_index()
             self.client = self._make_client()
             in_use = self._client_users.get(previous, 0) > 0
             if in_use:
@@ -141,13 +339,21 @@ class AnonymousTianyancha:
         """Open a fresh proxy tunnel before retrying only the failed company."""
         await self._rotate_proxy()
 
-    @bounded_request
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if path == INVEST_URL:
+            # Spend the per-exit minute budget before the HTTP call: a 302004
+            # must never be provoked on purpose.
+            await reserve_investment_slot(self.current_proxy)
+        return await self._send(method, path, **kwargs)
+
+    @bounded_request
+    async def _send(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         attempts = max(1, self.retries + 1)
         last_error: Exception | None = None
         for attempt in range(attempts):
+            client = self.client
+            route = self.current_proxy
             try:
-                client = self.client
                 self._client_users[client] = self._client_users.get(client, 0) + 1
                 try:
                     response = await client.request(method, path, **kwargs)
@@ -160,7 +366,17 @@ class AnonymousTianyancha:
                             await client.aclose()
                 if response.status_code == 429:
                     raise ProviderRateLimited("天眼查请求频率受限 (HTTP 429)", response.headers.get("retry-after", "60"))
-                if response.status_code in {403, 429, 433, 500, 501, 502, 503, 504, 521}:
+                if response.status_code == 419:
+                    raise EgressBanned(
+                        f"天眼查出口被地域封禁（HTTP 419）：{_response_detail(response)}",
+                        route=route,
+                    )
+                if response.status_code == 418:
+                    raise WafBlocked(
+                        f"天眼查 WAF 拦截（HTTP 418）：{_response_detail(response)}",
+                        route=route,
+                    )
+                if response.status_code in {403, 433, 500, 501, 502, 503, 504, 521}:
                     raise ProviderError(f"Tianyancha request rejected (HTTP {response.status_code})")
                 response.raise_for_status()
                 try:
@@ -169,23 +385,29 @@ class AnonymousTianyancha:
                     raise ProviderError("Tianyancha returned an invalid JSON response") from exc
                 if not isinstance(data, dict):
                     raise ProviderError("Tianyancha returned an invalid response")
-                if data.get("state") not in (None, "ok"):
-                    raise ProviderError(_provider_message(data))
+                _validate_envelope(data)
                 return data
+            except (EgressBanned, WafBlocked) as exc:
+                # Do not retry and do not pause: repeat the same request
+                # elsewhere right away, but remember the bad exit.
+                cooldown_egress(exc.route, EGRESS_BLOCK_COOLDOWN_SECONDS)
+                await self._rotate_proxy()
+                raise
+            except TianyanchaLoginRequired as exc:
+                if path == INVEST_URL and exc.error_code == "302004":
+                    # The minute quota is per exit: keep subsequent requests on
+                    # this exit away for the measured recovery window.
+                    cool_down_investment_quota(route)
+                # Retrying only burns quota; egress rotation does not help.
+                raise
+            except ProviderRateLimited:
+                raise
             except (httpx.HTTPError, ValueError, ProviderError) as exc:
-                if isinstance(exc, ProviderRateLimited):
-                    raise
                 last_error = exc if isinstance(exc, ProviderError) else ProviderError(str(exc))
                 if attempt >= attempts - 1:
                     break
-                # A business-level login wall can be intermittent and can be
-                # scoped to the current proxy tunnel. Rebuild the tunnel and
-                # immediately retry the exact same query. The configured proxy
-                # address may stay the same while its upstream exit changes.
-                login_wall = _is_login_required(str(exc))
                 await self._rotate_proxy()
-                if not login_wall:
-                    await asyncio.sleep(min(3.0, 0.25 * (2 ** min(attempt, 3))))
+                await asyncio.sleep(min(3.0, 0.25 * (2 ** min(attempt, 3))))
         detail = str(last_error or "unknown error")
         raise ProviderError(f"Tianyancha request failed after {attempts} attempts: {detail}") from last_error
 
@@ -202,16 +424,29 @@ class AnonymousTianyancha:
                 "word": keyword,
             },
         )
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            raise ProviderError(
+                "天眼查搜索响应缺少 data 对象"
+                f"（state={data.get('state')!r}，traceId={data.get('traceId')!r}），"
+                "不能当成没有匹配企业"
+            )
+        rows = payload.get("companyList")
+        if not isinstance(rows, list):
+            reason = payload.get("emptyResultInfo") or data.get("message") or "字段缺失"
+            raise ProviderError(
+                "天眼查搜索响应缺少 companyList 列表"
+                f"（state={data.get('state')!r}，{reason}），不能当成没有匹配企业"
+            )
         candidates = []
-        for item in data.get("data", {}).get("companyList", []):
+        for item in rows:
             if not isinstance(item, dict):
-                continue
+                raise ProviderError("天眼查搜索响应 companyList 中存在非对象条目")
             external_id = str(item.get("id") or item.get("graphId") or item.get("cid") or "")
             name = clean_text(str(item.get("name") or item.get("companyName") or ""))
             if external_id and name:
                 candidates.append(Company(external_id, name, item))
         if not candidates:
-            payload = data.get("data") if isinstance(data.get("data"), dict) else {}
             reason = payload.get("searchVersion") or data.get("message") or "no companyList"
             raise ProviderError(f"No Tianyancha company matched {keyword!r}: {reason}")
         normalized = normalize_name(keyword)
@@ -232,17 +467,37 @@ class AnonymousTianyancha:
                 "pageNum": str(page),
             },
         )
-        payload = data.get("data", {})
-        rows = payload.get("result", []) if isinstance(payload, dict) else []
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            raise ProviderError(
+                "天眼查投资响应缺少 data 对象，不能当成没有对外投资"
+            )
+        rows = payload.get("result")
+        if not isinstance(rows, list):
+            raise ProviderError(
+                "天眼查投资响应缺少 result 列表，不能当成没有对外投资"
+            )
         total = _first_int(payload, "itemTotal", "count", "total", "totalCount")
+        if total is not None:
+            if page == 1 and total > 0 and not rows:
+                raise ProviderError(
+                    f"天眼查投资响应自相矛盾：total={total} 但首页为空，结果不可信"
+                )
+            if page == 1 and total < len(rows):
+                raise ProviderError(
+                    f"天眼查投资响应自相矛盾：total={total} 少于首页条数 {len(rows)}"
+                )
         values = []
-        for row in rows if isinstance(rows, list) else []:
+        for row in rows:
             if not isinstance(row, dict):
-                continue
+                raise ProviderError("天眼查投资响应 result 中存在非对象条目")
             name = clean_text(str(row.get("name") or row.get("companyName") or ""))
             child_id = str(row.get("id") or row.get("graphId") or row.get("cid") or "")
-            if name and child_id:
-                values.append(Investment(name, child_id, _number(row.get("percent")), row))
+            if not name or not child_id:
+                raise ProviderError(
+                    f"天眼查投资响应条目缺少 id 或 name：{str(row)[:200]}"
+                )
+            values.append(Investment(name, child_id, _number(row.get("percent")), row))
         return values, total
 
     async def shareholders(self, external_id: str, page: int = 1) -> tuple[list[Shareholder], int | None]:
@@ -259,20 +514,31 @@ class AnonymousTianyancha:
                 "pageNum": str(page),
             },
         )
-        payload = data.get("data", {})
-        rows = payload.get("result", []) if isinstance(payload, dict) else []
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            raise ProviderError("天眼查股东响应缺少 data 对象，不能当成没有股东")
+        rows = payload.get("result")
+        if not isinstance(rows, list):
+            raise ProviderError("天眼查股东响应缺少 result 列表，不能当成没有股东")
         total = _first_int(payload, "itemTotal", "count", "total", "totalCount")
         values = []
-        for row in rows if isinstance(rows, list) else []:
+        for row in rows:
             if not isinstance(row, dict):
-                continue
+                raise ProviderError("天眼查股东响应 result 中存在非对象条目")
             name = clean_text(str(row.get("name") or row.get("holderName") or row.get("finalHolderName") or ""))
-            if name:
-                values.append(Shareholder(name, _number(row.get("finalBenefitShares") or row.get("percent")), row))
+            if not name:
+                raise ProviderError(
+                    f"天眼查股东响应条目缺少 name：{str(row)[:200]}"
+                )
+            values.append(Shareholder(name, _number(row.get("finalBenefitShares") or row.get("percent")), row))
         return values, total
 
     async def all_pages(self, fetch, page_size: int = 100, max_pages: int | None = None):
-        return await all_pages(fetch, label=self.label, page_size=page_size, max_pages=max_pages)
+        # Never crawl without an absolute page ceiling: a source that keeps
+        # answering "full page" forever must end as an explicitly incomplete
+        # result, not as an endless or silently truncated run.
+        limit = settings.tianyancha_max_pages if max_pages is None else max_pages
+        return await all_pages(fetch, label=self.label, page_size=page_size, max_pages=limit)
 
 
 

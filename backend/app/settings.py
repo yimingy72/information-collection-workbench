@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     worker_concurrency: int = 2
     provider_request_concurrency: int = Field(default=20, ge=1, le=64)
     provider_page_concurrency: int = Field(default=4, ge=1, le=8)
+    # Absolute page ceiling for one Tianyancha traversal; hitting it is
+    # reported as an explicitly incomplete result.
+    tianyancha_max_pages: int = Field(default=50, ge=1, le=500)
+    # Investment interface allows 60 responses/minute/exit IP. Keep a reserve.
+    tianyancha_invest_max_per_minute: int = Field(default=60, ge=1, le=60)
+    tianyancha_invest_budget_per_minute: int = Field(default=50, ge=1, le=60)
     subdomain_worker_concurrency: int = 2
     database_pool_min_size: int = 2
     database_pool_max_size: int = 20

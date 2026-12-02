@@ -217,6 +217,8 @@ npm run build
 | `POSTGRES_PASSWORD` | `workbench`，仅供本机 | Compose 数据库密码；首次服务器部署应生成随机值 |
 | `DATABASE_POOL_MIN_SIZE` / `DATABASE_POOL_MAX_SIZE` | 2 / 20 | 每进程数据库连接池 |
 | `TIANYANCHA_BASE_URL` | `https://capi.tianyancha.com` | 企业接口 |
+| `TIANYANCHA_MAX_PAGES` | 50（1～500） | 单次投资穿透的绝对分页上限；到顶按“结果不完整”报错，不静默截断 |
+| `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；实际按 50 次规划并主动等待，超预算不再硬打 |
 | `MIIT_API_URL` | Compose：`http://host.docker.internal:16181`；裸跑 API：`http://127.0.0.1:16181` | 内部 YMICP 地址；全容器回滚用 `http://ymicp:16181` |
 | `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | API / worker 与 YMICP 的内部令牌，三者须一致 |
 | `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | API / worker 每个代理的本地调度槽位；同入口仍共享一份数据库预算，调大不增加额度 |

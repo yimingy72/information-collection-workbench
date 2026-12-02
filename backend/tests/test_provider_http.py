@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 import app.providers.tianyancha as tianyancha
-from app.providers.tianyancha import AnonymousTianyancha
+from app.providers.tianyancha import AnonymousTianyancha, TianyanchaLoginRequired
 
 
 @pytest.mark.asyncio
@@ -80,61 +80,84 @@ async def test_search_parses_exact_candidate_and_full_pagination():
 
 
 @pytest.mark.asyncio
-async def test_all_pages_stops_on_short_page_without_total():
+async def test_all_pages_confirms_short_first_page_before_stopping():
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, json={"state": "ok", "data": {
-            "result": [{"id": "3", "name": "子公司", "percent": "60%"}],
-        }})
+        page = int(json.loads(request.content)["pageNum"])
+        rows = [{"id": "3", "name": "子公司", "percent": "60%"}] if page == 1 else []
+        return httpx.Response(200, json={"state": "ok", "data": {"result": rows}})
 
     provider = AnonymousTianyancha("https://example.test")
     await provider.client.aclose()
     provider.client = httpx.AsyncClient(base_url="https://example.test", transport=httpx.MockTransport(handler))
     rows = await provider.all_pages(lambda page: provider.investments("1", page))
     assert len(rows) == 1
-    assert len(seen) == 1
+    # A page shorter than the requested page_size may be a server-side cap,
+    # not the last page, so one confirmation page is always read.
+    assert len(seen) == 2
     await provider.close()
 
 
 @pytest.mark.asyncio
-async def test_login_wall_rebuilds_proxy_and_retries_same_query_immediately(monkeypatch):
+async def test_login_wall_is_not_retried_and_does_not_rotate_egress(monkeypatch):
     seen = []
     rotations = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        if len(seen) == 1:
-            return httpx.Response(200, json={"state": "warn", "message": "请登录以使用完整功能"})
         return httpx.Response(200, json={
-            "state": "ok",
-            "data": {"companyList": [{"id": "1", "name": "目标公司"}]},
+            "state": "warn",
+            "special": "mustlogin",
+            "message": "登录后，可查看更多信息",
+            "data": {"companyList": []},
         })
 
     async def rotate_proxy():
         rotations.append(True)
 
-    async def unexpected_sleep(_seconds):
-        raise AssertionError("登录墙重试不应等待")
-
     provider = AnonymousTianyancha("https://example.test", proxy="http://proxy.test:8080")
     await provider.client.aclose()
     provider.client = httpx.AsyncClient(base_url="https://example.test", transport=httpx.MockTransport(handler))
     monkeypatch.setattr(provider, "_rotate_proxy", rotate_proxy)
-    monkeypatch.setattr(tianyancha.asyncio, "sleep", unexpected_sleep)
 
-    selected, _ = await provider.search("目标公司")
+    with pytest.raises(TianyanchaLoginRequired) as error:
+        await provider.search("目标公司")
 
-    assert selected.external_id == "1"
-    assert len(seen) == 2
-    assert len(rotations) == 1
-    assert seen[0].content == seen[1].content
+    assert "mustlogin" in str(error.value) or "登录" in str(error.value)
+    assert len(seen) == 1
+    assert rotations == []
     await provider.close()
 
 
 @pytest.mark.asyncio
-async def test_login_wall_exhausts_five_attempts_on_same_query(monkeypatch):
+async def test_login_wall_message_without_special_marker_is_still_a_wall():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={
+            "state": "warn",
+            "message": "登录后，可查看更多信息",
+            "data": {"companyList": []},
+        })
+
+    provider = AnonymousTianyancha("https://example.test")
+    await provider.client.aclose()
+    provider.client = httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(handler)
+    )
+
+    with pytest.raises(TianyanchaLoginRequired):
+        await provider.search("目标公司")
+
+    assert len(seen) == 1
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_login_wall_reports_provider_state_without_five_attempts(monkeypatch):
     seen = []
     rotations = []
 
@@ -150,13 +173,13 @@ async def test_login_wall_exhausts_five_attempts_on_same_query(monkeypatch):
     provider.client = httpx.AsyncClient(base_url="https://example.test", transport=httpx.MockTransport(handler))
     monkeypatch.setattr(provider, "_rotate_proxy", rotate_proxy)
 
-    with pytest.raises(Exception) as error:
+    with pytest.raises(TianyanchaLoginRequired) as error:
         await provider.search("目标公司")
 
-    assert "failed after 5 attempts" in str(error.value)
+    assert "state=warn" in str(error.value)
     assert "请登录以使用完整功能" in str(error.value)
-    assert len(seen) == 5
-    assert len(rotations) == 4
+    assert len(seen) == 1
+    assert rotations == []
     await provider.close()
 
 

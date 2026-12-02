@@ -53,6 +53,9 @@ services:
       PROVIDER_REQUEST_CONCURRENCY: ${PROVIDER_REQUEST_CONCURRENCY:-20}
       PROVIDER_PAGE_CONCURRENCY: ${PROVIDER_PAGE_CONCURRENCY:-4}
       TIANYANCHA_BASE_URL: ${TIANYANCHA_BASE_URL:-https://capi.tianyancha.com}
+      TIANYANCHA_MAX_PAGES: ${TIANYANCHA_MAX_PAGES:-50}
+      TIANYANCHA_INVEST_MAX_PER_MINUTE: ${TIANYANCHA_INVEST_MAX_PER_MINUTE:-60}
+      TIANYANCHA_INVEST_BUDGET_PER_MINUTE: ${TIANYANCHA_INVEST_BUDGET_PER_MINUTE:-50}
       # Default targets a bare-host YMICP. For the container fallback set
       # MIIT_API_URL=http://ymicp:16181, or use docker-compose.container-icp.yml.
       MIIT_API_URL: ${MIIT_API_URL:-http://host.docker.internal:16181}
@@ -100,6 +103,9 @@ services:
       PROVIDER_REQUEST_CONCURRENCY: ${PROVIDER_REQUEST_CONCURRENCY:-20}
       PROVIDER_PAGE_CONCURRENCY: ${PROVIDER_PAGE_CONCURRENCY:-4}
       TIANYANCHA_BASE_URL: ${TIANYANCHA_BASE_URL:-https://capi.tianyancha.com}
+      TIANYANCHA_MAX_PAGES: ${TIANYANCHA_MAX_PAGES:-50}
+      TIANYANCHA_INVEST_MAX_PER_MINUTE: ${TIANYANCHA_INVEST_MAX_PER_MINUTE:-60}
+      TIANYANCHA_INVEST_BUDGET_PER_MINUTE: ${TIANYANCHA_INVEST_BUDGET_PER_MINUTE:-50}
       # Default targets a bare-host YMICP. For the container fallback set
       # MIIT_API_URL=http://ymicp:16181, or use docker-compose.container-icp.yml.
       MIIT_API_URL: ${MIIT_API_URL:-http://host.docker.internal:16181}
