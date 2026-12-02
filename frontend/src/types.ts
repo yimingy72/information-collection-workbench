@@ -142,6 +142,7 @@ export type ManualProxy = {
   status: string
   latency_ms?: number | null
   failure_count: number
+  cooldown_seconds?: number
   last_error: string
   last_tested_at?: string | null
   created_at: string
@@ -178,6 +179,7 @@ export type SubdomainApiValues = {
 export type SettingsView = {
   manual_proxies: ManualProxy[]
   proxy_pool: 'manual'
+  proxy_pool_notice?: string
   subdomain_api: SubdomainApiSettings
 }
 

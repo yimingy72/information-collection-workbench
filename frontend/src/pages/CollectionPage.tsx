@@ -156,7 +156,9 @@ export function CollectionPage({
     if (loading || query) void preloadQueryResultsPanel()
   }, [loading, query?.run.id])
 
-  const manualReady = (settings?.manual_proxies.filter((item) => item.enabled && item.status === 'ready').length ?? 0) > 0
+  // Must mirror require_proxy_urls(): enabled by the user and not quarantined.
+  const availableProxies = settings?.manual_proxies.filter((item) => item.enabled && item.status !== 'dead') ?? []
+  const manualReady = availableProxies.length > 0
 
   return (
     <div className="page page-split">
@@ -214,7 +216,7 @@ export function CollectionPage({
             </Form.Item>
             <Form.Item label="代理池">
               <Typography.Text type={manualReady ? 'secondary' : 'warning'}>
-                {manualReady ? `${settings?.manual_proxies.filter((item) => item.enabled && item.status === 'ready').length} 个可用入口` : '请先添加并检测代理'}
+                {manualReady ? `${availableProxies.length} 个可用入口` : '请先添加并检测代理'}
               </Typography.Text>
             </Form.Item>
             <Form.Item>
