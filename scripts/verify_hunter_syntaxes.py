@@ -21,6 +21,7 @@ import httpx  # noqa: E402
 
 from app.hunter import HunterQuotaError, encode_hunter_query, hunter_search  # noqa: E402
 
+MAX_TOTAL = 5000
 SYNTAXES = [
     ("SOCKS5 中国电信",
      'protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国电信"'),
@@ -30,12 +31,12 @@ SYNTAXES = [
      'protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国移动"'),
     ("SOCKS5 中国高频端口",
      'protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.port_count<"2"&&ip.port>="5000"'),
-    ("HTTP 中国电信",
-     'protocol=="http"&&ip.country="CN"&&ip.isp="中国电信"'),
-    ("HTTP 中国联通",
-     'protocol=="http"&&ip.country="CN"&&ip.isp="中国联通"'),
-    ("HTTP 200 中国",
-     'protocol=="http"&&protocol.banner="HTTP/1.1 200 OK"&&ip.country="CN"'),
+    ("HTTP 开放代理 中国",
+     'protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"'),
+    ("HTTP 开放代理 中国电信",
+     'protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"&&ip.isp="中国电信"'),
+    ("HTTP 开放代理 中国联通",
+     'protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"&&ip.isp="中国联通"'),
 ]
 
 
@@ -77,6 +78,11 @@ async def main() -> int:
                     page_size=max(1, min(50, args.page_size)),
                 )
                 row.update(total=payload["total"], returned=len(payload["arr"]), error="")
+                if payload["total"] > MAX_TOTAL:
+                    row["error"] = (
+                        f"语法过宽，疑似未过滤代理特征：total={payload['total']} "
+                        f"超过上限 {MAX_TOTAL}"
+                    )
             except HunterQuotaError as exc:
                 row.update(total=None, returned=0, error=str(exc))
                 quota_exhausted = True

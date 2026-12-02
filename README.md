@@ -88,7 +88,7 @@ http://[2001:db8::1]:8080
 - 新节点先以 `probing` 入池，逐条复用 `probe_icp_proxy()` 访问备案官网；成功转 `active` 并记录毫秒延迟，首次失败直接 `dead`。
 - 默认每天拉取一次（最小 1 小时）、每 6 小时复检 active（最小 5 分钟）、连续失败 3 次转 `dead`、dead 超过 7 天自动删除。并发探测默认 20，配置上限 20；429 遵守 `IcpSharedRateLimited` 的全局共享冷却。
 
-内置默认语法由迁移 `043_hunter_proxy_pool.sql` 写入，并在 `2026-12-02` 以 `is_web=3`、`page=1`、`page_size=10`、国内出口代理各实测一次（`total` 为当时的 Hunter 返回值）：
+内置默认语法由迁移 `043_hunter_proxy_pool.sql` 写入；`044_remove_broad_hunter_http_syntaxes.sql` 会清理早期草稿中的过宽 HTTP 语法并补写 CONNECT 语法。语法在 `2026-12-02` 以 `is_web=3`、`page=1`、`page_size=10`、国内出口代理各实测一次（`total` 为当时的 Hunter 返回值）：
 
 | 语法 | 用途 | 验证 total |
 | --- | --- | ---: |
@@ -96,9 +96,11 @@ http://[2001:db8::1]:8080
 | `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国联通"` | SOCKS5 联通 | 172 |
 | `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国移动"` | SOCKS5 移动 | 122 |
 | `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.port_count<"2"&&ip.port>="5000"` | SOCKS5 高频端口 | 226 |
-| `protocol=="http"&&ip.country="CN"&&ip.isp="中国电信"` | HTTP 电信 | 55,909,550 |
-| `protocol=="http"&&ip.country="CN"&&ip.isp="中国联通"` | HTTP 联通 | 11,143,340 |
-| `protocol=="http"&&protocol.banner="HTTP/1.1 200 OK"&&ip.country="CN"` | HTTP 200 | 5,102,151 |
+| `protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"` | HTTP 开放代理 | 96 |
+| `protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"&&ip.isp="中国电信"` | HTTP 开放代理 电信 | 81 |
+| `protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"&&ip.isp="中国联通"` | HTTP 开放代理 联通 | 3 |
+
+HTTP 语法必须用 `HTTP/1.1 200 Connection established`（CONNECT 隧道响应）识别开放代理；只用 `protocol=="http"` 会匹配数千万台普通网站，不是代理。单条语法 `total` 超过 5000 会直接拒绝拉取并报“语法过宽，疑似未过滤代理特征”，防止把库打爆。
 
 语法可在前端编辑后立即重新拉取。批量拉取按 8 秒间隔发送，避免 Hunter 429；429 不消耗免费积分。
 
@@ -145,7 +147,7 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 
 ## 启动、升级与本地开发
 
-升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算、主体状态和 Hunter 代理池迁移 `033`～`043`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
+升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算、主体状态和 Hunter 代理池迁移 `033`～`044`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
 
 标准构建：
 

@@ -42,9 +42,9 @@
 
 `hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 复用 `subdomain_api_settings.hunter_key`，不新增明文副本。
 
-`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 enabled + ready 的手动节点，再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。
+迁移 044 删除 043 早期草稿中的三条过宽 HTTP 语法，并在已升级库中补写 CONNECT 过滤语法。`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 enabled + ready 的手动节点，再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。
 
-拉取流程：worker 的 `proxy_pool_loop` 按 `last_fetch_at + fetch_interval_seconds` 触发；API 的“立即拉取”通过 `running_at` 抢占同一语法。查询串先做 URL-safe base64，再 URL 编码，固定 `is_web=1`，不发送时间范围。返回的 `data.arr` 解析 `ip` / `port` / `protocol` / `base_protocol`，组装 `socks5://` 或 `http://`，按 URL 去重后以 `probing` upsert。
+拉取流程：worker 的 `proxy_pool_loop` 按 `last_fetch_at + fetch_interval_seconds` 触发；API 的“立即拉取”通过 `running_at` 抢占同一语法。查询串先做 URL-safe base64，再 URL 编码，固定 `is_web=3`，不发送时间范围。返回的 `data.arr` 解析 `ip` / `port` / `protocol` / `base_protocol`，组装 `socks5://` 或 `http://`，按 URL 去重后以 `probing` upsert。第一页 `total` 超过 `HUNTER_MAX_TOTAL=5000` 时按“语法过宽，疑似未过滤代理特征”拒绝，不写任何节点；HTTP 内置语法使用 `protocol.banner="HTTP/1.1 200 Connection established"` 识别 CONNECT 开放代理。
 
 探测流程：复用 `probe_icp_proxy()` 对备案官网发一次 GET，外层使用 `SharedIcpLimiter.run('proxy:<node UUID>')` 和 `icp_http_request`，因此遵守每入口 5 次 / 8 秒、0.4 秒完成间隔与全局 429 冷却。成功写 `active`、延迟并清零连续失败；`probing` 首次失败直接 `dead`；`active` 达到失败阈值转 `dead` 并写 `disabled_at`；冷却中的节点只记错误、不累加失败。
 
