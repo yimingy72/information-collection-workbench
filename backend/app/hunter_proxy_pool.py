@@ -53,11 +53,21 @@ class HunterProxyPoolQuotaError(HunterProxyPoolError):
     """Hunter refused the request because no billable points are available."""
 
 
+def _background_done(task: asyncio.Task[Any]) -> None:
+    _background_tasks.discard(task)
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception:  # noqa: BLE001 - fire-and-forget task has no caller
+        log.exception("background proxy probe failed")
+
+
 def spawn_background(coro: Any) -> asyncio.Task[Any]:
     """Keep a fire-and-forget probe task alive until it finishes."""
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    task.add_done_callback(_background_done)
     return task
 
 
