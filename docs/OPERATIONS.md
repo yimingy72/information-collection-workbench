@@ -75,6 +75,8 @@ sudo YMICP_FORCE_DEPS=1 scripts/install-ymicp.sh
 /opt/ymicp/venv/bin/python -u /opt/ymicp/icpApi.py
 ```
 
+`/opt/ymicp` 为 `root:ymicp 1775`：源码 root 所有、服务用户只读，但目录组可写，供上游 SQLite 在 CWD 创建 `icp_history.db` 及 journal；`config.yml` 和 `logs` 归 `ymicp`。上游 SQLite 历史与工作台的 PostgreSQL 是两套数据，不要混淆。
+
 服务文件是 `scripts/ymicp.service`，安装到 `/etc/systemd/system/ymicp.service`；默认参数在 unit 的 `Environment=`，站点覆盖写在 `/etc/default/ymicp`，由 `EnvironmentFile=` 后读覆盖。常用操作：
 
 ```bash

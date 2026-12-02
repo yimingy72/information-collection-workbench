@@ -15,6 +15,9 @@
 # /etc/default/ymicp, reinstalls dependencies only when requirements change,
 # then restarts ymicp.
 set -Eeuo pipefail
+# Git checkouts and root shells sometimes use 0077; service files must remain
+# readable by the unprivileged ymicp user. Sensitive config is tightened below.
+umask 0022
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${YMICP_APP_DIR:-/opt/ymicp}"
@@ -167,6 +170,13 @@ install -m 0644 "$REPO_ROOT/scripts/batch_routes_patched.py" "$APP_DIR/routes/ba
 install -m 0644 "$REPO_ROOT/backend/app/icp_budget.py" "$APP_DIR/icp_budget.py"
 install -m 0644 "$REPO_ROOT/scripts/ymicp_icp_budget.py" "$APP_DIR/ymicp_icp_budget.py"
 
+# cp -a preserves the checkout mode. Files checked out under umask 0077 are
+# 0600 and would be unreadable to the ymicp service user, so normalize the
+# application tree. Only config.yml is kept group-readable.
+chmod 0755 "$APP_DIR"
+chmod -R a+rX "$APP_DIR"
+chmod 0640 "$APP_DIR/config.yml"
+
 # --- virtualenv ----------------------------------------------------------
 if [[ -x "$VENV_DIR/bin/python" ]]; then
     if ! "$VENV_DIR/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
@@ -190,14 +200,28 @@ else
     printf '%s\n' "$REQ_HASH" > "$REQ_MARKER"
 fi
 
+# A venv created under umask 0077 has 0700 directories (and pip metadata may be
+# 0600). Make it readable/executable for the service user without making
+# anything writable by group/other.
+chmod -R a+rX "$VENV_DIR"
+
 # --- ownership -----------------------------------------------------------
 if [[ "$MANAGE_SYSTEMD" == "1" && $EUID -eq 0 ]]; then
     chown -R -h root:root "$APP_DIR"
     chown -R -h root:root "$VENV_DIR" 2>/dev/null || true
+    # YMICP's upstream Database() writes icp_history.db relative to the working
+    # directory, so the app directory needs group write for the service user.
+    # Source files stay root-owned 0644; sticky prevents deleting them.
+    chown root:"$SERVICE_GROUP" "$APP_DIR"
+    chmod 1775 "$APP_DIR" 2>/dev/null || chmod 0775 "$APP_DIR"
     install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$APP_DIR/logs"
     # The upstream config UI can rewrite config.yml; the service user owns it.
     chown "$SERVICE_USER:$SERVICE_GROUP" "$APP_DIR/config.yml"
     chmod 0640 "$APP_DIR/config.yml"
+    if [[ -f "$APP_DIR/icp_history.db" ]]; then
+        chown "$SERVICE_USER:$SERVICE_GROUP" "$APP_DIR/icp_history.db"
+        chmod 0640 "$APP_DIR/icp_history.db"
+    fi
 fi
 
 # --- systemd unit and environment file ----------------------------------
