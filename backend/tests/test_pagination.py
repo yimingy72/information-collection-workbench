@@ -4,9 +4,6 @@ from collections import Counter
 import httpx
 import pytest
 
-from app.providers.aiqicha import AnonymousAiqicha
-from app.providers.kuaicha import AnonymousKuaicha
-from app.providers.riskbird import AnonymousRiskbird
 from app.providers.tianyancha import AnonymousTianyancha, Investment, ProviderError
 from app.providers.pagination import IncompletePagination, all_pages, reported_total
 from app.providers.pagination import ProviderRateLimited
@@ -18,18 +15,14 @@ def investment(index):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("factory", [
-    lambda: AnonymousTianyancha("https://example.test"),
-    AnonymousAiqicha, AnonymousKuaicha, AnonymousRiskbird,
-])
-async def test_all_providers_follow_authoritative_total_with_capped_pages(factory):
+async def test_tianyancha_follows_authoritative_total_with_capped_pages():
     calls = []
 
     async def fetch(page):
         calls.append(page)
         return [investment(i) for i in range((page - 1) * 2, min(page * 2, 7))], 7
 
-    provider = factory()
+    provider = AnonymousTianyancha("https://example.test")
     try:
         result = await provider.all_pages(fetch)
         assert [item.external_id for item in result] == [str(i) for i in range(7)]

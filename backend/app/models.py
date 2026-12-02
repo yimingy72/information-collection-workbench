@@ -293,14 +293,6 @@ class IcpDomainRunListResponse(BaseModel):
     items: list[IcpDomainRun]
 
 
-class ProviderSessionView(BaseModel):
-    provider: str
-    label: str
-    status: Literal["logged_out", "logged_in", "expired"]
-    expires_at: datetime | None = None
-    updated_at: datetime | None = None
-
-
 CloudProvider = Literal["aliyun", "tencent", "custom"]
 
 
@@ -389,7 +381,6 @@ class SubdomainApiSettingsRequest(BaseModel):
 
 
 class SettingsResponse(BaseModel):
-    sessions: list[ProviderSessionView]
     manual_proxies: list[ManualProxyView] = Field(default_factory=list)
     proxy_pool: Literal["manual"] = "manual"
     subdomain_api: SubdomainApiSettingsView = Field(default_factory=SubdomainApiSettingsView)
@@ -481,18 +472,3 @@ class ServerlessProxyEnableResponse(BaseModel):
 class ServerlessProxyDeployResponse(BaseModel):
     settings: SettingsResponse
     test: ServerlessProxyTestResponse
-
-
-class ProviderSessionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    cookie: str = Field(min_length=1)
-    expires_at: datetime | None = None
-
-    @field_validator("cookie")
-    @classmethod
-    def normalize_cookie(cls, value: str) -> str:
-        value = " ".join(str(value or "").replace("\n", " ").split()).strip().strip(";")
-        if not value:
-            raise ValueError("请粘贴 Cookie")
-        return value
