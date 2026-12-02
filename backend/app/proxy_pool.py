@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
-from typing import Any
+from contextlib import AbstractAsyncContextManager
+from typing import Any, Callable
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
@@ -11,6 +13,7 @@ import httpx
 from app.icp_budget import IcpSharedRateLimited, retry_after_seconds
 
 ICP_PROBE_URL = "https://beian.miit.gov.cn/"
+logger = logging.getLogger(__name__)
 
 
 class ProxyPoolError(RuntimeError):
@@ -163,29 +166,9 @@ async def _tcp_reachable(host: str, port: int, timeout: float) -> None:
                 pass
 
 
-async def probe_egress(
-    proxy: str,
-    *,
-    connect_timeout: float = 3.0,
-    http_timeout: float = 8.0,
-) -> None:
-    """Cheap lane probe before a proxy is handed a full ICP page session.
-
-    A hung exit accepts TCP but never answers MIIT, so a connect-only check
-    would still burn the 90s page timeout. Probe both layers: TCP first, then
-    one homepage request. 200 and 521 are both healthy (521 is the JS-cookie
-    challenge). 429 is reported as shared rate limiting instead of a dead
-    exit so a rate-limited but working proxy is not quarantined.
-    """
-    parsed = parse_proxy_url(proxy)
-    connect_timeout = max(0.5, min(float(connect_timeout), 15.0))
-    http_timeout = max(0.5, min(float(http_timeout), 60.0))
+async def _fetch_homepage(proxy: str, http_timeout: float) -> httpx.Response:
+    """One budgeted HTTP layer of the liveness probe."""
     label = redact_proxy_url(proxy)
-    try:
-        await _tcp_reachable(parsed["host"], int(parsed["port"]), connect_timeout)
-    except ProxyPoolError as exc:
-        raise ProxyPoolError(f"代理 {label} {exc}") from None
-
     try:
         async with asyncio.timeout(http_timeout):
             async with httpx.AsyncClient(
@@ -194,7 +177,7 @@ async def probe_egress(
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
-                response = await client.get(ICP_PROBE_URL)
+                return await client.get(ICP_PROBE_URL)
     except httpx.TimeoutException as exc:
         raise ProxyPoolError(f"代理 {label} 访问工信部超时（{http_timeout:g} 秒）") from exc
     except TimeoutError as exc:
@@ -203,12 +186,83 @@ async def probe_egress(
         raise ProxyPoolError(
             f"代理 {label} 访问工信部失败：{redact_proxy_error(exc)}"
         ) from exc
+
+
+async def _probe_egress_once(
+    proxy: str,
+    parsed: dict[str, Any],
+    *,
+    connect_timeout: float,
+    http_timeout: float,
+    http_guard: Callable[[], AbstractAsyncContextManager[None]] | None,
+) -> None:
+    label = redact_proxy_url(proxy)
+    try:
+        await _tcp_reachable(parsed["host"], int(parsed["port"]), connect_timeout)
+    except ProxyPoolError as exc:
+        raise ProxyPoolError(f"代理 {label} {exc}") from None
+
+    # The shared page budget must wrap the HTTP request itself, not the TCP
+    # check, and every retry gets its own budget slot instead of bypassing it.
+    if http_guard is None:
+        response = await _fetch_homepage(proxy, http_timeout)
+    else:
+        async with http_guard():
+            response = await _fetch_homepage(proxy, http_timeout)
     if response.status_code == 429:
         raise IcpSharedRateLimited(
             retry_after_seconds(response.headers.get("Retry-After", "8")), upstream=True
         )
     if response.status_code not in (200, 521):
         raise ProxyPoolError(f"代理 {label} 访问工信部返回 HTTP {response.status_code}")
+
+
+async def probe_egress(
+    proxy: str,
+    *,
+    connect_timeout: float = 3.0,
+    http_timeout: float = 8.0,
+    attempts: int = 2,
+    http_guard: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+) -> None:
+    """Cheap lane probe before a proxy is handed a full ICP page session.
+
+    A hung exit accepts TCP but never answers MIIT, so a connect-only check
+    would still burn the 90s page timeout. Probe both layers: TCP first, then
+    one homepage request. 200 and 521 are both healthy (521 is the JS-cookie
+    challenge). 429 is reported as shared rate limiting instead of a dead
+    exit so a rate-limited but working proxy is not quarantined.
+
+    Public proxies blip constantly, so a failed probe is retried once
+    immediately (``attempts=2``); only two consecutive failures count as this
+    probe failing. ``http_guard`` lets the caller put each HTTP attempt under
+    its shared page budget, so retries are never unaccounted requests.
+    """
+    parsed = parse_proxy_url(proxy)
+    connect_timeout = max(0.5, min(float(connect_timeout), 15.0))
+    http_timeout = max(0.5, min(float(http_timeout), 60.0))
+    attempt_count = max(1, min(int(attempts), 3))
+    last_error: ProxyPoolError | None = None
+    for attempt in range(attempt_count):
+        try:
+            await _probe_egress_once(
+                proxy,
+                parsed,
+                connect_timeout=connect_timeout,
+                http_timeout=http_timeout,
+                http_guard=http_guard,
+            )
+            return
+        except ProxyPoolError as exc:
+            last_error = exc
+            if attempt + 1 < attempt_count:
+                logger.info("icp_egress_probe_retry=%s", json.dumps({
+                    "route": redact_proxy_url(proxy),
+                    "attempt": attempt + 1,
+                    "reason": redact_proxy_error(exc),
+                }, ensure_ascii=False))
+    if last_error is not None:
+        raise last_error
 
 
 async def probe_icp_proxy(proxy: str) -> int:

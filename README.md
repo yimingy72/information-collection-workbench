@@ -231,8 +231,8 @@ npm run build
 | `ICP_PROXY_REQUEST_LIMIT` | 5（1～50） | 每入口本地连续请求上限；调大主要增加排队，数据库仍按 5 页 / 8 秒放行 |
 | `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口最小请求间隔；调小更快但共享预算仍强制 0.4 秒，且更易触发 429 / WAF |
 | `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满后本地冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易触发 429 / WAF，调大更保守 |
-| `ICP_EGRESS_FAILURE_THRESHOLD` / `ICP_EGRESS_RECOVERY_SECONDS` / `ICP_EGRESS_SUCCESS_THRESHOLD` | 3 / 600 / 2 | 出口健康：连续失败 3 次标 `dead` 且不再选路，满足恢复窗口后探测恢复；失败过的出口连续成功 2 次回到 `healthy` |
-| `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` | true / 3 / 8 | 车道分配前的廉价存活探测（TCP + 工信部首页，接受 200 / 521）；探测失败只降级出口，不中断任务；探测同样计入共享页面预算 |
+| `ICP_EGRESS_FAILURE_THRESHOLD` / `ICP_EGRESS_PROBE_FIRST_SECONDS` / `ICP_EGRESS_RECOVERY_SECONDS` / `ICP_EGRESS_SUCCESS_THRESHOLD` | 3 / 60 / 600 / 2 | 出口健康：连续失败 3 次标 `dead` 且不再选路；选路需要容量时，首次恢复探测在 60 秒后，失败按 60 / 120 / 240 … 指数退避到 600 秒，探测成功立即复活并清零计数；失败过的出口连续成功 2 次回到 `healthy` |
+| `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` | true / 3 / 8 | 车道分配前的廉价存活探测（TCP + 工信部首页，接受 200 / 521）；失败立即重试一次，两次都失败只记一次失败并降级为 `suspect`；冷启动页面失败不计入 `dead` 阈值；探测同样计入共享页面预算 |
 | `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 4 / 60 | API / worker 批次并发、入口预热并发 / 超时；预热完成的 lane 立即开始查询；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
 | `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |

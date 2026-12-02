@@ -6,6 +6,7 @@ injected probe callables here instead of real sockets.
 """
 import asyncio
 import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -90,6 +91,53 @@ async def test_three_consecutive_failures_quarantine_exit_and_skip_it(virtual_ti
 
 
 @pytest.mark.asyncio
+async def test_one_failed_probe_only_marks_the_exit_suspect(virtual_time):
+    async def probe(route):
+        raise ProxyPoolError("代理 TCP 连接失败或超时")
+
+    scheduler = miit._IcpProxyPoolScheduler(
+        ["http://a.test:8080"], 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=3, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
+    )
+    summary = await scheduler.probe_routes()
+    assert summary == {"probed": 1, "passed": 0, "failed": 1, "skipped": 0}
+    # One blip is not proof of death: the exit stays selectable.
+    assert scheduler.health[0].state == "suspect"
+    assert scheduler.health[0].consecutive_failures == 1
+    route, index, _ = await scheduler.acquire()
+    assert route == "http://a.test:8080" and index == 0
+    await scheduler.release(index)
+
+
+@pytest.mark.asyncio
+async def test_three_failed_probes_quarantine_only_the_failing_exit(virtual_time):
+    async def probe(route):
+        if route == "http://a.test:8080":
+            raise ProxyPoolError("代理 TCP 连接失败或超时")
+
+    scheduler = miit._IcpProxyPoolScheduler(
+        ["http://a.test:8080", "http://b.test:8080"], 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=3, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
+    )
+    for _ in range(2):
+        await scheduler.probe_routes()
+    assert scheduler.health[0].state == "suspect"
+    assert scheduler.health[1].state == "healthy"
+
+    await scheduler.probe_routes()
+    assert scheduler.health[0].state == "dead"
+    assert scheduler.health[0].consecutive_failures == 3
+    assert scheduler.live_egress_count() == 1
+    route, index, _ = await scheduler.acquire()
+    assert route == "http://b.test:8080" and index == 1
+    await scheduler.release(index)
+
+
+@pytest.mark.asyncio
 async def test_suspect_exit_is_queued_behind_healthy_exits(virtual_time):
     scheduler = miit._IcpProxyPoolScheduler(
         ["http://a.test:8080", "http://b.test:8080"], 5,
@@ -108,7 +156,7 @@ async def test_suspect_exit_is_queued_behind_healthy_exits(virtual_time):
 
 
 @pytest.mark.asyncio
-async def test_dead_exit_recovers_only_when_the_probe_window_passes(virtual_time):
+async def test_dead_exit_gets_first_recovery_probe_after_60_seconds(virtual_time):
     probes = []
 
     async def probe(route):
@@ -117,7 +165,8 @@ async def test_dead_exit_recovers_only_when_the_probe_window_passes(virtual_time
     scheduler = miit._IcpProxyPoolScheduler(
         ["http://a.test:8080"], 5,
         pause_seconds=0, min_interval_seconds=0,
-        failure_threshold=3, recovery_seconds=600, success_threshold=2, probe=probe,
+        failure_threshold=3, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
     )
     await _fail_times(scheduler, 0, 3)
     assert scheduler.health[0].state == "dead"
@@ -126,7 +175,7 @@ async def test_dead_exit_recovers_only_when_the_probe_window_passes(virtual_time
         await scheduler.acquire()
     assert probes == []
 
-    virtual_time.now += 599
+    virtual_time.now += 59
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
     assert probes == []
@@ -134,32 +183,47 @@ async def test_dead_exit_recovers_only_when_the_probe_window_passes(virtual_time
     virtual_time.now += 1
     route, index, _ = await scheduler.acquire()
     assert route == "http://a.test:8080" and index == 0
-    assert probes == [("http://a.test:8080", 700.0)]
+    assert probes == [("http://a.test:8080", 160.0)]
     assert scheduler.health[0].state == "healthy"
     assert scheduler.health[0].consecutive_failures == 0
+    assert scheduler.health[0].probe_failures == 0
     await scheduler.release(index)
 
 
 @pytest.mark.asyncio
-async def test_failed_recovery_probe_keeps_exit_dead_and_fails_fast(virtual_time):
+async def test_failed_recovery_probe_keeps_exit_dead_and_backs_off(virtual_time):
+    calls = []
+
     async def probe(route):
+        calls.append(virtual_time.now)
         raise ProxyPoolError("代理 TCP 连接失败或超时")
 
     scheduler = miit._IcpProxyPoolScheduler(
         ["http://a.test:8080"], 5,
         pause_seconds=0, min_interval_seconds=0,
-        failure_threshold=3, recovery_seconds=600, success_threshold=2, probe=probe,
+        failure_threshold=3, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
     )
     await _fail_times(scheduler, 0, 3)
-    virtual_time.now += 600
+    virtual_time.now += 60
 
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
+    assert calls == [160.0]
     assert scheduler.health[0].state == "dead"
-    # The next probe is another full recovery window away, not a hot loop.
-    virtual_time.now += 599
+    assert scheduler.health[0].probe_failures == 1
+
+    # The second probe waits 120s (60 * 2), not another flat 600s.
+    virtual_time.now += 119
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
+    assert calls == [160.0]
+
+    virtual_time.now += 1
+    with pytest.raises(miit.IcpEgressUnavailable):
+        await scheduler.acquire()
+    assert calls == [160.0, 280.0]
+    assert scheduler.health[0].probe_failures == 2
 
 
 @pytest.mark.asyncio
@@ -218,28 +282,35 @@ async def test_skipped_recovery_probe_does_not_hot_loop(virtual_time):
 
     scheduler = miit._IcpProxyPoolScheduler(
         ["http://a.test:8080"], 5, pause_seconds=0, min_interval_seconds=0,
-        failure_threshold=3, recovery_seconds=600, success_threshold=2, probe=probe,
+        failure_threshold=3, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
     )
     await _fail_times(scheduler, 0, 3)
-    virtual_time.now += 600
+    virtual_time.now += 60
 
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
     assert calls == ["http://a.test:8080"]
-    assert scheduler.health[0].last_probe_at == 700.0
+    assert scheduler.health[0].last_probe_at == 160.0
 
-    # A skipped probe keeps the exit dead but waits another full window.
-    virtual_time.now += 599
+    # A skipped probe keeps the exit dead but waits another first-probe window;
+    # it must not hot-loop because the probe itself raised.
+    virtual_time.now += 59
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
     assert calls == ["http://a.test:8080"]
+
+    virtual_time.now += 1
+    with pytest.raises(miit.IcpEgressUnavailable):
+        await scheduler.acquire()
+    assert calls == ["http://a.test:8080", "http://a.test:8080"]
 
 
 # --- pre-lane probes in the live collect path -------------------------------
 
 
 @pytest.mark.asyncio
-async def test_all_probes_failing_stops_before_any_page_timeout(monkeypatch):
+async def test_one_failed_probe_only_downgrades_and_pages_still_run(monkeypatch):
     probed = []
 
     async def failing_probe(route):
@@ -247,7 +318,7 @@ async def test_all_probes_failing_stops_before_any_page_timeout(monkeypatch):
         raise ProxyPoolError("代理 TCP 连接失败或超时")
 
     async def page(*args, **kwargs):
-        raise AssertionError("a dead exit must never enter a page lane")
+        return {"rows": [], "pages": 1, "total": 0}
 
     monkeypatch.setattr(miit, "_build_egress_probe", lambda repo, config: failing_probe)
     monkeypatch.setattr(miit, "_fetch_page", page)
@@ -256,14 +327,15 @@ async def test_all_probes_failing_stops_before_any_page_timeout(monkeypatch):
     errors = await miit.collect_icp(_Repo(1), uuid4(), ["A"])
     elapsed = time.monotonic() - started
 
-    assert len(errors) == 1 and "存活探测全部失败" in errors[0]
+    # A single failed probe used to stop the whole run; now it is only a
+    # downgrade and the page lane is still used.
+    assert errors == []
     assert probed == ["http://proxy0.test:8080"]
-    # The 90s page timeout was never reached; a failed probe fails in seconds.
     assert elapsed < 1.0
 
 
 @pytest.mark.asyncio
-async def test_passing_probes_keep_their_lanes_and_only_dead_entries_are_dropped(monkeypatch):
+async def test_failed_probe_keeps_the_run_alive_on_remaining_lanes(monkeypatch):
     routes = []
 
     async def probe(route):
@@ -281,11 +353,16 @@ async def test_passing_probes_keep_their_lanes_and_only_dead_entries_are_dropped
     monkeypatch.setattr(miit, "_fetch_page", page)
     monkeypatch.setattr(miit, "_warmup_ready_proxies", warmup)
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 2)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
     monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
 
     assert await miit.collect_icp(_Repo(2), uuid4(), ["A", "B"]) == []
-    assert routes and set(routes) == {"http://proxy1.test:8080"}
+    # A failed probe no longer aborts the run; the healthy lane serves both
+    # companies while the suspect exit stays eligible for a retry.
+    assert routes
+    assert set(routes) <= {"http://proxy0.test:8080", "http://proxy1.test:8080"}
+    assert "http://proxy1.test:8080" in routes
 
 
 # --- fast rebinding after a failed page ------------------------------------
@@ -303,6 +380,9 @@ async def test_page_failure_unbinds_company_session_and_switches_egress(monkeypa
 
     monkeypatch.setattr(miit, "_fetch_page", page)
     monkeypatch.setattr(miit, "ICP_CONCURRENCY", 1)
+    # Warmup streams lanes in the background; wait for all of them here so the
+    # retry cannot race a lane that is merely not activated yet.
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
     monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
 
@@ -312,6 +392,63 @@ async def test_page_failure_unbinds_company_session_and_switches_egress(monkeypa
     # YMICP session key (generation rotated), instead of the 180s sticky bind.
     assert calls[0][0] != calls[1][0]
     assert calls[0][1] != calls[1][1]
+
+
+# --- cold-page failures are not proof of death ------------------------------
+
+
+def test_failed_page_is_classified_by_elapsed_handshake_time(monkeypatch):
+    monkeypatch.setattr(
+        miit.asyncio, "get_running_loop",
+        lambda: SimpleNamespace(time=lambda: 109.0),
+    )
+    cold = miit._tag_page_kind(miit.IcpPageError("请求超时"), 100.0)
+    warm = miit._tag_page_kind(miit.IcpPageError("请求超时"), 107.0)
+    assert cold.page_kind == "cold"
+    assert warm.page_kind == "warm"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page_kind,expected_state", [
+    ("cold", "suspect"),
+    ("warm", "dead"),
+])
+async def test_cold_page_failure_never_counts_toward_the_dead_threshold(
+    monkeypatch, page_kind, expected_state,
+):
+    created = []
+
+    class CapturingScheduler(miit._IcpProxyPoolScheduler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    async def failing_page(client, name, pageno, **kwargs):
+        error = miit.IcpPageError("请求超时（不超过 20 秒）")
+        error.page_kind = page_kind
+        raise error
+
+    monkeypatch.setattr(miit, "_IcpProxyPoolScheduler", CapturingScheduler)
+    monkeypatch.setattr(miit, "_fetch_page", failing_page)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_TIMEOUT_RETRIES", 0)
+    monkeypatch.setattr(miit.settings, "icp_egress_failure_threshold", 1)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
+
+    errors = await miit.collect_icp(_Repo(1), uuid4(), ["A"])
+    assert errors and "超时" in errors[0]
+    assert len(created) == 1
+    health = created[0].health[0]
+    assert health.state == expected_state
+    if page_kind == "cold":
+        # A cold JSL/captcha timeout is slow by design and must not accumulate
+        # failures that later kill the exit.
+        assert health.consecutive_failures == 0
+    else:
+        assert health.consecutive_failures == 1
 
 
 # --- proxy_pool.probe_egress ------------------------------------------------
@@ -345,6 +482,7 @@ class _ChallengeClient:
         self.status = status
         self.error = error
         self.timeouts = []
+        self.calls = 0
 
     def __call__(self, **kwargs):
         client = self
@@ -360,14 +498,125 @@ class _ChallengeClient:
         return _Context()
 
     async def get(self, url):
+        self.calls += 1
         if self.error is not None:
             raise self.error
         return httpx.Response(self.status, request=httpx.Request("GET", url))
 
 
 @pytest.mark.asyncio
+async def test_probe_egress_retries_once_after_a_tcp_blip(monkeypatch):
+    connections = []
+
+    async def flaky(host, port):
+        connections.append((host, port))
+        if len(connections) == 1:
+            raise ConnectionRefusedError
+        return object(), _Writer()
+
+    monkeypatch.setattr(proxy_pool.asyncio, "open_connection", flaky)
+    monkeypatch.setattr(proxy_pool.httpx, "AsyncClient", _ChallengeClient(status=521))
+    await proxy_pool.probe_egress(
+        "http://proxy.test:8080", connect_timeout=3, http_timeout=8
+    )
+    assert len(connections) == 2
+
+
+@pytest.mark.asyncio
+async def test_probe_egress_retries_once_after_an_http_blip(monkeypatch):
+    _fake_tcp(monkeypatch)
+
+    class Flaky(_ChallengeClient):
+        async def get(self, url):
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.ConnectError(
+                    "blip", request=httpx.Request("GET", proxy_pool.ICP_PROBE_URL)
+                )
+            return httpx.Response(521, request=httpx.Request("GET", url))
+
+    client = Flaky(status=521)
+    monkeypatch.setattr(proxy_pool.httpx, "AsyncClient", client)
+    await proxy_pool.probe_egress(
+        "http://proxy.test:8080", connect_timeout=3, http_timeout=8
+    )
+    assert client.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_probe_egress_retry_is_budgeted_per_attempt(monkeypatch):
+    _fake_tcp(monkeypatch)
+    claims = []
+
+    class Flaky(_ChallengeClient):
+        async def get(self, url):
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.ConnectError(
+                    "blip", request=httpx.Request("GET", proxy_pool.ICP_PROBE_URL)
+                )
+            return httpx.Response(521, request=httpx.Request("GET", url))
+
+    @asynccontextmanager
+    async def guard():
+        claims.append(1)
+        yield
+
+    client = Flaky(status=521)
+    monkeypatch.setattr(proxy_pool.httpx, "AsyncClient", client)
+    await proxy_pool.probe_egress(
+        "http://proxy.test:8080",
+        connect_timeout=3,
+        http_timeout=8,
+        http_guard=guard,
+    )
+    # Proxy detection is business HTTP: the retry must also claim the budget.
+    assert client.calls == 2
+    assert len(claims) == 2
+
+
+@pytest.mark.asyncio
+async def test_probe_route_retry_success_does_not_count_a_failure(monkeypatch):
+    connections = []
+
+    async def flaky(host, port):
+        connections.append((host, port))
+        if len(connections) == 1:
+            raise ConnectionRefusedError
+        return object(), _Writer()
+
+    monkeypatch.setattr(proxy_pool.asyncio, "open_connection", flaky)
+    monkeypatch.setattr(proxy_pool.httpx, "AsyncClient", _ChallengeClient(status=521))
+    scheduler = miit._IcpProxyPoolScheduler(
+        ["http://a.test:8080"], 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=3, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=1, probe=miit._probe_egress_route,
+    )
+    summary = await scheduler.probe_routes()
+    assert summary == {"probed": 1, "passed": 1, "failed": 0, "skipped": 0}
+    assert scheduler.health[0].consecutive_failures == 0
+    assert scheduler.health[0].state == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_probe_egress_does_not_retry_a_shared_429(monkeypatch):
+    _fake_tcp(monkeypatch)
+    client = _ChallengeClient(status=429)
+    monkeypatch.setattr(proxy_pool.httpx, "AsyncClient", client)
+    with pytest.raises(proxy_pool.IcpSharedRateLimited):
+        await proxy_pool.probe_egress(
+            "http://proxy.test:8080", connect_timeout=3, http_timeout=8
+        )
+    assert client.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_probe_egress_stops_on_tcp_failure_without_http(monkeypatch):
+    attempts = []
+
     async def refuse(host, port):
+        attempts.append((host, port))
         raise ConnectionRefusedError
 
     def http_must_not_start(**kwargs):
@@ -379,6 +628,8 @@ async def test_probe_egress_stops_on_tcp_failure_without_http(monkeypatch):
         await proxy_pool.probe_egress(
             "http://proxy.test:8080", connect_timeout=3, http_timeout=8
         )
+    # Both attempts failed at the TCP layer, so no HTTP request was sent.
+    assert len(attempts) == 2
 
 
 @pytest.mark.asyncio
@@ -396,7 +647,8 @@ async def test_probe_egress_http_timeout_is_bounded_and_marks_unusable(monkeypat
             "http://proxy.test:8080", connect_timeout=3, http_timeout=8
         )
     assert time.monotonic() - started < 1.0
-    assert client.timeouts
+    # Both probe attempts timed out; only then is the probe reported failed.
+    assert len(client.timeouts) == 2
 
 
 @pytest.mark.asyncio
@@ -405,6 +657,18 @@ async def test_probe_egress_accepts_homepage_and_challenge(monkeypatch, status):
     _fake_tcp(monkeypatch)
     monkeypatch.setattr(proxy_pool.httpx, "AsyncClient", _ChallengeClient(status=status))
     await proxy_pool.probe_egress("http://proxy.test:8080", connect_timeout=3, http_timeout=8)
+
+
+@pytest.mark.asyncio
+async def test_probe_egress_can_disable_the_retry(monkeypatch):
+    _fake_tcp(monkeypatch)
+    client = _ChallengeClient(status=403)
+    monkeypatch.setattr(proxy_pool.httpx, "AsyncClient", client)
+    with pytest.raises(ProxyPoolError, match="HTTP 403"):
+        await proxy_pool.probe_egress(
+            "http://proxy.test:8080", connect_timeout=3, http_timeout=8, attempts=1
+        )
+    assert client.calls == 1
 
 
 @pytest.mark.asyncio
