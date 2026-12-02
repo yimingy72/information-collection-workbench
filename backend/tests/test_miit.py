@@ -699,3 +699,33 @@ async def test_lane_expansion_keeps_one_budget_per_egress(monkeypatch):
     assert scheduler.egresses == ["http://proxy0.test:8080"]
     assert len(scheduler.used) == 1
     assert len(scheduler.busy) == 2
+
+
+@pytest.mark.asyncio
+async def test_second_round_prefers_a_surviving_egress(monkeypatch):
+    """The retry round must not be pinned to the egress that just failed."""
+    seen = []
+
+    async def fetch(_client, name, _page, route_proxy="", **_kwargs):
+        seen.append((name, route_proxy))
+        failed_before = sum(1 for item_name, _proxy in seen[:-1] if item_name == "偶发失败")
+        if name == "偶发失败" and not failed_before:
+            raise miit.IcpPageError("HTTP 521：上游 Web 服务不可用")
+        return {"rows": [], "pages": 1, "total": 0}
+
+    class Repo(CacheRepo):
+        async def get_runtime_config(self):
+            return proxy_config(2)
+
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 1)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+
+    assert await miit._collect_icp(Repo(), uuid4(), ["偶发失败", "健康公司"]) == []
+
+    attempts = [proxy for name, proxy in seen if name == "偶发失败"]
+    assert len(attempts) == 2
+    assert attempts[0] != attempts[1]

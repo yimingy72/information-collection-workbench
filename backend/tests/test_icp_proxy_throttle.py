@@ -216,3 +216,14 @@ def test_lane_session_keys_never_collide_on_one_egress():
     assert len(keys) == 8
     assert miit._proxy_session_key(proxy, 0, 0).endswith("_0_0")
     assert miit._proxy_session_key(proxy, 2, 1) == miit._proxy_session_key(proxy, 2, 1)
+
+
+@pytest.mark.asyncio
+async def test_failed_egress_ranks_behind_a_proven_one():
+    scheduler = miit._IcpProxyPoolScheduler(["http://a.test:8080", "http://b.test:8080"], 5)
+    await scheduler.mark_success(0)
+    await scheduler.mark_success(1)
+    await scheduler.rotate(0, 0, failed=True)
+    _, index, _ = await scheduler.acquire()
+    assert index == 1
+    await scheduler.release(index)

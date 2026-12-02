@@ -1250,7 +1250,9 @@ async def _collect_icp_from_queue(
             if proxy_request_held and held_route_index is not None:
                 await proxy_pool_scheduler.release(held_route_index)
             if not saved_complete and not rate_limited and request_route_index is not None and request_generation is not None:
-                await proxy_pool_scheduler.rotate(request_route_index, request_generation)
+                # Remember which egress lost this company so a retry round
+                # prefers a proven entry instead of the same bad exit.
+                await proxy_pool_scheduler.rotate(request_route_index, request_generation, failed=True)
             if aggregate_rows and not saved_complete:
                 # Partial rows remain visible, but never enter the complete
                 # company cache. Database uniqueness makes retries idempotent.
