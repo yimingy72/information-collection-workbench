@@ -57,7 +57,31 @@ async def test_all_subjects_are_paginated_without_losing_zero_results(repo):
     assert len(all_names)==len(set(all_names))==270
     assert names[1] not in all_names
     assert (await repo.icp_companies(run_id,'empty',20,0))['items'][0]['company_name']==names[0]
-    assert pages[0]['counts']=={'all_count':271,'pending_count':269,'empty_count':1,'found_count':1}
+    counts = pages[0]['counts']
+    assert {key: counts[key] for key in ('all_count','pending_count','empty_count','found_count')} == {
+        'all_count':271,'pending_count':269,'empty_count':1,'found_count':1}
+    # The four final states are exclusive and add up to the same total.
+    assert (counts['pending_state_count']+counts['complete_state_count']
+            +counts['zero_state_count']+counts['failed_state_count']
+            +counts['unknown_state_count']) == counts['all_count'] == 271
+    assert counts['failed_state_count']==1 and counts['zero_state_count']==1
+
+
+@pytest.mark.asyncio
+async def test_subject_states_are_exclusive_and_follow_the_last_attempt(repo):
+    run_id = await run(repo)
+    await repo.register_icp_companies(run_id,['有备案','无备案','失败','待查'])
+    await repo.update_icp_company(run_id,'有备案','complete',record_count=2,reported_total=2)
+    await repo.update_icp_company(run_id,'无备案','complete',record_count=0,reported_total=0)
+    await repo.update_icp_company(run_id,'失败','incomplete',reason='二轮重试仍失败',page_requests=1)
+    assert await repo.icp_company_states(run_id) == {
+        'total':4,'pending':1,'complete':1,'zero':1,'failed':1,'unknown':0,
+    }
+    # A successful retry must move the subject out of the failed bucket.
+    await repo.update_icp_company(run_id,'失败','complete',record_count=1,reported_total=1)
+    states = await repo.icp_company_states(run_id)
+    assert states['failed']==0 and states['complete']==2
+    assert sum(states[key] for key in ('pending','complete','zero','failed','unknown'))==states['total']
 
 
 @pytest.mark.asyncio
