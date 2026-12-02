@@ -11,7 +11,7 @@
 | `backend/app/worker.py` | 数据库任务领取、租约、恢复与独立子域名 worker |
 | `backend/app/collector.py` | 企业来源并发、投资逐层遍历、实时投递 ICP |
 | `backend/app/proxy_pool.py` | 代理 URL 解析、工信部连通性检测、连接池、轮询与故障冷却 |
-| `backend/app/providers/` | 四个企业数据源，统一通过手动代理池发送业务请求 |
+| `backend/app/providers/` | 天眼查企业数据源，统一通过手动代理池发送业务请求 |
 | `backend/app/icp_budget.py` | PostgreSQL 代理入口预算、在途租约与共享冷却 |
 | `backend/app/miit.py` | ICP 分页、固定入口会话、限速、完整性、缓存与保存 |
 | `backend/app/subdomains.py` | 候选来源、DNS 验证、泛解析、HTTP 探测 |
@@ -32,9 +32,9 @@
 
 `POST /settings/manual-proxies/batch-import` 校验文本 / JSON 并批量插入，数据库唯一键跳过重复而不覆盖原行；响应只含新增 / 重复 / 无效数量及脱敏错误。`batch-delete` 仅按所选 UUID 删除代理，不删除预算历史。两个入口均位于 `/api/v1` 下。
 
-四个企业数据源使用同一 `ProxyPoolTransport`。每入口最多 8 条连接、60 秒 keepalive；连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换。
+企业数据源使用 `ProxyPoolTransport`。每入口最多 8 条连接、60 秒 keepalive；连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换。
 
-子域名被动来源和 HTTP 探测分别持有使用相同路由列表的客户端；不再先直连再代理兜底。DNS 验证使用系统解析器。扫码登录与会话续期单独直连，不经过业务代理池。
+子域名被动来源和 HTTP 探测分别持有使用相同路由列表的客户端；不再先直连再代理兜底。DNS 验证使用系统解析器。
 
 ## 企业与 ICP 数据流
 
@@ -92,7 +92,7 @@ YMICP 原生 `/create/task` 批量执行入口已停用，防止绕过共享预�
 |---|---|
 | `collection_runs` / `subdomain_runs` | 请求、状态、进度、错误、时间与租约 |
 | `entities` / `relationships` / `results` | 企业、投资与 ICP / 来源结果 |
-| `provider_sessions` | 登录 Cookie 与有效期 |
+| `provider_sessions` | 历史登录 Cookie 与有效期（当前无读写，仅保留既有数据） |
 | `manual_proxy_nodes` | 代理协议、地址、认证、状态、工信部检测延迟与错误；历史出口列不再使用 |
 | `icp_company_queries` | 按任务与企业保存待查 / 运行 / 完整 / 不完整状态、数量、尝试与原因 |
 | `icp_egress_budgets` | 各入口请求历史、入口 / 全局冷却、在途租约 |

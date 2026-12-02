@@ -115,7 +115,7 @@
 | 爱企查 12 页、每页模拟 20ms | 0.2495s | 0.0842s | 2.96× | 两侧均 120 条、12 次请求 |
 | 1,000 个候选，两个跨批次慢站点 | 0.3585s | 0.2072s | 1.73× | 两侧均 1,000 条、1,000 次 DNS、1,000 次 HTTP |
 
-原始测量结果见 [performance-benchmark.json](performance-benchmark.json)。
+原始测量结果见 [performance-benchmark.json](performance-benchmark.json)。上表为当时测量的历史记录；爱企查已在后续数据源裁剪中移除，复现脚本现以天眼查对照同一基线。
 
 复现：
 
