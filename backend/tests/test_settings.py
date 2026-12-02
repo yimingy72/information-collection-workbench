@@ -168,3 +168,29 @@ def test_icp_egress_health_accepts_inclusive_bounds():
 def test_icp_egress_health_rejects_out_of_range(field, value):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: value})
+
+
+def test_icp_retry_rounds_default_and_bounds(monkeypatch):
+    monkeypatch.delenv("ICP_COMPANY_RETRY_ROUNDS", raising=False)
+    assert Settings(_env_file=None).icp_company_retry_rounds == 1
+    assert Settings(_env_file=None, icp_company_retry_rounds=0).icp_company_retry_rounds == 0
+    assert Settings(_env_file=None, icp_company_retry_rounds=3).icp_company_retry_rounds == 3
+    for value in (-1, 4):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, icp_company_retry_rounds=value)
+
+
+def test_icp_company_retry_bounds():
+    assert Settings(_env_file=None).icp_company_max_attempts == 2
+    assert Settings(_env_file=None).icp_company_retry_backoff_seconds == 0.5
+    assert Settings(_env_file=None).icp_proxy_concurrency_per_node == 1
+    for field, value in (
+        ("icp_company_max_attempts", 0),
+        ("icp_company_max_attempts", 11),
+        ("icp_company_retry_backoff_seconds", -0.01),
+        ("icp_company_retry_backoff_seconds", 60.01),
+        ("icp_proxy_concurrency_per_node", 0),
+        ("icp_proxy_concurrency_per_node", 9),
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **{field: value})

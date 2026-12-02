@@ -21,8 +21,11 @@ class Settings(BaseSettings):
     icp_probe_enabled: bool = True
     icp_probe_connect_timeout_seconds: float = Field(default=3.0, ge=1.0, le=15.0)
     icp_probe_http_timeout_seconds: float = Field(default=8.0, ge=1.0, le=60.0)
-    icp_company_max_attempts: int = 2
-    icp_company_retry_backoff_seconds: float = 0.5
+    icp_company_max_attempts: int = Field(default=2, ge=1, le=10)
+    icp_company_retry_backoff_seconds: float = Field(default=0.5, ge=0.0, le=60.0)
+    # Extra full retry rounds for companies that still failed after the rolling
+    # queue (and its in-round retries) drained. 0 disables the second pass.
+    icp_company_retry_rounds: int = Field(default=1, ge=0, le=3)
     icp_cache_enabled: bool = True
     icp_cache_ttl_hours: int = 24
     icp_zero_cache_ttl_hours: int = 6
