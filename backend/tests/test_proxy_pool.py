@@ -199,8 +199,8 @@ async def test_icp_reuses_authentication_and_limits_fixed_node_to_one_inflight_p
         return {'rows': [], 'pages': 1, 'total': 0}
 
     monkeypatch.setattr(miit, '_fetch_page', fetch)
-    monkeypatch.setattr(miit, 'ICP_BATCH_PAUSE_SECONDS', 0)
-    monkeypatch.setattr(miit, 'ICP_PROXY_REQUEST_GAP_SECONDS', 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     assert await miit.collect_icp(Repo(), uuid4(), ['A', 'B', 'C']) == []
     assert maximum == 1
     assert len(sessions) == 3 and len(set(sessions)) == 1

@@ -102,8 +102,8 @@ async def test_waf_retry_exhaustion_still_cools_proxy_before_next_company(monkey
     monkeypatch.setattr(miit, "_fetch_page", fetch)
     monkeypatch.setattr(miit, "ICP_PROXY_WAF_RETRIES", 0)
     monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 1)
-    monkeypatch.setattr(miit, "ICP_BATCH_PAUSE_SECONDS", 0.02)
-    monkeypatch.setattr(miit, "ICP_PROXY_REQUEST_GAP_SECONDS", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.02)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
     errors = await miit.collect_icp(Repo(), uuid4(), ["A", "B"])
     assert len(errors) == 1 and "创宇盾" in errors[0]
     assert len(starts) == 2 and starts[1] - starts[0] >= 0.02

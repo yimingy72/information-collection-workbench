@@ -14,7 +14,7 @@
 | 历史查询 | 服务端分页与筛选，当前页打开详情，停止任务保留已有结果，支持 Excel 导出 |
 | 基础配置 | 自建代理的单条添加、TXT / JSON 批量导入、勾选批量删除、启停与检测；Hunter 语法驱动的代理自动拉取、检测与清理；可选 FOFA / Hunter 配置 |
 
-前端采用 React 19、TypeScript、Ant Design 6 和 Vite；后端采用 FastAPI、asyncio worker、PostgreSQL 16 和 YMICP。生产环境由 API 提供前端静态文件，只需运行 `postgres`、`ymicp`、`api`、`worker` 四个服务。
+前端采用 React 19、TypeScript、Ant Design 6 和 Vite；后端采用 FastAPI、asyncio worker、PostgreSQL 16 和 YMICP。生产环境由 API 提供前端静态文件。YMICP 默认作为宿主机 systemd 进程运行，也可用 Compose 的 `container-icp` profile 回到容器方案。
 
 ## 快速启动
 
@@ -24,8 +24,13 @@
 git clone https://github.com/yimingy72/information-collection-workbench.git
 cd information-collection-workbench
 cp .env.example .env
-docker compose -p asset-workbench up -d --build
+# 容器版 YMICP（开箱即用）；裸进程安装见下文与 docs/OPERATIONS.md
+docker compose -p asset-workbench \
+  -f docker-compose.yml -f docker-compose.container-icp.yml \
+  --profile container-icp up -d --build
 ```
+
+若已按 [裸进程部署 YMICP](docs/OPERATIONS.md#裸进程部署-ymicp) 安装宿主服务，直接运行 `docker compose -p asset-workbench up -d --build` 即可，YMICP 不会作为容器启动。
 
 - 工作台：[http://127.0.0.1:8000](http://127.0.0.1:8000)
 - 健康检查：[http://127.0.0.1:8000/api/health](http://127.0.0.1:8000/api/health)
@@ -133,10 +138,16 @@ ICP 每次企业尝试保留 80 秒预算，冷页面 / 热页面超时上限为
 在服务器准备代码并配置 `.env` 后，使用私有部署覆盖文件：
 
 ```bash
+# 裸进程 YMICP（推荐，先执行 docs/OPERATIONS.md 的安装脚本）
 docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml up -d --build
+
+# 或全容器回滚
+docker compose -p asset-workbench \
+  -f docker-compose.yml -f docker-compose.server.yml -f docker-compose.container-icp.yml \
+  --profile container-icp up -d --build
 ```
 
-API 与 YMICP 分别仅绑定服务器的 `127.0.0.1:8000`、`127.0.0.1:16181`。在本机建立隧道，将 `user@your-server` 替换为实际 SSH 用户与地址：
+API 仅绑定服务器的 `127.0.0.1:8000`；裸进程 YMICP 监听 `127.0.0.1:16181`，容器回滚时同样只映射回环地址。在本机建立隧道，将 `user@your-server` 替换为实际 SSH 用户与地址：
 
 ```bash
 ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
@@ -149,12 +160,24 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 
 升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算、主体状态和 Hunter 代理池迁移 `033`～`044`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
 
-标准构建：
+标准构建（裸进程 YMICP 已是默认）：
 
 ```bash
 git pull --ff-only
+sudo scripts/install-ymicp.sh
 docker compose -p asset-workbench up -d --build
 ```
+
+全容器方式：
+
+```bash
+git pull --ff-only
+docker compose -p asset-workbench \
+  -f docker-compose.yml -f docker-compose.container-icp.yml \
+  --profile container-icp up -d --build
+```
+
+`ICP_CONCURRENCY`、`ICP_WARMUP_CONCURRENCY`、`ICP_WARMUP_TIMEOUT_SECONDS`、`ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 已改为 API / worker 的环境变量；真正限制单入口节奏的仍是 PostgreSQL 共享预算（全局 40 在途、每入口 5 页 / 8 秒）。调小间隔或冷却会更快撞 429 / 创宇盾。调整方法、参数影响和回滚步骤见 [运行与排障](docs/OPERATIONS.md#裸进程部署-ymicp)。
 
 宿主机构建前端，再使用 `Dockerfile.local`：
 
@@ -166,8 +189,13 @@ cd ..
 mkdir -p .frontend-dist-local
 cp -R frontend/dist/. .frontend-dist-local/
 docker build -f Dockerfile.local -t asset-workbench-api:latest .
-docker build -f Dockerfile.ymicp -t asset-workbench-ymicp:latest .
-docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml up -d --no-build api worker ymicp
+# 裸进程 YMICP（默认）
+sudo scripts/install-ymicp.sh
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml up -d --no-build api worker
+# 容器回滚时再构建并启用：
+# docker build -f Dockerfile.ymicp -t asset-workbench-ymicp:latest .
+# docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.local.yml \
+#   -f docker-compose.container-icp.yml --profile container-icp up -d --no-build api worker ymicp
 ```
 
 后端本地开发要求 Python 3.12+：在 `backend/` 安装 `requirements.txt`，运行 `uvicorn app.main:app --reload` 和 `python -m app.worker`。前端使用 `npm ci && npm run dev`，Vite 将 `/api` 代理到本地 API。
@@ -189,9 +217,14 @@ npm run build
 | `POSTGRES_PASSWORD` | `workbench`，仅供本机 | Compose 数据库密码；首次服务器部署应生成随机值 |
 | `DATABASE_POOL_MIN_SIZE` / `DATABASE_POOL_MAX_SIZE` | 2 / 20 | 每进程数据库连接池 |
 | `TIANYANCHA_BASE_URL` | `https://capi.tianyancha.com` | 企业接口 |
-| `MIIT_API_URL` | Compose：`http://ymicp:16181` | 内部 ICP 适配器 |
+| `MIIT_API_URL` | Compose：`http://host.docker.internal:16181`；裸跑 API：`http://127.0.0.1:16181` | 内部 YMICP 地址；全容器回滚用 `http://ymicp:16181` |
 | `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | API / worker 与 YMICP 的内部令牌，三者须一致 |
-| `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | 本地调度槽位，同入口仍共享一份数据库预算 |
+| `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | API / worker 每个代理的本地调度槽位；同入口仍共享一份数据库预算，调大不增加额度 |
+| `ICP_PROXY_REQUEST_LIMIT` | 5（1～50） | 每入口本地连续请求上限；调大主要增加排队，数据库仍按 5 页 / 8 秒放行 |
+| `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口最小请求间隔；调小更快但共享预算仍强制 0.4 秒，且更易触发 429 / WAF |
+| `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满后本地冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易触发 429 / WAF，调大更保守 |
+| `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 2 / 60 | API / worker 批次并发、入口预热并发 / 超时；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
+| `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
 | `ICP_CACHE_ENABLED` | true | 复用经完整性验证的缓存 |
 | `ICP_CACHE_TTL_HOURS` / `ICP_ZERO_CACHE_TTL_HOURS` | 24 / 6 | 非零 / 零结果缓存小时数 |
