@@ -1,0 +1,422 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator, Iterable
+
+import httpx
+
+from app.hunter import (
+    HunterError,
+    HunterQuotaError,
+    hunter_balance,
+    hunter_proxies,
+    hunter_search,
+)
+from app.icp_budget import (
+    IcpProxyCooling,
+    IcpSharedRateLimited,
+    SharedIcpLimiter,
+    icp_http_request,
+)
+from app.proxy_pool import (
+    ICP_PROBE_URL,
+    ProxyPoolError,
+    ProxyPoolTransport,
+    probe_icp_proxy,
+    redact_proxy_error,
+    require_proxy_urls,
+)
+from app.repository import Repository
+
+log = logging.getLogger(__name__)
+
+HUNTER_TIMEOUT = httpx.Timeout(25.0, connect=10.0, read=20.0, write=10.0, pool=5.0)
+AUTO_TICK_SECONDS = 60.0
+HUNTER_QUERY_GAP_SECONDS = 8.0
+MAX_PROBE_BATCH = 500
+# A syntax that matches millions of ordinary web servers cannot be a proxy
+# source. Refuse it before storing any row; one page has already been billed.
+HUNTER_MAX_TOTAL = 5000
+
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+class HunterProxyPoolError(RuntimeError):
+    """A proxy-pool operation that cannot continue and should be shown to users."""
+
+
+class HunterProxyPoolBlocked(HunterProxyPoolError):
+    """Missing key or proxy egress: retrying on every scheduler tick is useless."""
+
+
+class HunterProxyPoolQuotaError(HunterProxyPoolError):
+    """Hunter refused the request because no billable points are available."""
+
+
+class HunterProxyPoolTooBroad(HunterProxyPoolError):
+    """The syntax matched too many ordinary hosts to be a proxy source."""
+
+
+def _background_done(task: asyncio.Task[Any]) -> None:
+    _background_tasks.discard(task)
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception:  # noqa: BLE001 - fire-and-forget task has no caller
+        log.exception("background proxy probe failed")
+
+
+def spawn_background(coro: Any) -> asyncio.Task[Any]:
+    """Keep a fire-and-forget probe task alive until it finishes."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_done)
+    return task
+
+
+def _as_dict(row: Any) -> dict[str, Any]:
+    return dict(row) if row is not None else {}
+
+
+def _safe_error(exc: Exception) -> str:
+    return redact_proxy_error(exc)
+
+
+class HunterProxyPoolService:
+    def __init__(self, repo: Repository) -> None:
+        self.repo = repo
+
+    @asynccontextmanager
+    async def _hunter_client(self) -> AsyncIterator[httpx.AsyncClient]:
+        config = await self.repo.get_runtime_config()
+        try:
+            routes = require_proxy_urls(config)
+        except ProxyPoolError as exc:
+            raise HunterProxyPoolBlocked(
+                f"Hunter 请求需要走国内出口代理：{exc}"
+            ) from exc
+        async with httpx.AsyncClient(
+            transport=ProxyPoolTransport(routes),
+            timeout=HUNTER_TIMEOUT,
+            trust_env=False,
+            follow_redirects=False,
+            headers={
+                "User-Agent": "asset-workbench-proxy-pool/1.0",
+                "Accept": "application/json",
+            },
+        ) as client:
+            yield client
+
+    async def settings(self) -> dict[str, Any]:
+        return await self.repo.get_proxy_pool_settings()
+
+    async def balance(self) -> dict[str, Any]:
+        settings = await self.settings()
+        key = str(settings.get("hunter_key") or "").strip()
+        if not key:
+            return {"configured": False, "rest_free_point": None,
+                    "day_free_point": None, "rest_equity_point": None}
+        try:
+            async with self._hunter_client() as client:
+                points = await hunter_balance(client, key=key)
+        except HunterError as exc:
+            raise HunterProxyPoolError(str(exc)) from exc
+        return {"configured": True, **points}
+
+    async def fetch_query(
+        self,
+        query: dict[str, Any],
+        *,
+        probe_inline: bool = True,
+        background_probe: bool = True,
+    ) -> dict[str, Any]:
+        settings = await self.settings()
+        key = str(settings.get("hunter_key") or "").strip()
+        if not key:
+            raise HunterProxyPoolBlocked("未配置 Hunter API Key，请先在代理池设置中填写")
+        query_id = query["id"]
+        claimed = await self.repo.claim_hunter_proxy_query(query_id)
+        if claimed is None:
+            raise HunterProxyPoolError("该 Hunter 语法正在拉取，请稍后再试")
+        current = _as_dict(claimed)
+        syntax = str(current.get("syntax") or "")
+        page_size = int(current.get("page_size") or 10)
+        pages = max(1, int(current.get("pages") or 1))
+        threshold = int(settings.get("failure_threshold") or 3)
+        records: list[dict[str, Any]] = []
+        total = 0
+        try:
+            async with self._hunter_client() as client:
+                for page in range(1, pages + 1):
+                    payload = await hunter_search(
+                        client, key=key, syntax=syntax, page=page, page_size=page_size
+                    )
+                    if page == 1:
+                        total = int(payload.get("total") or 0)
+                        if total > HUNTER_MAX_TOTAL:
+                            raise HunterProxyPoolTooBroad(
+                                f"语法过宽，疑似未过滤代理特征：total={total} "
+                                f"超过上限 {HUNTER_MAX_TOTAL}，已拒绝拉取"
+                            )
+                    page_records = payload.get("arr") or []
+                    records.extend(page_records)
+                    if len(page_records) < page_size:
+                        break
+                    if total and len(records) >= total:
+                        break
+                    await asyncio.sleep(HUNTER_QUERY_GAP_SECONDS)
+            proxies = hunter_proxies(records)
+            nodes = await self.repo.upsert_hunter_proxy_nodes(proxies, syntax)
+        except asyncio.CancelledError:
+            await self.repo.release_hunter_proxy_query(
+                query_id, hit_count=0, total=0, error="拉取被中断"
+            )
+            raise
+        except HunterQuotaError as exc:
+            detail = _safe_error(exc)
+            await self.repo.release_hunter_proxy_query(
+                query_id, hit_count=0, total=0, error=detail
+            )
+            raise HunterProxyPoolQuotaError(detail) from exc
+        except Exception as exc:
+            detail = _safe_error(exc)
+            await self.repo.release_hunter_proxy_query(
+                query_id, hit_count=0, total=0, error=detail
+            )
+            if isinstance(exc, HunterError):
+                raise HunterProxyPoolError(detail) from exc
+            raise
+        released = await self.repo.release_hunter_proxy_query(
+            query_id, hit_count=len(records), total=total, error=""
+        )
+        result: dict[str, Any] = {
+            "query": _as_dict(released) or current,
+            "total": total,
+            "records": len(records),
+            "nodes": [_as_dict(node) for node in nodes],
+            "probed": None,
+        }
+        if probe_inline and nodes:
+            result["probed"] = await self.probe_nodes(nodes, failure_threshold=threshold)
+        elif background_probe and nodes:
+            spawn_background(self.probe_nodes(nodes, failure_threshold=threshold))
+        return result
+
+    async def run_query(self, query_id: Any, *, background_probe: bool = True) -> dict[str, Any]:
+        queries = await self.repo.list_hunter_proxy_queries()
+        query = next((dict(row) for row in queries if row["id"] == query_id), None)
+        if query is None:
+            raise HunterProxyPoolError("Hunter 语法不存在")
+        return await self.fetch_query(query, probe_inline=not background_probe)
+
+    async def probe_node(
+        self,
+        node: dict[str, Any],
+        *,
+        limiter: SharedIcpLimiter,
+        stop: asyncio.Event,
+        failure_threshold: int,
+    ) -> dict[str, Any]:
+        node_id = node["id"]
+        url = str(node.get("url") or "")
+        if stop.is_set():
+            return {"id": node_id, "status": node.get("status"), "latency_ms": None,
+                    "error": "共享冷却中，已跳过", "skipped": True, "success": False}
+
+        async def operation() -> int:
+            async with icp_http_request("GET", ICP_PROBE_URL):
+                try:
+                    return await probe_icp_proxy(url)
+                except IcpSharedRateLimited as exc:
+                    await limiter.cooldown(None, exc.delay)
+                    raise
+
+        try:
+            latency = await limiter.run(f"proxy:{node_id}", operation)
+        except IcpProxyCooling as exc:
+            detail = _safe_error(exc)
+            await self.repo.mark_proxy_pool_probe_skipped(node_id, detail)
+            return {"id": node_id, "status": node.get("status"), "latency_ms": None,
+                    "error": detail, "skipped": True, "success": False}
+        except IcpSharedRateLimited as exc:
+            stop.set()
+            return {"id": node_id, "status": node.get("status"), "latency_ms": None,
+                    "error": _safe_error(exc), "skipped": True, "success": False}
+        except Exception as exc:
+            detail = _safe_error(exc)
+            saved = await self.repo.set_proxy_pool_probe_result(
+                node_id,
+                success=False,
+                latency_ms=None,
+                error=detail,
+                failure_threshold=failure_threshold,
+            )
+            saved = _as_dict(saved)
+            return {"id": node_id, "status": saved.get("status", "dead"),
+                    "latency_ms": None, "error": detail, "skipped": False,
+                    "success": False}
+        saved = await self.repo.set_proxy_pool_probe_result(
+            node_id,
+            success=True,
+            latency_ms=latency,
+            error="",
+            failure_threshold=failure_threshold,
+        )
+        saved = _as_dict(saved)
+        return {"id": node_id, "status": saved.get("status", "active"),
+                "latency_ms": latency, "error": "", "skipped": False,
+                "success": True}
+
+    async def probe_nodes(
+        self,
+        nodes: Iterable[Any],
+        *,
+        concurrency: int | None = None,
+        failure_threshold: int | None = None,
+    ) -> dict[str, Any]:
+        rows = [_as_dict(node) for node in nodes]
+        if not rows:
+            return {"items": [], "ok": 0, "failed": 0, "skipped": 0,
+                    "limited": False, "message": "没有需要检测的代理"}
+        settings = await self.settings()
+        depth = int(failure_threshold or settings.get("failure_threshold") or 3)
+        width = max(1, int(concurrency or settings.get("probe_concurrency") or 20))
+        limiter = SharedIcpLimiter(self.repo.pool)
+        try:
+            await limiter.check_global()
+        except IcpSharedRateLimited as exc:
+            return {"items": [], "ok": 0, "failed": 0, "skipped": len(rows),
+                    "limited": True, "message": _safe_error(exc)}
+        except Exception as exc:
+            return {"items": [], "ok": 0, "failed": 0, "skipped": len(rows),
+                    "limited": False,
+                    "message": f"共享限流不可用，暂不能检测代理：{_safe_error(exc)}"}
+
+        semaphore = asyncio.Semaphore(width)
+        stop = asyncio.Event()
+
+        async def one(node: dict[str, Any]) -> dict[str, Any]:
+            async with semaphore:
+                return await self.probe_node(
+                    node, limiter=limiter, stop=stop, failure_threshold=depth
+                )
+
+        items = await asyncio.gather(*(one(node) for node in rows))
+        ok = sum(1 for item in items if item["success"])
+        failed = sum(1 for item in items if not item["skipped"] and not item["success"])
+        skipped = sum(1 for item in items if item["skipped"])
+        message = "检测完成"
+        if stop.is_set():
+            message = "共享冷却触发，剩余代理已跳过"
+        return {"items": list(items), "ok": ok, "failed": failed,
+                "skipped": skipped, "limited": stop.is_set(), "message": message}
+
+    async def fetch_enabled_queries(self, *, probe_inline: bool = True) -> dict[str, Any]:
+        settings = await self.settings()
+        key = str(settings.get("hunter_key") or "").strip()
+        if not key:
+            raise HunterProxyPoolBlocked("未配置 Hunter API Key，请先在代理池设置中填写")
+        queries = [dict(row) for row in await self.repo.list_hunter_proxy_queries()]
+        enabled = [query for query in queries if query.get("enabled")]
+        if not enabled:
+            return {"queries": 0, "records": 0, "nodes": 0, "errors": []}
+        errors: list[str] = []
+        records = 0
+        pending_nodes: list[dict[str, Any]] = []
+        quota_hit = False
+        for index, query in enumerate(enabled):
+            if index:
+                # Hunter rate-limits bursts; 429 does not consume points but
+                # would still fail this query for no reason.
+                await asyncio.sleep(HUNTER_QUERY_GAP_SECONDS)
+            try:
+                result = await self.fetch_query(
+                    query, probe_inline=False, background_probe=False
+                )
+            except HunterProxyPoolQuotaError as exc:
+                errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
+                quota_hit = True
+                break
+            except HunterProxyPoolBlocked:
+                # Retrying the remaining syntaxes cannot help when the key or
+                # domestic egress is missing; do not advance last_fetch_at.
+                raise
+            except HunterProxyPoolError as exc:
+                errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
+                continue
+            records += int(result.get("records") or 0)
+            pending_nodes.extend(result.get("nodes") or [])
+        if probe_inline and pending_nodes:
+            probed = await self.probe_nodes(pending_nodes)
+            if probed.get("limited"):
+                errors.append(str(probed.get("message") or "共享冷却中"))
+        if quota_hit:
+            raise HunterProxyPoolQuotaError("；".join(errors))
+        return {"queries": len(enabled), "records": records,
+                "nodes": len(pending_nodes), "errors": errors}
+
+    async def fetch_due(self) -> dict[str, Any]:
+        settings = await self.settings()
+        last = settings.get("last_fetch_at")
+        interval = int(settings.get("fetch_interval_seconds") or 86400)
+        if last is not None:
+            now = datetime.now(timezone.utc)
+            if (now - last).total_seconds() < interval:
+                return {"skipped": True, "message": "未到拉取间隔"}
+        try:
+            result = await self.fetch_enabled_queries(probe_inline=True)
+        except HunterProxyPoolBlocked as exc:
+            await self.repo.set_proxy_pool_error(str(exc))
+            return {"skipped": False, "error": str(exc), "blocked": True}
+        except HunterProxyPoolError as exc:
+            await self.repo.mark_proxy_pool_fetch(str(exc)[:1000])
+            return {"skipped": False, "error": str(exc)}
+        detail = "；".join(result.get("errors") or [])[:1000]
+        await self.repo.mark_proxy_pool_fetch(detail)
+        return {"skipped": False, **result, "error": detail}
+
+    async def probe_due(self) -> dict[str, Any]:
+        settings = await self.settings()
+        interval = int(settings.get("probe_interval_seconds") or 21600)
+        # The repository checks each node itself; newly discovered probing
+        # nodes are due immediately even when the last full pass was recent.
+        nodes = await self.repo.due_proxy_pool_nodes(interval, MAX_PROBE_BATCH)
+        if not nodes:
+            return {"skipped": True, "message": "没有到期代理"}
+        result = await self.probe_nodes(nodes)
+        error = result.get("message") if result.get("limited") else ""
+        await self.repo.mark_proxy_pool_probe(str(error or ""))
+        return {"skipped": False, **result}
+
+    async def cleanup(self, days: int | None = None) -> int:
+        settings = await self.settings()
+        value = int(settings.get("cleanup_days") or 7) if days is None else int(days)
+        return await self.repo.delete_dead_proxy_pool_nodes(value)
+
+
+async def proxy_pool_loop(repo: Repository) -> None:
+    """Worker-side scheduler for Hunter fetch, re-probe and cleanup."""
+    service = HunterProxyPoolService(repo)
+    while True:
+        try:
+            settings = await repo.get_proxy_pool_settings()
+            fetch_result = await service.fetch_due()
+            if not fetch_result.get("skipped"):
+                log.info("hunter proxy fetch: %s", fetch_result)
+            probe_result = await service.probe_due()
+            if not probe_result.get("skipped"):
+                log.info("hunter proxy probe: ok=%s failed=%s skipped=%s",
+                         probe_result.get("ok"), probe_result.get("failed"),
+                         probe_result.get("skipped"))
+            deleted = await service.cleanup(int(settings.get("cleanup_days") or 7))
+            if deleted:
+                log.info("hunter proxy cleanup removed %s dead nodes", deleted)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - keep the scheduler alive
+            log.exception("hunter proxy pool tick failed")
+        await asyncio.sleep(AUTO_TICK_SECONDS)

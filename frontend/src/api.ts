@@ -9,6 +9,17 @@ import type {
   ManualProxy,
   ManualProxyTest,
   ManualProxyImport,
+  ProxyPoolList,
+  ProxyPoolManualResult,
+  ProxyPoolNodeTest,
+  ProxyPoolProbeResult,
+  ProxyPoolSettings,
+  ProxyPoolSettingsValues,
+  HunterQuery,
+  HunterQueryList,
+  HunterQueryRun,
+  HunterQueryValues,
+  HunterBalance,
   SettingsView,
   SubdomainApiValues,
   IcpDomainRun,
@@ -253,3 +264,65 @@ export const subdomainEventUrl = (runId: string, afterSeq = 0) =>
   `/api/v1/subdomain-runs/${runId}/events?after_seq=${afterSeq}`
 
 export type { SubdomainResult }
+
+export const listProxyPool = (params: { status?: string; source?: string; limit?: number; offset?: number } = {}) => {
+  const query = new URLSearchParams()
+  if (params.status) query.set('status', params.status)
+  if (params.source) query.set('source', params.source)
+  query.set('limit', String(params.limit ?? 1000))
+  query.set('offset', String(params.offset ?? 0))
+  return api<ProxyPoolList>(`/api/v1/proxy-pool?${query.toString()}`)
+}
+
+export const addManualProxyPool = (content: string, probe = true) =>
+  api<ProxyPoolManualResult>('/api/v1/proxy-pool/manual', {
+    method: 'POST', body: JSON.stringify({ content, probe }),
+  })
+
+export const deleteProxyPoolNode = (nodeId: string) =>
+  api<{ deleted: number }>(`/api/v1/proxy-pool/${nodeId}`, { method: 'DELETE' })
+
+export const deleteProxyPoolNodes = (ids: string[]) =>
+  api<{ deleted: number }>('/api/v1/proxy-pool/batch-delete', {
+    method: 'POST', body: JSON.stringify({ ids }),
+  })
+
+export const probeProxyPool = (ids: string[] = [], includeDead = false) =>
+  api<ProxyPoolProbeResult>('/api/v1/proxy-pool/probe', {
+    method: 'POST', body: JSON.stringify({ ids, include_dead: includeDead }),
+  })
+
+export const probeProxyPoolNode = (nodeId: string) =>
+  api<ProxyPoolNodeTest>(`/api/v1/proxy-pool/${nodeId}/probe`, { method: 'POST' })
+
+export const cleanupProxyPool = (days?: number) =>
+  api<{ deleted: number }>('/api/v1/proxy-pool/cleanup', {
+    method: 'POST', body: JSON.stringify(days === undefined ? {} : { days }),
+  })
+
+export const listHunterQueries = () => api<HunterQueryList>('/api/v1/proxy-pool/queries')
+
+export const createHunterQuery = (values: HunterQueryValues) =>
+  api<HunterQuery>('/api/v1/proxy-pool/queries', {
+    method: 'POST', body: JSON.stringify(values),
+  })
+
+export const updateHunterQuery = (queryId: string, values: HunterQueryValues) =>
+  api<HunterQuery>(`/api/v1/proxy-pool/queries/${queryId}`, {
+    method: 'PUT', body: JSON.stringify(values),
+  })
+
+export const deleteHunterQuery = (queryId: string) =>
+  api<{ deleted: number }>(`/api/v1/proxy-pool/queries/${queryId}`, { method: 'DELETE' })
+
+export const runHunterQuery = (queryId: string) =>
+  api<HunterQueryRun>(`/api/v1/proxy-pool/queries/${queryId}/run`, { method: 'POST' })
+
+export const getHunterBalance = () => api<HunterBalance>('/api/v1/proxy-pool/hunter/balance')
+
+export const getProxyPoolSettings = () => api<ProxyPoolSettings>('/api/v1/proxy-pool/settings')
+
+export const saveProxyPoolSettings = (values: ProxyPoolSettingsValues) =>
+  api<ProxyPoolSettings>('/api/v1/proxy-pool/settings', {
+    method: 'PUT', body: JSON.stringify(values),
+  })

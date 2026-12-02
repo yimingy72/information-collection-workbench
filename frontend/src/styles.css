@@ -902,3 +902,13 @@ body,
     min-width: 140px;
   }
 }
+
+.proxy-settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.proxy-settings-page > .ant-card {
+  margin: 0;
+}

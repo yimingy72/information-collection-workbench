@@ -12,7 +12,7 @@
 | 主体查询状态 | 完整分页列出未查到的主体，区分待查询、待补查、明确无备案和历史状态待核验；逐条、跨页勾选或一键补查 |
 | 子域名查询 | 手动输入主域名或从 ICP 结果选择，被动来源、DNS 字典、智能变体、泛解析识别和可选 HTTP 探测 |
 | 历史查询 | 服务端分页与筛选，当前页打开详情，停止任务保留已有结果，支持 Excel 导出 |
-| 基础配置 | 自建代理的单条添加、TXT / JSON 批量导入、勾选批量删除、启停与检测；可选 FOFA / Hunter 配置 |
+| 基础配置 | 自建代理的单条添加、TXT / JSON 批量导入、勾选批量删除、启停与检测；Hunter 语法驱动的代理自动拉取、检测与清理；可选 FOFA / Hunter 配置 |
 
 前端采用 React 19、TypeScript、Ant Design 6 和 Vite；后端采用 FastAPI、asyncio worker、PostgreSQL 16 和 YMICP。生产环境由 API 提供前端静态文件。YMICP 默认作为宿主机 systemd 进程运行，也可用 Compose 的 `container-icp` profile 回到容器方案。
 
@@ -37,7 +37,7 @@ docker compose -p asset-workbench \
 
 首次使用：
 
-1. 在“基础配置 → 代理池配置”添加或导入代理，检测通过后才会用于查询。
+1. 在“基础配置 → 代理池配置”添加或导入至少一个国内出口代理，检测通过后才会用于查询；也可在同一页配置 Hunter Key 和语法，由自动任务补充代理。
 2. 输入已获授权的企业全称，选择投资深度与最低持股比例，开始查询；子域名查询中 FOFA / Hunter 未配置 Key 时会跳过。
 3. 在结果中切换投资、备案和主体列表；对未完成或无备案的主体按需补查。
 
@@ -81,6 +81,33 @@ http://[2001:db8::1]:8080
 冷却结束不代表入口自动恢复，需检测并按实际业务结果核验；官网检测成功不清零业务受限次数。重启、刷新认证和删除代理不会清空请求历史。仅收到共享冷却通知的其他入口不会被误隔离，也不会通过切换代理硬绕过 429。
 
 普通业务 HTTP 复用每入口连接池；连接失败的入口短暂冷却 15 秒，只在已配置池内恢复。增加本地槽位或 worker 数量不会增加同一入口的 ICP 数据库额度。API、worker 和 YMICP 必须使用同一数据库及相同的内部控制令牌。
+
+### Hunter 驱动的自动代理池
+
+“基础配置 → 代理池配置”同时维护两类入口：原有的手动代理（`manual_proxy_nodes`，用于首次引导和固定出口）与持久化的 Hunter 代理池（`proxy_pool_nodes`）。Hunter 代理池中的 `active` 节点会合并进 `require_proxy_urls()`，供企业数据源、ICP、子域名和 FOFA / Hunter 业务请求使用。
+
+- Hunter API Key 与子域名数据源共用 `subdomain_api_settings.hunter_key`；响应只返回 `****` 加后四位，不返回明文。
+- 请求固定走国内出口代理；没有可用代理时拒绝拉取，不静默直连。
+- `hunter_proxy_queries` 保存多条语法，支持增删改、启停和单条立即拉取；拉取结果按 `ip:port` 去重后写入 `proxy_pool_nodes`。
+- Hunter 请求不带 `start_time` / `end_time`，优先使用每日免费积分；`40204` 会显示“Hunter 权益积分不足，已回退免费额度”的可读提示。
+- 新节点先以 `probing` 入池，逐条复用 `probe_icp_proxy()` 访问备案官网；成功转 `active` 并记录毫秒延迟，首次失败直接 `dead`。
+- 默认每天拉取一次（最小 1 小时）、每 6 小时复检 active（最小 5 分钟）、连续失败 3 次转 `dead`、dead 超过 7 天自动删除。并发探测默认 20，配置上限 20；429 遵守 `IcpSharedRateLimited` 的全局共享冷却。
+
+内置默认语法由迁移 `043_hunter_proxy_pool.sql` 写入；`044_remove_broad_hunter_http_syntaxes.sql` 会清理早期草稿中的过宽 HTTP 语法并补写 CONNECT 语法。语法在 `2026-12-02` 以 `is_web=3`、`page=1`、`page_size=10`、国内出口代理各实测一次（`total` 为当时的 Hunter 返回值）：
+
+| 语法 | 用途 | 验证 total |
+| --- | --- | ---: |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国电信"` | SOCKS5 电信 | 509 |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国联通"` | SOCKS5 联通 | 172 |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.isp="中国移动"` | SOCKS5 移动 | 122 |
+| `protocol=="socks5"&&protocol.banner="Method: 0x00 (No authentication)"&&ip.country="CN"&&ip.port_count<"2"&&ip.port>="5000"` | SOCKS5 高频端口 | 226 |
+| `protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"` | HTTP 开放代理 | 96 |
+| `protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"&&ip.isp="中国电信"` | HTTP 开放代理 电信 | 81 |
+| `protocol=="http"&&protocol.banner="HTTP/1.1 200 Connection established"&&ip.country="CN"&&ip.isp="中国联通"` | HTTP 开放代理 联通 | 3 |
+
+HTTP 语法必须用 `HTTP/1.1 200 Connection established`（CONNECT 隧道响应）识别开放代理；只用 `protocol=="http"` 会匹配数千万台普通网站，不是代理。单条语法 `total` 超过 5000 会直接拒绝拉取并报“语法过宽，疑似未过滤代理特征”，防止把库打爆。
+
+语法可在前端编辑后立即重新拉取。批量拉取按 8 秒间隔发送，避免 Hunter 429；429 不消耗免费积分。
 
 ## 主体列表与备案补查
 
@@ -131,7 +158,7 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 
 ## 启动、升级与本地开发
 
-升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算和主体状态迁移 `033`～`042`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
+升级前先结束在途任务并备份 PostgreSQL；API / worker 启动时自动应用 SQL 迁移。当前版本包含代理池、共享预算、主体状态和 Hunter 代理池迁移 `033`～`044`，不要跳过或混用旧进程。升级保留历史云配置，但不会再调用云函数、启动 SeaMoon 网关或自动删除既有云资源。
 
 标准构建（裸进程 YMICP 已是默认）：
 

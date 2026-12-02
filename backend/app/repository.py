@@ -1198,12 +1198,17 @@ class Repository:
     async def get_runtime_config(self) -> dict[str, Any]:
         sessions = await self.pool.fetch("SELECT provider, cookie, expires_at, updated_at FROM provider_sessions")
         manual_proxies = await self.pool.fetch("SELECT * FROM manual_proxy_nodes ORDER BY created_at, id")
+        managed_proxies = await self.pool.fetch(
+            "SELECT id, url, status FROM proxy_pool_nodes WHERE status='active' "
+            "ORDER BY last_ok_at DESC NULLS LAST, created_at, id"
+        )
         subdomain_api = await self.pool.fetchrow(
             "SELECT * FROM subdomain_api_settings WHERE id=1"
         )
         return {
             "sessions": {row["provider"]: dict(row) for row in sessions},
             "manual_proxies": [dict(row) for row in manual_proxies],
+            "proxy_pool_nodes": [dict(row) for row in managed_proxies],
             "proxy_pool": "manual",
             "subdomain_api": dict(subdomain_api) if subdomain_api else {},
         }
@@ -1434,6 +1439,279 @@ class Repository:
             RETURNING *
             """,
             fofa_email, fofa_key, hunter_key,
+        )
+
+    # --- Hunter-managed proxy pool -------------------------------------
+
+    async def get_proxy_pool_settings(self) -> dict[str, Any]:
+        row = await self.pool.fetchrow("SELECT * FROM proxy_pool_settings WHERE id=1")
+        api = await self.pool.fetchrow("SELECT hunter_key FROM subdomain_api_settings WHERE id=1")
+        data = dict(row) if row is not None else {}
+        data["hunter_key"] = str(api["hunter_key"] or "") if api is not None else ""
+        return data
+
+    async def update_proxy_pool_settings(
+        self,
+        *,
+        hunter_key: str | None = None,
+        fetch_interval_seconds: int | None = None,
+        probe_interval_seconds: int | None = None,
+        probe_concurrency: int | None = None,
+        failure_threshold: int | None = None,
+        cleanup_days: int | None = None,
+    ) -> dict[str, Any]:
+        await self.pool.execute(
+            """
+            UPDATE proxy_pool_settings
+               SET fetch_interval_seconds=COALESCE($1, fetch_interval_seconds),
+                   probe_interval_seconds=COALESCE($2, probe_interval_seconds),
+                   probe_concurrency=COALESCE($3, probe_concurrency),
+                   failure_threshold=COALESCE($4, failure_threshold),
+                   cleanup_days=COALESCE($5, cleanup_days),
+                   updated_at=now()
+             WHERE id=1
+            """,
+            fetch_interval_seconds, probe_interval_seconds, probe_concurrency,
+            failure_threshold, cleanup_days,
+        )
+        if hunter_key is not None:
+            await self.pool.execute(
+                "UPDATE subdomain_api_settings SET hunter_key=$1, updated_at=now() WHERE id=1",
+                hunter_key,
+            )
+        return await self.get_proxy_pool_settings()
+
+    async def mark_proxy_pool_fetch(self, error: str = "") -> None:
+        await self.pool.execute(
+            """UPDATE proxy_pool_settings
+                  SET last_fetch_at=now(), last_error=$1, updated_at=now()
+                WHERE id=1""",
+            error,
+        )
+
+    async def mark_proxy_pool_probe(self, error: str = "") -> None:
+        await self.pool.execute(
+            """UPDATE proxy_pool_settings
+                  SET last_probe_at=now(), last_error=$1, updated_at=now()
+                WHERE id=1""",
+            error,
+        )
+
+    async def set_proxy_pool_error(self, error: str) -> None:
+        await self.pool.execute(
+            "UPDATE proxy_pool_settings SET last_error=$1, updated_at=now() WHERE id=1",
+            error,
+        )
+
+    async def list_proxy_pool_nodes(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> tuple[list[asyncpg.Record], int, dict[str, int]]:
+        rows = await self.pool.fetch(
+            """SELECT * FROM proxy_pool_nodes
+                WHERE ($1::text IS NULL OR status=$1)
+                  AND ($2::text IS NULL OR source=$2)
+                ORDER BY created_at DESC, id
+                LIMIT $3 OFFSET $4""",
+            status, source, limit, offset,
+        )
+        total = await self.pool.fetchval(
+            """SELECT count(*) FROM proxy_pool_nodes
+                WHERE ($1::text IS NULL OR status=$1)
+                  AND ($2::text IS NULL OR source=$2)""",
+            status, source,
+        )
+        grouped = await self.pool.fetch(
+            "SELECT status, count(*) AS count FROM proxy_pool_nodes GROUP BY status"
+        )
+        counts = {name: 0 for name in ("active", "probing", "dead")}
+        for row in grouped:
+            counts[str(row["status"])] = int(row["count"])
+        return rows, int(total or 0), counts
+
+    async def get_proxy_pool_node(self, node_id: UUID) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            "SELECT * FROM proxy_pool_nodes WHERE id=$1", node_id
+        )
+
+    async def proxy_pool_nodes_by_ids(self, node_ids: list[UUID]) -> list[asyncpg.Record]:
+        if not node_ids:
+            return []
+        return await self.pool.fetch(
+            "SELECT * FROM proxy_pool_nodes WHERE id=ANY($1::uuid[]) ORDER BY created_at, id",
+            node_ids,
+        )
+
+    async def due_proxy_pool_nodes(self, interval_seconds: int, limit: int = 500) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            """SELECT * FROM proxy_pool_nodes
+                WHERE (status='probing' AND (last_probe_at IS NULL
+                       OR last_probe_at < now() - $1 * interval '1 second'))
+                   OR (status='active' AND (last_probe_at IS NULL
+                       OR last_probe_at < now() - $1 * interval '1 second'))
+                ORDER BY last_probe_at NULLS FIRST, created_at
+                LIMIT $2""",
+            interval_seconds, limit,
+        )
+
+    async def upsert_hunter_proxy_nodes(
+        self, values: list[dict[str, str]], hunter_query: str
+    ) -> list[asyncpg.Record]:
+        if not values:
+            return []
+        return await self.pool.fetch(
+            """INSERT INTO proxy_pool_nodes (url, scheme, source, hunter_query, status, last_error)
+               SELECT p.url, p.scheme, 'hunter', $2, 'probing', ''
+                 FROM jsonb_to_recordset($1::jsonb) AS p(url TEXT, scheme TEXT)
+               ON CONFLICT (url) DO UPDATE SET
+                 hunter_query=CASE WHEN proxy_pool_nodes.source='hunter'
+                                   THEN EXCLUDED.hunter_query ELSE proxy_pool_nodes.hunter_query END,
+                 status='probing',
+                 last_error='',
+                 disabled_at=NULL
+               RETURNING *""",
+            json.dumps(values), hunter_query,
+        )
+
+    async def insert_manual_proxy_pool_nodes(
+        self, values: list[dict[str, str]]
+    ) -> list[asyncpg.Record]:
+        if not values:
+            return []
+        return await self.pool.fetch(
+            """INSERT INTO proxy_pool_nodes (url, scheme, source, hunter_query, status, last_error)
+               SELECT p.url, p.scheme, 'manual', '', 'probing', ''
+                 FROM jsonb_to_recordset($1::jsonb) AS p(url TEXT, scheme TEXT)
+               ON CONFLICT (url) DO NOTHING
+               RETURNING *""",
+            json.dumps(values),
+        )
+
+    async def set_proxy_pool_probe_result(
+        self,
+        node_id: UUID,
+        *,
+        success: bool,
+        latency_ms: int | None,
+        error: str,
+        failure_threshold: int,
+    ) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            """UPDATE proxy_pool_nodes
+                  SET status=CASE
+                        WHEN $2 THEN 'active'
+                        WHEN status='probing' THEN 'dead'
+                        WHEN fail_count + 1 >= $5 THEN 'dead'
+                        ELSE status END,
+                      latency_ms=CASE WHEN $2 THEN $3 ELSE latency_ms END,
+                      success_count=success_count + CASE WHEN $2 THEN 1 ELSE 0 END,
+                      fail_count=CASE WHEN $2 THEN 0 ELSE fail_count + 1 END,
+                      last_probe_at=now(),
+                      last_ok_at=CASE WHEN $2 THEN now() ELSE last_ok_at END,
+                      last_error=$4,
+                      disabled_at=CASE
+                        WHEN $2 THEN NULL
+                        WHEN status='probing' OR fail_count + 1 >= $5
+                          THEN COALESCE(disabled_at, now())
+                        ELSE disabled_at END
+                WHERE id=$1
+                RETURNING *""",
+            node_id, success, latency_ms, error, failure_threshold,
+        )
+
+    async def mark_proxy_pool_probe_skipped(self, node_id: UUID, error: str) -> None:
+        await self.pool.execute(
+            "UPDATE proxy_pool_nodes SET last_error=$2 WHERE id=$1",
+            node_id, error,
+        )
+
+    async def delete_proxy_pool_nodes(self, node_ids: list[UUID]) -> int:
+        if not node_ids:
+            return 0
+        result = await self.pool.execute(
+            "DELETE FROM proxy_pool_nodes WHERE id=ANY($1::uuid[])", node_ids
+        )
+        return int(str(result).split()[-1])
+
+    async def delete_dead_proxy_pool_nodes(self, days: int) -> int:
+        result = await self.pool.execute(
+            """DELETE FROM proxy_pool_nodes
+                WHERE status='dead'
+                  AND COALESCE(disabled_at, last_probe_at, created_at)
+                      < now() - $1 * interval '1 day'""",
+            max(0, int(days)),
+        )
+        return int(str(result).split()[-1])
+
+    async def list_hunter_proxy_queries(self) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            "SELECT * FROM hunter_proxy_queries ORDER BY created_at, id"
+        )
+
+    async def create_hunter_proxy_query(
+        self, *, syntax: str, label: str, page_size: int, pages: int, enabled: bool
+    ) -> asyncpg.Record:
+        return await self.pool.fetchrow(
+            """INSERT INTO hunter_proxy_queries (syntax, label, page_size, pages, enabled)
+               VALUES ($1, $2, $3, $4, $5)
+               RETURNING *""",
+            syntax, label, page_size, pages, enabled,
+        )
+
+    async def update_hunter_proxy_query(
+        self,
+        query_id: UUID,
+        *,
+        syntax: str,
+        label: str,
+        page_size: int,
+        pages: int,
+        enabled: bool,
+    ) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            """UPDATE hunter_proxy_queries
+                  SET syntax=$2, label=$3, page_size=$4, pages=$5, enabled=$6,
+                      updated_at=now()
+                WHERE id=$1
+                RETURNING *""",
+            query_id, syntax, label, page_size, pages, enabled,
+        )
+
+    async def delete_hunter_proxy_query(self, query_id: UUID) -> int:
+        result = await self.pool.execute(
+            "DELETE FROM hunter_proxy_queries WHERE id=$1", query_id
+        )
+        return int(str(result).split()[-1])
+
+    async def claim_hunter_proxy_query(self, query_id: UUID) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            """UPDATE hunter_proxy_queries
+                  SET running_at=now(), updated_at=now()
+                WHERE id=$1
+                  AND (running_at IS NULL OR running_at < now() - interval '15 minutes')
+                RETURNING *""",
+            query_id,
+        )
+
+    async def release_hunter_proxy_query(
+        self,
+        query_id: UUID,
+        *,
+        hit_count: int,
+        total: int,
+        error: str = "",
+    ) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            """UPDATE hunter_proxy_queries
+                  SET running_at=NULL, last_run_at=now(), last_hit_count=$2,
+                      last_total=$3, last_error=$4, updated_at=now()
+                WHERE id=$1
+                RETURNING *""",
+            query_id, hit_count, total, error,
         )
 
     async def list_provider_sessions(self) -> list[asyncpg.Record]:

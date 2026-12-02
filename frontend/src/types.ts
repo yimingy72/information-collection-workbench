@@ -246,3 +246,130 @@ export type IcpDomainRun = {
   created_at: string
   domains: string[]
 }
+
+export type ProxyPoolNode = {
+  id: string
+  url: string
+  scheme: 'http' | 'https' | 'socks5' | 'socks5h'
+  source: 'hunter' | 'manual'
+  hunter_query: string
+  status: 'active' | 'probing' | 'dead'
+  latency_ms?: number | null
+  success_count: number
+  fail_count: number
+  last_probe_at?: string | null
+  last_ok_at?: string | null
+  last_error: string
+  created_at: string
+  disabled_at?: string | null
+  has_credentials: boolean
+}
+
+export type ProxyPoolList = {
+  items: ProxyPoolNode[]
+  total: number
+  counts: Record<string, number>
+}
+
+export type ProxyPoolManualResult = {
+  added: number
+  duplicates: number
+  invalid: number
+  errors: { line: number; detail: string }[]
+  probing: number
+}
+
+export type ProxyPoolProbeItem = {
+  id: string
+  status: string
+  latency_ms?: number | null
+  error: string
+  skipped: boolean
+  success: boolean
+}
+
+export type ProxyPoolProbeResult = {
+  items: ProxyPoolProbeItem[]
+  ok: number
+  failed: number
+  skipped: number
+  limited: boolean
+  message: string
+}
+
+export type ProxyPoolNodeTest = {
+  status: 'ok'
+  node_id: string
+  latency_ms: number
+  target: string
+}
+
+export type HunterQuery = {
+  id: string
+  syntax: string
+  label: string
+  page_size: number
+  pages: number
+  enabled: boolean
+  running: boolean
+  last_run_at?: string | null
+  last_hit_count: number
+  last_total: number
+  last_error: string
+  created_at: string
+  updated_at: string
+}
+
+export type HunterQueryValues = {
+  syntax: string
+  label: string
+  page_size: number
+  pages: number
+  enabled: boolean
+}
+
+export type HunterQueryList = {
+  items: HunterQuery[]
+  total: number
+}
+
+export type HunterQueryRun = {
+  query: HunterQuery
+  total: number
+  records: number
+  added: number
+  probing: number
+  message: string
+}
+
+export type HunterBalance = {
+  configured: boolean
+  rest_free_point?: number | null
+  day_free_point?: number | null
+  rest_equity_point?: number | null
+  masked_key: string
+  egress: string
+}
+
+export type ProxyPoolSettings = {
+  hunter_key_masked: string
+  has_hunter_key: boolean
+  fetch_interval_seconds: number
+  probe_interval_seconds: number
+  probe_concurrency: number
+  failure_threshold: number
+  cleanup_days: number
+  last_fetch_at?: string | null
+  last_probe_at?: string | null
+  last_error: string
+  updated_at?: string | null
+}
+
+export type ProxyPoolSettingsValues = {
+  hunter_key?: string
+  fetch_interval_seconds: number
+  probe_interval_seconds: number
+  probe_concurrency: number
+  failure_threshold: number
+  cleanup_days: number
+}
