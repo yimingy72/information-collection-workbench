@@ -488,7 +488,7 @@ async def test_probe_failure_only_counts_at_the_tcp_layer(
     assert scheduler.live_egress_count() == (0 if counts else 1)
 
 
-# --- 6: a 429 retire must not condemn a pool the probes just proved alive ----
+# --- 6: an upstream 429 cools an exit, it never retires it ----------------
 
 
 ROUTES_70 = [f"socks5://10.0.0.{index}:1080" for index in range(70)]
@@ -503,116 +503,131 @@ async def _kill_every_exit(scheduler, routes):
             await scheduler.rotate(claimed, generation, failed=True, deadly=True)
 
 
-@pytest.mark.asyncio
-async def test_sweep_passes_revive_exits_even_if_a_429_retired_them_mid_sweep(virtual_time):
-    """68/70 probes pass, so the pool is alive no matter what ``retire`` said.
+def _configure_fast_icp_run(monkeypatch, *, concurrency=1, attempts=2, threshold=3):
+    monkeypatch.setattr(miit, "_build_egress_probe", lambda repo, config: None)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
+    monkeypatch.setattr(miit, "ICP_CONCURRENCY", concurrency)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", attempts)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_TIMEOUT_RETRIES", 0)
+    monkeypatch.setattr(miit, "ICP_COOLDOWN_MAX_REQUEUES", 0)
+    monkeypatch.setattr(miit.settings, "icp_egress_failure_threshold", threshold)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
 
-    Real incident (60.205.145.231:8001, 70 socks5 exits): the sweep logged
-    ``probed=70, passed=68, failed=2`` and the run still reported
-    「已重新探测 70 个出口，均不可用」, failing 1435 queued companies in 0.03 s
-    each. The exits were fine: an upstream 429 on an in-flight page had set
-    ``disabled`` on them while the sweep was running, and ``disabled`` outranks
-    the ``healthy`` state the probes had just written.
-    """
-    flaky = set(ROUTES_70[:2])
-    probes = []
 
-    async def probe(route):
-        probes.append(route)
-        if route not in flaky:
-            # A page request already in flight on another lane gets an
-            # upstream 429 and retires its exit during the sweep.
-            await scheduler.retire(scheduler.routes.index(route))
-        if route in flaky:
-            raise ProxyConnectionError("代理 TCP 连接失败或超时")
+def _capture_schedulers(monkeypatch):
+    created = []
 
-    scheduler = miit._IcpProxyPoolScheduler(
-        list(ROUTES_70), 5,
-        pause_seconds=0, min_interval_seconds=0,
-        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
-        success_threshold=2, probe=probe,
-    )
-    await _kill_every_exit(scheduler, ROUTES_70)
-    assert scheduler.live_egress_count() == 0
+    class CapturingScheduler(miit._IcpProxyPoolScheduler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
 
-    # No IcpEgressUnavailable: the sweep is allowed to lift a 429 retirement,
-    # because a probe that answered MIIT's homepage proves the exit is usable.
-    route, index, _ = await scheduler.acquire()
-    assert route in set(ROUTES_70) - flaky
-    await scheduler.release(index)
-    assert len(probes) == len(ROUTES_70)  # one probe per exit, not per company
-    assert scheduler.live_egress_count() >= 68
-    assert scheduler.recovery_swept == 0
-
-    # The rest of the queue keeps flowing: no instant mass failure afterwards.
-    for _ in range(5):
-        route, index, _ = await scheduler.acquire()
-        assert route in set(ROUTES_70) - flaky
-        await scheduler.release(index)
+    monkeypatch.setattr(miit, "_IcpProxyPoolScheduler", CapturingScheduler)
+    return created
 
 
 @pytest.mark.asyncio
-async def test_sweep_verdict_is_lifted_when_retires_land_after_the_probes(virtual_time):
-    async def probe(route):
-        return None
+async def test_upstream_429_defers_one_exit_and_keeps_it_selectable(
+    monkeypatch, virtual_time,
+):
+    """One 429 pushes ``cooldown_until`` by Retry-After; it does not retire."""
+    created = _capture_schedulers(monkeypatch)
+    calls = []
+    throttled = False
 
-    scheduler = miit._IcpProxyPoolScheduler(
-        list(ROUTES_70), 5,
-        pause_seconds=0, min_interval_seconds=0,
-        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
-        success_threshold=2, probe=probe,
-    )
-    await _kill_every_exit(scheduler, ROUTES_70)
-    assert scheduler.live_egress_count() == 0
+    async def page(client, name, pageno, **kwargs):
+        nonlocal throttled
+        calls.append(name)
+        if not throttled:
+            throttled = True
+            raise miit.IcpRateLimited(8, upstream=True)
+        return {"rows": [], "pages": 1, "total": 0}
 
-    # Every probe passed, and every exit was retired by a 429 right after its
-    # own success, so liveness is 0 again when the sweep finishes.
-    for budget in scheduler._budgets():
-        scheduler._record_probe_success(budget)
-        scheduler.disabled[budget] = True
-    assert scheduler.live_egress_count() == 0
+    _configure_fast_icp_run(monkeypatch, concurrency=1, attempts=2)
+    monkeypatch.setattr(miit, "_fetch_page", page)
 
-    scheduler._finish_recovery_sweep(len(ROUTES_70), 68)
+    errors = await miit.collect_icp(_Repo(1), uuid4(), ["A"])
 
-    # A sweep that revived at least one exit must leave the pool routable and
-    # must not arm the "已重新探测 N 个出口，均不可用" verdict.
-    assert scheduler.live_egress_count() > 0
-    assert scheduler.recovery_swept == 0
-    assert scheduler.recovery_swept_passed == 0
+    assert errors == []
+    assert calls == ["A", "A"]
+    scheduler = created[0]
+    # Virtual clock starts at 100; the advertised Retry-After was 8 seconds.
+    assert scheduler.cooldown_until[0] == pytest.approx(108)
+    assert scheduler.live_egress_count() == 1
+    assert scheduler.health[0].state != "dead"
+    assert scheduler.health[0].consecutive_failures == 0
+    # The cooldown expired, so the same exit is selectable again.
     route, index, _ = await scheduler.acquire()
-    assert route in ROUTES_70
+    assert route == "http://proxy0.test:8080"
     await scheduler.release(index)
 
 
 @pytest.mark.asyncio
-async def test_all_retired_pool_is_probed_instead_of_failing_the_run(virtual_time):
-    """A retire-only pool is not a dead pool: probe it, do not refuse to route."""
-    probes = []
+async def test_a_429_storm_over_70_exits_never_empties_the_pool(monkeypatch, virtual_time):
+    """Acceptance 2: a throttled pool keeps every exit live and routable."""
+    created = _capture_schedulers(monkeypatch)
+    calls = []
 
-    async def probe(route):
-        probes.append(route)
+    async def page(client, name, pageno, **kwargs):
+        calls.append(name)
+        raise miit.IcpRateLimited(8, upstream=True)
 
-    scheduler = miit._IcpProxyPoolScheduler(
-        list(ROUTES_70), 5,
-        pause_seconds=0, min_interval_seconds=0,
-        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
-        success_threshold=2, probe=probe,
-    )
-    for index in range(len(ROUTES_70)):
-        await scheduler.retire(index)
-    assert scheduler.live_egress_count() == 0
-    assert all(scheduler.disabled)
+    _configure_fast_icp_run(monkeypatch, concurrency=10, attempts=1)
+    # Lift the separate run-wide cooldown cap so every company really reaches
+    # a page and gets its own 429; the egress pool must survive all of them.
+    monkeypatch.setattr(miit, "ICP_RATE_LIMIT_MAX_PAUSES", 100)
+    monkeypatch.setattr(miit, "_fetch_page", page)
+    names = [f"C{index}" for index in range(60)]
 
-    route, index, _ = await scheduler.acquire()
-    assert route in ROUTES_70
-    await scheduler.release(index)
-    assert len(probes) == len(ROUTES_70)
-    assert not any(scheduler.disabled)
+    errors = await miit.collect_icp(_Repo(70), uuid4(), names)
+
+    assert sorted(calls) == sorted(names)
+    assert errors and "出口均已失效" not in errors[0]
+    assert "429" in errors[0]
+    scheduler = created[0]
     assert scheduler.live_egress_count() == len(ROUTES_70)
+    assert all(health.state != "dead" for health in scheduler.health)
+    assert all(health.consecutive_failures == 0 for health in scheduler.health)
+    cooled = [until for until in scheduler.cooldown_until if until > 0]
+    assert len(cooled) == len(names)
+    assert all(until >= 108 for until in cooled)
+    # No run-level retirement state survives the 429 wave.
+    assert not hasattr(scheduler, "disabled")
+    assert not hasattr(scheduler, "retire")
 
 
 @pytest.mark.asyncio
-async def test_retired_pool_error_names_the_429_isolation_not_a_broken_exit(virtual_time):
+async def test_repeated_429_cooldowns_never_remove_a_70_exit_pool(virtual_time):
+    """Acceptance 2 at scheduler level: 20 throttle rounds, zero deaths."""
+    scheduler = miit._IcpProxyPoolScheduler(
+        list(ROUTES_70), 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=lambda route: asyncio.sleep(0),
+    )
+
+    for _ in range(20):
+        for index in range(len(ROUTES_70)):
+            await scheduler.defer(index, 8)
+        assert scheduler.live_egress_count() == len(ROUTES_70)
+        assert all(health.state != "dead" for health in scheduler.health)
+        assert all(
+            until == pytest.approx(virtual_time.now + 8)
+            for until in scheduler.cooldown_until
+        )
+        virtual_time.now += 8
+
+    route, index, _ = await scheduler.acquire()
+    assert route in ROUTES_70
+    await scheduler.release(index)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_error_names_only_connection_level_death(virtual_time):
+    """A 429 cannot reach this error path any more: only dead exits can."""
     async def probe(route):
         raise ProxyConnectionError("代理 TCP 连接失败或超时")
 
@@ -622,19 +637,19 @@ async def test_retired_pool_error_names_the_429_isolation_not_a_broken_exit(virt
         failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
         success_threshold=2, probe=probe,
     )
-    for index in range(len(ROUTES_70)):
-        await scheduler.retire(index)
+    await _kill_every_exit(scheduler, ROUTES_70)
 
     with pytest.raises(miit.IcpEgressUnavailable) as raised:
         await scheduler.acquire()
     message = str(raised.value)
-    assert "本轮被 429 隔离 70 个" in message
+    assert "连续失败达到阈值" in message
     assert "已重新探测 70 个出口，均不可用" in message
-    assert "连续失败达到阈值" not in message
+    assert "429" not in message
+    assert "隔离" not in message
 
 
 @pytest.mark.asyncio
-async def test_sweep_only_lifts_the_retirement_of_an_exit_that_answered(virtual_time):
+async def test_sweep_revives_only_the_dead_exit_that_answered(virtual_time):
     async def probe(route):
         if route == "http://b.test:8080":
             # Reachable but a business answer: not death, and not proof either.
@@ -646,38 +661,37 @@ async def test_sweep_only_lifts_the_retirement_of_an_exit_that_answered(virtual_
         failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
         success_threshold=2, probe=probe,
     )
-    await scheduler.retire(0)
-    await scheduler.retire(1)
+    await _kill_every_exit(scheduler, ["http://a.test:8080", "http://b.test:8080"])
     assert scheduler.live_egress_count() == 0
 
     route, index, _ = await scheduler.acquire()
     assert route == "http://a.test:8080"
     await scheduler.release(index)
-    assert scheduler.disabled[0] is False
-    assert scheduler.disabled[1] is True
+    assert scheduler.health[0].state == "healthy"
+    assert scheduler.health[1].state == "dead"
     assert scheduler.live_egress_count() == 1
 
 
 @pytest.mark.asyncio
-async def test_run_keeps_querying_when_a_429_wave_retires_the_pool_mid_sweep(monkeypatch):
-    """The 1435-company incident end to end: prove the pool alive, keep going.
+async def test_run_keeps_querying_when_a_429_wave_cools_the_pool_mid_sweep(monkeypatch):
+    """A 429 wave during the sweep must not fail every queued company.
 
     Two exits die from connect-level page failures, the sweep probes both and
-    both answer, and a 429 wave retires them while that sweep is finishing. The
-    old code reported 「已重新探测 2 个出口，均不可用」 and failed every queued
-    company; the run must instead keep handing out lanes.
+    both answer, and a 429 wave cools them while that sweep is finishing. The
+    run must wait out the short cooldown and keep handing out lanes, not report
+    「已重新探测 2 个出口，均不可用」.
     """
     pages: list[str] = []
-    retires: list[int] = []
+    cools: list[int] = []
 
-    class RetiringScheduler(miit._IcpProxyPoolScheduler):
+    class CoolingScheduler(miit._IcpProxyPoolScheduler):
         async def _probe_indices(self, indices, **kwargs):
             summary = await super()._probe_indices(indices, **kwargs)
-            if self.recovery_sweep_running and not retires:
+            if self.recovery_sweep_running and not cools:
                 # In-flight page requests come back with an upstream 429.
                 for index in range(len(self.routes)):
-                    retires.append(index)
-                    await self.retire(index)
+                    cools.append(index)
+                    await self.defer(index, 0.01)
             return summary
 
     async def probe(route):
@@ -689,21 +703,13 @@ async def test_run_keeps_querying_when_a_429_wave_retires_the_pool_mid_sweep(mon
             raise miit.IcpPageError("HTTP 请求异常：ConnectError")
         return {"rows": [], "pages": 1, "total": 0}
 
-    monkeypatch.setattr(miit, "_IcpProxyPoolScheduler", RetiringScheduler)
+    _configure_fast_icp_run(monkeypatch, concurrency=2, attempts=2, threshold=1)
+    monkeypatch.setattr(miit, "_IcpProxyPoolScheduler", CoolingScheduler)
     monkeypatch.setattr(miit, "_build_egress_probe", lambda repo, config: probe)
     monkeypatch.setattr(miit, "_fetch_page", page)
-    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
-    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
-    monkeypatch.setattr(miit, "ICP_PROXY_TIMEOUT_RETRIES", 0)
-    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 2)
-    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
-    monkeypatch.setattr(miit, "ICP_CONCURRENCY", 2)
-    monkeypatch.setattr(miit.settings, "icp_egress_failure_threshold", 1)
-    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
-    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
 
     errors = await miit.collect_icp(_Repo(2), uuid4(), ["A", "B"])
 
-    assert retires, "the 429 wave must have retired the whole pool"
+    assert cools, "the 429 wave must have cooled the whole pool"
     assert errors == []
     assert len(pages) > 2
