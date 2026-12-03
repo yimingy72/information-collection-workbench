@@ -123,6 +123,14 @@ ICP_PROXY_TIMEOUT_RETRIES = 2
 # change. Old cache rows remain available for audit but can no longer suppress
 # a live query after the algorithm changes.
 ICP_CACHE_VERSION = "miit-web-page26-record-key-v1"
+# The pre-lane liveness probe is one cheap TCP + homepage round trip per exit
+# and must not queue behind the expensive JSL/captcha warmup. Sharing the
+# warmup slots (4) made 73 exits spend ~100 s probing before the first live
+# query was even sent, so the probe gets its own, wider budget. Recovery
+# probes reuse the same knob.
+ICP_PROBE_CONCURRENCY = _env_int(
+    "ICP_PROBE_CONCURRENCY", settings.icp_probe_concurrency, minimum=1, maximum=64
+)
 # Soft-fail entry warmup before live queries; respects YMICP SharedIcpLimiter.
 # Lanes are activated one by one as they warm, so a big pool never blocks the
 # first query behind ceil(proxies / concurrency) cold handshakes.
@@ -491,10 +499,16 @@ class _IcpProxyPoolScheduler:
     async def _probe_indices(
         self, indices: list[int], *, run_id: UUID | None = None, only_due: bool = False,
     ) -> dict[str, int]:
-        """Best-effort concurrent probes; never raises into the run."""
+        """Best-effort concurrent probes; never raises into the run.
+
+        Probes are cheap and get ``ICP_PROBE_CONCURRENCY`` instead of the
+        expensive warmup budget; each distinct exit is still probed once and
+        keeps the normal health state machine.
+        """
         targets = list(dict.fromkeys(indices))
         summary = {"probed": len(targets), "passed": 0, "failed": 0, "skipped": 0}
-        semaphore = asyncio.Semaphore(max(1, ICP_WARMUP_CONCURRENCY))
+        concurrency = max(1, ICP_PROBE_CONCURRENCY)
+        semaphore = asyncio.Semaphore(concurrency)
 
         async def probe_one(index: int) -> None:
             budget = self.budget_indices[index]
@@ -543,7 +557,9 @@ class _IcpProxyPoolScheduler:
 
         await asyncio.gather(*(probe_one(index) for index in targets))
         log.info("icp_egress_probe_summary=%s", json.dumps({
-            "run_id": str(run_id) if run_id else None, **summary,
+            "run_id": str(run_id) if run_id else None,
+            "concurrency": concurrency,
+            **summary,
         }, ensure_ascii=False))
         return summary
 

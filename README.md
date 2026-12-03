@@ -76,6 +76,7 @@ http://[2001:db8::1]:8080
 | 会话复用 | 同一代理在有效期内跨任务复用连接和认证；验证码认证最多复用 5 次，并预留 5 秒发送余量；临过期（约 8 秒内）或第 4 次使用后主动续期，避免下一页冷启动 |
 | 入口预热 | 有实时 ICP 查询时，worker 对可用入口调用 YMICP `POST /internal/warmup`（JSL + 验证码写入会话池）；仍走 SharedIcpLimiter / HTTP 预算，失败不阻断查询 |
 | 预热流水线 | 预热与查询同时开始：哪个入口先热就先投递企业，剩余入口在后台继续预热；不再等全部入口热完。`ICP_WARMUP_CONCURRENCY` 默认 4 |
+| 入口存活探测 | 车道分配前对每个出口做一次 TCP + 工信部首页探测；探测并发 `ICP_PROBE_CONCURRENCY` 默认 20（1～64），不占用预热槽位。73 个出口原 4 并发实测约 100 秒，默认 20 并发预期约 20 秒，不再让首条 ICP 查询等 100 秒 |
 | 失败补查 | 主队列和轮内重试结束后，仍失败的主体再跑一整轮（`ICP_COMPANY_RETRY_ROUNDS`，默认 1，0 关闭），优先落在未失败入口的新代次会话上；两轮都失败才计入 partial 并写「二轮重试仍失败」 |
 | 主体最终状态 | 每个主体落库 pending / complete（有记录）/ zero（明确无备案）/ failed（含原因）；可按 run_id 统计总数与各状态计数，补查成功后旧状态被覆盖 |
 | 冷热观测 | `icp_page_result` / `icp_page_fetch` / `icp_warmup_*` 记录 `page_kind`（cold/warm）、认证年龄、剩余有效期、uses、续期标记与分段耗时；响应可带脱敏 `diagnostics` |
@@ -184,7 +185,7 @@ docker compose -p asset-workbench \
   --profile container-icp up -d --build
 ```
 
-`ICP_CONCURRENCY`、`ICP_WARMUP_CONCURRENCY`、`ICP_WARMUP_TIMEOUT_SECONDS`、`ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 已改为 API / worker 的环境变量；真正限制单入口节奏的仍是 PostgreSQL 共享预算（全局 40 在途、每入口 5 页 / 8 秒）。调小间隔或冷却会更快撞 429 / 创宇盾。调整方法、参数影响和回滚步骤见 [运行与排障](docs/OPERATIONS.md#裸进程部署-ymicp)。
+`ICP_CONCURRENCY`、`ICP_WARMUP_CONCURRENCY`、`ICP_PROBE_CONCURRENCY`、`ICP_WARMUP_TIMEOUT_SECONDS`、`ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 已改为 API / worker 的环境变量；真正限制单入口节奏的仍是 PostgreSQL 共享预算（全局 40 在途、每入口 5 页 / 8 秒）。调小间隔或冷却会更快撞 429 / 创宇盾。调整方法、参数影响和回滚步骤见 [运行与排障](docs/OPERATIONS.md#裸进程部署-ymicp)。
 
 宿主机构建前端，再使用 `Dockerfile.local`：
 
@@ -234,9 +235,9 @@ npm run build
 | `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口最小请求间隔；调小更快但共享预算仍强制 0.4 秒，且更易触发 429 / WAF |
 | `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满后本地冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易触发 429 / WAF，调大更保守 |
 | `ICP_EGRESS_FAILURE_THRESHOLD` / `ICP_EGRESS_PROBE_FIRST_SECONDS` / `ICP_EGRESS_RECOVERY_SECONDS` / `ICP_EGRESS_SUCCESS_THRESHOLD` | 3 / 60 / 600 / 2 | 出口健康：连续失败 3 次标 `dead` 且不再选路；选路需要容量时，首次恢复探测在 60 秒后，失败按 60 / 120 / 240 … 指数退避到 600 秒，探测成功立即复活并清零计数；失败过的出口连续成功 2 次回到 `healthy` |
-| `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` | true / 3 / 8 | 车道分配前的廉价存活探测（TCP + 工信部首页，接受 200 / 521）；失败立即重试一次，两次都失败只记一次失败并降级为 `suspect`；冷启动页面失败不计入 `dead` 阈值；探测同样计入共享页面预算 |
+| `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` / `ICP_PROBE_CONCURRENCY` | true / 3 / 8 / 20 | 车道分配前的廉价存活探测（TCP + 工信部首页，接受 200 / 521）；失败立即重试一次，两次都失败只记一次失败并降级为 `suspect`；冷启动页面失败不计入 `dead` 阈值；探测同样计入共享页面预算。探测并发默认 20（1～64），与预热并发分开：73 个出口原 4 并发实测约 100 秒，默认 20 并发预期约 20 秒，不再占住预热槽位拖慢首条查询 |
 | `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败多少次后置为 `dead` 并退出选路；此前只置 `error` 且仍参与选路。任何探测都不会修改 `enabled` |
-| `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 4 / 60 | API / worker 批次并发、入口预热并发 / 超时；预热完成的 lane 立即开始查询；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
+| `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_PROBE_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 4 / 20 / 60 | API / worker 批次并发、入口预热并发、存活探测并发 / 预热超时；预热完成的 lane 立即开始查询；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
 | `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭 |

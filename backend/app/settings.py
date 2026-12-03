@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     icp_probe_enabled: bool = True
     icp_probe_connect_timeout_seconds: float = Field(default=3.0, ge=1.0, le=15.0)
     icp_probe_http_timeout_seconds: float = Field(default=8.0, ge=1.0, le=60.0)
+    # Probing is one cheap TCP + homepage request per exit, so it must not
+    # share the heavy JSL/captcha warmup budget: 73 exits on 4 warmup slots
+    # spent ~100 s probing before the first live query. Warming itself keeps
+    # using ICP_WARMUP_CONCURRENCY.
+    icp_probe_concurrency: int = Field(default=20, ge=1, le=64)
     # A probe failure is transient: the proxy keeps routing until this many
     # *consecutive* failures quarantine it (status=dead). ``enabled`` is the
     # user's intent and is never changed by a probe.

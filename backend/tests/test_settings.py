@@ -208,6 +208,16 @@ def test_icp_egress_health_rejects_out_of_range(field, value):
         Settings(_env_file=None, **{field: value})
 
 
+def test_icp_probe_concurrency_default_and_bounds(monkeypatch):
+    monkeypatch.delenv("ICP_PROBE_CONCURRENCY", raising=False)
+    assert Settings(_env_file=None).icp_probe_concurrency == 20
+    assert Settings(_env_file=None, icp_probe_concurrency=1).icp_probe_concurrency == 1
+    assert Settings(_env_file=None, icp_probe_concurrency=64).icp_probe_concurrency == 64
+    for value in (0, 65):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, icp_probe_concurrency=value)
+
+
 def test_icp_retry_rounds_default_and_bounds(monkeypatch):
     monkeypatch.delenv("ICP_COMPANY_RETRY_ROUNDS", raising=False)
     assert Settings(_env_file=None).icp_company_retry_rounds == 1
