@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     icp_egress_probe_first_seconds: float = Field(default=60.0, ge=10.0, le=600.0)
     icp_egress_recovery_seconds: float = Field(default=600.0, ge=30.0, le=3600.0)
     icp_egress_success_threshold: int = Field(default=2, ge=1, le=5)
+    # A consecutive-failure count older than this is forgotten before the next
+    # failure is counted. 70 exits serve tens of thousands of pages per run, so
+    # occasional blips are normal; carrying a stale count across runs turned
+    # the first 429 of the next run into an immediate quarantine.
+    icp_egress_failure_decay_seconds: float = Field(default=300.0, ge=30.0, le=3600.0)
     # Cheap TCP + MIIT homepage probe before handing an exit a page lane. Each
     # probe retries once immediately; disabled probes never quarantine an exit.
     icp_probe_enabled: bool = True

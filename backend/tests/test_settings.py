@@ -125,6 +125,7 @@ def test_icp_egress_health_defaults(monkeypatch):
         "ICP_EGRESS_PROBE_FIRST_SECONDS",
         "ICP_EGRESS_RECOVERY_SECONDS",
         "ICP_EGRESS_SUCCESS_THRESHOLD",
+        "ICP_EGRESS_FAILURE_DECAY_SECONDS",
         "ICP_PROBE_ENABLED",
         "ICP_PROBE_CONNECT_TIMEOUT_SECONDS",
         "ICP_PROBE_HTTP_TIMEOUT_SECONDS",
@@ -135,6 +136,8 @@ def test_icp_egress_health_defaults(monkeypatch):
     assert configured.icp_egress_probe_first_seconds == 60.0
     assert configured.icp_egress_recovery_seconds == 600.0
     assert configured.icp_egress_success_threshold == 2
+    # Failure counts expire so a previous run's leftovers cannot kill an exit.
+    assert configured.icp_egress_failure_decay_seconds == 300.0
     assert configured.icp_probe_enabled is True
     assert configured.icp_probe_connect_timeout_seconds == 3.0
     assert configured.icp_probe_http_timeout_seconds == 8.0
@@ -145,6 +148,7 @@ def test_icp_egress_health_reads_environment(monkeypatch):
     monkeypatch.setenv("ICP_EGRESS_PROBE_FIRST_SECONDS", "45")
     monkeypatch.setenv("ICP_EGRESS_RECOVERY_SECONDS", "900")
     monkeypatch.setenv("ICP_EGRESS_SUCCESS_THRESHOLD", "3")
+    monkeypatch.setenv("ICP_EGRESS_FAILURE_DECAY_SECONDS", "120")
     monkeypatch.setenv("ICP_PROBE_ENABLED", "false")
     monkeypatch.setenv("ICP_PROBE_CONNECT_TIMEOUT_SECONDS", "5")
     monkeypatch.setenv("ICP_PROBE_HTTP_TIMEOUT_SECONDS", "12")
@@ -153,6 +157,7 @@ def test_icp_egress_health_reads_environment(monkeypatch):
     assert configured.icp_egress_probe_first_seconds == 45.0
     assert configured.icp_egress_recovery_seconds == 900.0
     assert configured.icp_egress_success_threshold == 3
+    assert configured.icp_egress_failure_decay_seconds == 120.0
     assert configured.icp_probe_enabled is False
     assert configured.icp_probe_connect_timeout_seconds == 5.0
     assert configured.icp_probe_http_timeout_seconds == 12.0
@@ -165,10 +170,12 @@ def test_icp_egress_health_accepts_inclusive_bounds():
         icp_egress_probe_first_seconds=10.0,
         icp_egress_recovery_seconds=30.0,
         icp_egress_success_threshold=1,
+        icp_egress_failure_decay_seconds=30.0,
         icp_probe_connect_timeout_seconds=1.0,
         icp_probe_http_timeout_seconds=1.0,
     )
     assert configured.icp_egress_failure_threshold == 1
+    assert configured.icp_egress_failure_decay_seconds == 30.0
     assert configured.icp_egress_probe_first_seconds == 10.0
     assert configured.icp_probe_connect_timeout_seconds == 1.0
 
@@ -178,10 +185,12 @@ def test_icp_egress_health_accepts_inclusive_bounds():
         icp_egress_probe_first_seconds=600.0,
         icp_egress_recovery_seconds=3600.0,
         icp_egress_success_threshold=5,
+        icp_egress_failure_decay_seconds=3600.0,
         icp_probe_connect_timeout_seconds=15.0,
         icp_probe_http_timeout_seconds=60.0,
     )
     assert configured.icp_egress_failure_threshold == 10
+    assert configured.icp_egress_failure_decay_seconds == 3600.0
     assert configured.icp_egress_probe_first_seconds == 600.0
     assert configured.icp_probe_http_timeout_seconds == 60.0
 
@@ -197,6 +206,8 @@ def test_icp_egress_health_accepts_inclusive_bounds():
         ("icp_egress_recovery_seconds", 3600.1),
         ("icp_egress_success_threshold", 0),
         ("icp_egress_success_threshold", 6),
+        ("icp_egress_failure_decay_seconds", 29.9),
+        ("icp_egress_failure_decay_seconds", 3600.1),
         ("icp_probe_connect_timeout_seconds", 0.9),
         ("icp_probe_connect_timeout_seconds", 15.1),
         ("icp_probe_http_timeout_seconds", 0.9),

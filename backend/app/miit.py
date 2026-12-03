@@ -5,6 +5,7 @@ import hashlib
 import logging
 import json
 import os
+import re
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
@@ -25,6 +26,7 @@ from app.proxy_pool import (
     ICP_PROBE_URL,
     PROXY_STATUS_DEAD,
     ProxyPoolError,
+    is_connection_failure,
     manual_proxy_url,
     probe_egress,
     redact_proxy_error,
@@ -144,8 +146,9 @@ class IcpPageError(RuntimeError):
     """An ICP page request failed.
 
     ``page_kind`` mirrors YMICP's cold/warm session diagnostics. A cold page
-    pays the JSL + captcha + 创宇盾 handshake and is slow by design, so its
-    failure must not be counted as proof that the exit is dead.
+    pays the JSL + captcha + 创宇盾 handshake and is slow by design. It is a
+    diagnostic label only: quarantining an exit is decided by the failure
+    class (``egress_failure_is_connect_level``), not by the page kind.
     """
 
     page_kind: str = "warm"
@@ -174,8 +177,58 @@ class IcpWafBlocked(IcpPageError):
         super().__init__(message)
 
 
+class IcpEgressConnectFailed(IcpPageError):
+    """The exit could not be reached at the connection layer.
+
+    Only this class (and text that carries connection-level evidence) may
+    count toward an exit being dead. A rate limit, a WAF block, an HTTP status
+    answer, a page timeout or a malformed payload all come from an exit that
+    is still reachable.
+    """
+
+
 class IcpEgressUnavailable(IcpPageError):
     """Every configured exit is dead; an immediate retry cannot succeed."""
+
+
+# A 429 is a throttle, not proof of death. The 2026-12 incident: a page failure
+# whose text was "HTTP 429：ICP 共享冷却中；retry_after=…" contains no 创宇盾, so
+# it was classified deadly, and 70 exits were quarantined within nine minutes.
+# The 2546 remaining companies then failed in 0.03 s each without sending a
+# single page request. Classification is now positive-evidence only.
+_EGRESS_NON_FATAL_MARKERS = ("创宇盾", "429")
+_EGRESS_HTTP_ANSWER = re.compile(r"\bhttp [45]\d\d")
+
+
+def egress_failure_is_connect_level(error: BaseException | None) -> bool:
+    """Only a connection-level failure counts toward an exit being dead.
+
+    Non-fatal (downgrade to ``suspect``, reroute, keep the exit in the pool):
+    HTTP 429 of any wording, HTTP 403 / 5xx, 创宇盾 / WAF, page timeouts, JSON
+    / payload problems, and anything the exit answered at all.
+    Fatal (increments ``consecutive_failures``): TCP refused / timed out,
+    ``ConnectError`` / ``ConnectTimeout`` / ``ProxyError``.
+    """
+    if isinstance(
+        error,
+        (
+            IcpRateLimited,
+            IcpEntryCooling,
+            IcpWafBlocked,
+            IcpEgressUnavailable,
+        ),
+    ):
+        return False
+    if isinstance(error, IcpEgressConnectFailed):
+        return True
+    if error is None:
+        return False
+    detail = str(error).casefold()
+    if any(marker in detail for marker in _EGRESS_NON_FATAL_MARKERS):
+        return False
+    if _EGRESS_HTTP_ANSWER.search(detail):
+        return False
+    return is_connection_failure(error)
 
 
 _icp_cooldowns: WeakKeyDictionary = WeakKeyDictionary()
@@ -301,6 +354,7 @@ class _IcpProxyPoolScheduler:
         recovery_seconds: float | None = None,
         success_threshold: int | None = None,
         probe_first_seconds: float | None = None,
+        failure_decay_seconds: float | None = None,
         probe: Callable[[str], Awaitable[None]] | None = None,
         wait_for_activation: bool = False,
     ) -> None:
@@ -340,6 +394,18 @@ class _IcpProxyPoolScheduler:
         self.success_threshold = max(
             1, int(success_threshold or settings.icp_egress_success_threshold)
         )
+        # Consecutive-failure counts expire. 70 exits serve tens of thousands
+        # of pages per run, so an occasional blip is normal; a count left over
+        # from the previous run made the first 429 of the next run quarantine
+        # an exit one second after its probe finished.
+        self.failure_decay_seconds = max(
+            1.0,
+            float(
+                failure_decay_seconds
+                if failure_decay_seconds is not None
+                else settings.icp_egress_failure_decay_seconds
+            ),
+        )
         self.probe = probe or _probe_egress_route
         # Per-egress request window + health. Indexed by ``budget_indices[lane]``.
         self.used = [0 for _ in self.egresses]
@@ -356,6 +422,12 @@ class _IcpProxyPoolScheduler:
         self.lane_ready = [not wait_for_activation for _ in self.routes]
         self.cursor = 0
         self.active = 0
+        # Pool-wide recovery sweep: when every exit is quarantined, one caller
+        # re-probes the whole pool synchronously instead of failing every
+        # queued company. ``recovery_swept`` counts the exits of the last sweep
+        # so the error can say what was retried.
+        self.recovery_sweep_running = False
+        self.recovery_swept = 0
         self.condition = asyncio.Condition()
         self.changed = asyncio.Event()
 
@@ -377,14 +449,35 @@ class _IcpProxyPoolScheduler:
         budget = self.budget_indices[index]
         return not self.disabled[budget] and self.health[budget].state != "dead"
 
+    def _decay_failures(self, health: _EgressHealth, now: float) -> None:
+        """Forget failures older than the decay window; keep dead exits dead.
+
+        A dead exit is only revived by a probe, so its counter is left alone
+        and the probe cadence keeps driving recovery.
+        """
+        if health.state == "dead" or health.consecutive_failures <= 0:
+            return
+        if health.last_fail_at and now - health.last_fail_at >= self.failure_decay_seconds:
+            health.consecutive_failures = 0
+
     def health_snapshot(self) -> list[dict[str, Any]]:
-        return [
-            {"route": redact_proxy_url(self.egresses[budget]), **self.health[budget].snapshot()}
-            for budget in self._budgets()
-        ]
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:  # sync callers see the raw counters
+            now = None
+        snapshot = []
+        for budget in self._budgets():
+            health = self.health[budget]
+            if now is not None:
+                self._decay_failures(health, now)
+            snapshot.append(
+                {"route": redact_proxy_url(self.egresses[budget]), **health.snapshot()}
+            )
+        return snapshot
 
     def _ready(self, index: int, now: float) -> bool:
         budget = self.budget_indices[index]
+        self._decay_failures(self.health[budget], now)
         return (
             self.lane_ready[index]
             and not self.busy[index]
@@ -433,10 +526,12 @@ class _IcpProxyPoolScheduler:
         if health.state == "dead":
             return
         health.successes = 0
-        if counts_toward_dead:
+        self._decay_failures(health, now)
+        counts = deadly and counts_toward_dead
+        if counts:
             health.consecutive_failures += 1
         health.last_fail_at = now
-        if deadly and counts_toward_dead and health.consecutive_failures >= self.failure_threshold:
+        if counts and health.consecutive_failures >= self.failure_threshold:
             health.state = "dead"
             health.probe_failures = 0
             log.warning("icp_egress_dead=%s", json.dumps({
@@ -457,7 +552,7 @@ class _IcpProxyPoolScheduler:
         health.last_ok_at = now
         self.successful[budget] = True
 
-    def _record_probe_failure(self, budget: int) -> None:
+    def _record_probe_failure(self, budget: int, error: BaseException | None = None) -> None:
         now = asyncio.get_running_loop().time()
         health = self.health[budget]
         self.successful[budget] = False
@@ -471,10 +566,12 @@ class _IcpProxyPoolScheduler:
                 "next_probe_in_seconds": self._recovery_delay(health),
             }, ensure_ascii=False))
             return
-        # One failed probe is evidence, not proof: public proxies blip. It
-        # increments the same threshold as a page failure and only quarantines
-        # the exit after icp_egress_failure_threshold consecutive failures.
-        self._record_failure(budget)
+        # One failed probe is evidence, not proof: public proxies blip. Only a
+        # connection-level failure (TCP refused / timed out, failed tunnel) may
+        # count toward death; an HTTP-layer timeout or a non-200/521 answer is
+        # a business failure and only downgrades the exit to suspect.
+        fatal = is_connection_failure(error)
+        self._record_failure(budget, deadly=fatal, counts_toward_dead=fatal)
 
     async def activate_lane(self, index: int) -> None:
         """Make one warmed lane eligible; budgets and cooldowns are untouched."""
@@ -525,7 +622,7 @@ class _IcpProxyPoolScheduler:
                     except ProxyPoolError as exc:
                         summary["failed"] += 1
                         async with self.condition:
-                            self._record_probe_failure(budget)
+                            self._record_probe_failure(budget, exc)
                             self.condition.notify_all()
                             self.changed.set()
                         log.warning("icp_egress_probe=%s", json.dumps({
@@ -599,12 +696,58 @@ class _IcpProxyPoolScheduler:
         self.busy[index] = True
         return self.routes[index], index, self.generations[index]
 
+    def _one_lane_per_egress(self) -> list[int]:
+        """Lane indices covering every distinct exit exactly once.
+
+        Retired exits are skipped: a 429 retired them for this run, so probing
+        them again would only spend their shared page budget.
+        """
+        first_lane: dict[int, int] = {}
+        for index, budget in enumerate(self.budget_indices):
+            if self.disabled[budget]:
+                continue
+            first_lane.setdefault(budget, index)
+        return list(first_lane.values())
+
+    def _begin_recovery_sweep(self) -> bool:
+        """Claim the pool-wide recovery probe.
+
+        Returns ``False`` when another caller already owns it; that caller
+        waits for the result instead of probing the same 70 exits again.
+        """
+        if self.recovery_sweep_running:
+            return False
+        self.recovery_sweep_running = True
+        return True
+
+    def _finish_recovery_sweep(self, probed: int) -> None:
+        self.recovery_sweep_running = False
+        # A sweep that revived an exit ends this death episode, so the next one
+        # gets its own free full probe. While every exit stays dead, remember
+        # the count so the error can report it and the next queued company
+        # does not re-probe the pool.
+        self.recovery_swept = 0 if self.live_egress_count() else max(0, int(probed))
+
+    def _unavailable_error(self) -> IcpEgressUnavailable:
+        swept = (
+            f"已重新探测 {self.recovery_swept} 个出口，均不可用；"
+            if self.recovery_swept
+            else ""
+        )
+        return IcpEgressUnavailable(
+            "ICP 代理出口均已失效（连续失败达到阈值），已停止选路；"
+            f"{swept}"
+            f"{self.probe_first_seconds:g} 秒后开始恢复探测，"
+            f"失败按指数退避至 {self.recovery_seconds:g} 秒"
+        )
+
     async def acquire(self, preferred_index: int | None = None) -> tuple[str, int, int]:
         if not self.routes:
             raise IcpPageError("暂无可用 HTTP / SOCKS5 代理")
         while True:
             delay = 0.0
             recovery: list[int] = []
+            sweep = False
             async with self.condition:
                 budgets = self._budgets()
                 if all(self.disabled[budget] for budget in budgets):
@@ -625,13 +768,23 @@ class _IcpProxyPoolScheduler:
                     self.cursor = (index + 1) % len(self.routes)
                     return self._claim(index, now)
                 recovery = [i for i in range(len(self.routes)) if self._probe_due(i, now)]
-                if not recovery:
-                    if self.live_egress_count() == 0:
-                        raise IcpEgressUnavailable(
-                            "ICP 代理出口均已失效（连续失败达到阈值），已停止选路；"
-                            f"{self.probe_first_seconds:g} 秒后开始恢复探测，"
-                            f"失败按指数退避至 {self.recovery_seconds:g} 秒"
-                        )
+                if self.live_egress_count() == 0:
+                    # Every exit is quarantined. A pool-wide "dead" is far more
+                    # often a transient (a 429 / WAF storm, an adapter blip)
+                    # than 70 broken proxies, so re-probe the whole pool
+                    # synchronously once before failing the run. The probe is
+                    # cheap: TCP + one homepage per exit, 20 concurrent, so 70
+                    # exits take about 20s. Further sweeps follow the normal
+                    # exponential recovery cadence, so 2547 queued companies do
+                    # not each re-probe the pool.
+                    if self.recovery_swept and not recovery:
+                        raise self._unavailable_error()
+                    if self._begin_recovery_sweep():
+                        sweep = True
+                    else:
+                        await self.condition.wait()
+                        continue
+                if not recovery and not sweep:
                     wait_for = min(
                         (
                             ready_at - now
@@ -649,6 +802,19 @@ class _IcpProxyPoolScheduler:
                         continue
                     delay = wait_for
                     self.changed.clear()
+            if sweep:
+                # Probing performs network I/O; never hold the condition lock.
+                probed = 0
+                try:
+                    summary = await self._probe_indices(self._one_lane_per_egress())
+                    probed = int(summary.get("probed", 0))
+                finally:
+                    # A cancelled sweep must not strand waiters on the flag.
+                    async with self.condition:
+                        self._finish_recovery_sweep(probed)
+                        self.condition.notify_all()
+                        self.changed.set()
+                continue
             if recovery:
                 # Probing performs network I/O; never hold the timer wait.
                 await self._probe_indices(recovery, only_due=True)
@@ -908,7 +1074,7 @@ async def _warmup_ready_proxies(
 
 
 def _tag_page_kind(error: IcpPageError, started: float) -> IcpPageError:
-    """Classify a failed page so cold handshakes do not look like dead exits."""
+    """Record cold/warm for diagnostics; death is decided by failure class."""
     elapsed = asyncio.get_running_loop().time() - started
     error.page_kind = "cold" if elapsed >= ICP_COLD_PAGE_SECONDS else "warm"
     return error
@@ -1027,6 +1193,15 @@ async def _fetch_page(
             }
     except IcpPageError as exc:
         raise _tag_page_kind(exc, fetch_started)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+        # Positive evidence that the exit could not be reached. This is the
+        # only page failure allowed to count toward an exit being dead.
+        raise _tag_page_kind(
+            IcpEgressConnectFailed(
+                f"代理出口连接失败：{redact_proxy_error(exc) or type(exc).__name__}"
+            ),
+            fetch_started,
+        ) from exc
     except httpx.TimeoutException as exc:
         raise _tag_page_kind(
             IcpPageError(f"请求超时（不超过 {timeout_seconds:g} 秒）"), fetch_started
@@ -1543,7 +1718,15 @@ async def _collect_icp_from_queue(
                             detail = str(exc)
                             waf_hit = "创宇盾" in detail
                             timeout_hit = "超时" in detail
-                            cold_page = getattr(exc, "page_kind", "warm") == "cold"
+                            # Only a connection-level failure is proof that this
+                            # exit is gone. A shared 429, a WAF block, an HTTP
+                            # 403 / 5xx answer, a page timeout or a malformed
+                            # payload means "reachable but no data": reroute and
+                            # downgrade the exit to suspect, never count it
+                            # toward death. Counting a plain 429 quarantined 70
+                            # exits in nine minutes and failed all 2546 queued
+                            # companies without a single page request.
+                            deadly = egress_failure_is_connect_level(exc)
                             # Drop this company's page-session binding at once:
                             # rotate the generation (a new YMICP session key)
                             # and stop preferring the lane. Waiting for the
@@ -1557,12 +1740,8 @@ async def _collect_icp_from_queue(
                                         if waf_hit else 0.0
                                     ),
                                     failed=True,
-                                    # A WAF block is a reputation/rate signal,
-                                    # not proof that the exit is dead. A cold
-                                    # page pays the JSL/captcha handshake and
-                                    # must not add to the dead threshold at all.
-                                    deadly=not waf_hit and not cold_page,
-                                    counts_toward_dead=not cold_page,
+                                    deadly=deadly,
+                                    counts_toward_dead=deadly,
                                 )
                                 session_invalidated = True
                             company_route_index = None
@@ -1759,7 +1938,8 @@ async def _collect_icp_from_queue(
                 )
                 if proxy_pool_scheduler.live_egress_count() == 0:
                     raise IcpEgressUnavailable(
-                        "ICP 代理出口存活探测全部失败（TCP 连接失败或工信部首页超时）；"
+                        "ICP 代理出口 TCP 连接全部失败，已重新探测 "
+                        f"{probe_summary['probed']} 个出口，均不可用；"
                         f"本轮未发送查询，探测结果：{probe_summary}"
                     )
                 log.info("icp_egress_health=%s", json.dumps({
