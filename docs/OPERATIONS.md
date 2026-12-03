@@ -171,7 +171,7 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 
 车道分配前会对每个出口做存活探测：先 TCP 连接 3 秒，通过后再 `GET https://beian.miit.gov.cn/` 8 秒，只接受 200 / 521；失败立即重试一次，两次都失败才算本次探测失败。探测同样领取页面租约、计入每入口 5 页 / 8 秒的共享预算，重试也各自领取预算，并发不超过 `ICP_PROBE_CONCURRENCY`（默认 20，范围 1～64；与预热用的 `ICP_WARMUP_CONCURRENCY` 分开，73 个出口原 4 并发实测约 100 秒，预期约 20 秒探完）；探测失败只把出口降级为 `suspect`，不中断任务，只有 TCP 段失败才累加 `dead` 计数，连续达到 `ICP_EGRESS_FAILURE_THRESHOLD` 才标 `dead`。页面请求失败（含超时、429、403/5xx、创宇盾）会立即解绑该公司的会话（轮换代次、换新 YMICP 会话键），下一次重试重新选一个 `healthy` 出口，不等 `_page_sessions` 的 180 秒 TTL；除连接级失败外的页面失败都不增加 `dead` 计数。
 
-选路时若所有出口都不可路由（`dead`，或被上游 429 `retire` 隔离），`acquire` 不会立刻让排队企业各自失败：先由第一个等待者同步做一次**全量恢复探测**（每个出口一次 TCP + 首页，20 并发，70 个出口约 20 秒，被 `retire` 的出口同样要探），探测出可用出口就直接继续本轮。**探活通过就是出口可达的最新证据，会解除该出口本轮的 429 隔离**；sweep 结束时再核对一次存活数，只有确实一个都不可路由才抛 `IcpEgressUnavailable`，并在错误信息里区分“连续失败达到阈值”与“本轮被 429 隔离 N 个”（sweep 有通过项却没能留住时写“其中 M 个探活通过但没能留住”），不再出现“探测 68/70 通过却报均不可用”。2026-12 事故的根因就在这里：sweep 期间在途页面拿到上游 429 把刚探活的出口 `retire` 掉，`live_egress_count()` 只读 `disabled` 就把 68 个通过的出口算成 0，于是报“已重新探测 70 个出口，均不可用”并让 1435 家企业秒失败。同一结果在探测周期内复用，2547 家企业不会各探一遍；不会死循环或静默返回空。企业级重试不再重复消耗。恢复探测通过 `SharedIcpLimiter.run(proxy:节点UUID)` 执行，数据库不可用或入口冷却时只跳过探测、保留原健康状态，不影响采集。
+选路时若所有出口都不可路由（`dead`），`acquire` 不会立刻让排队企业各自失败：先由第一个等待者同步做一次**全量恢复探测**（每个出口一次 TCP + 首页，20 并发，70 个出口约 20 秒），探测出可用出口就直接继续本轮。**探活通过就是出口可达的最新证据，会把 `dead` 出口恢复为 `healthy`**；sweep 结束时再核对一次存活数，只有确实一个都不可路由才抛 `IcpEgressUnavailable`，错误信息写“连续失败达到阈值”（sweep 有通过项却因后续连接级失败没能留住时写“其中 M 个探活通过但没能留住”）。上游 429 不再把出口 `retire`：只把该出口冷却推后 `Retry-After` 秒，和全局共享冷却叠加，冷却结束自动回选路；因此不会再出现“一次 429 永久废掉一个出口、sweep 刚探活又被下一次 429 废掉”的情况。同一结果在探测周期内复用，2547 家企业不会各探一遍；不会死循环或静默返回空。企业级重试不再重复消耗。恢复探测通过 `SharedIcpLimiter.run(proxy:节点UUID)` 执行，数据库不可用或入口冷却时只跳过探测、保留原健康状态，不影响采集。
 
 本仓库没有 `ICP_PROXY_CONCURRENCY` 这个变量；历史文档里的全局上限现在是 `ICP_CONCURRENCY=40`。`ICP_PROXY_CONCURRENCY_PER_NODE` 才是每入口本地槽位。调并发时优先增加**独立出口**，不要把同一出口拆成多个“节点”，也不要指望调大 `ICP_PROXY_CONCURRENCY_PER_NODE` 突破 5 页 / 8 秒。
 
@@ -299,7 +299,7 @@ ICP 按 `proxy:节点UUID` 分别保持 5 页 / 8 秒、完成后至少 0.4 秒�
 
 `ICP_PROXY_CONCURRENCY_PER_NODE` 保持默认 1。多个入口可以并发，同入口增加本地槽位不会增加数据库额度：YMICP 的 `claim_icp_budget` 对每个 `proxy:<节点UUID>` 只发一个页面租约，第二条车道只能排队；而且同一出口的多条会话会各自过期（验证码认证 20 秒 / 5 次），反而增加冷启动。要提速只能增加**独立出口**。独立出口由用户确认；同出口只启用一个入口。所有副本共用数据库，企业来源不再被全局任务锁串行化。
 
-即使把 `ICP_PROXY_CONCURRENCY_PER_NODE` 调到 2，后端调度器的 `used`、`cooldown_until`、`health`、`disabled` 仍按出口 URL 去重，PostgreSQL 也按同一出口 5 页 / 8 秒放行。该行为由 `backend/tests/test_icp_proxy_throttle.py::test_two_lanes_per_egress_share_one_burst_window`（同一出口第 6 页必须等到第 1 页后 8 秒）和 `test_lane_expansion_does_not_multiply_egress_budgets`（预算数组只按出口数展开）锁定。
+即使把 `ICP_PROXY_CONCURRENCY_PER_NODE` 调到 2，后端调度器的 `used`、`cooldown_until`、`health` 仍按出口 URL 去重，PostgreSQL 也按同一出口 5 页 / 8 秒放行。该行为由 `backend/tests/test_icp_proxy_throttle.py::test_two_lanes_per_egress_share_one_burst_window`（同一出口第 6 页必须等到第 1 页后 8 秒）和 `test_lane_expansion_does_not_multiply_egress_budgets`（预算数组只按出口数展开）锁定。
 
 预热是流水线：`_warmup_ready_proxies` 每热完一条车道就调用 `activate_lane`，查询 worker 立即领取；全部预热结束（含失败）后还会统一激活一次，不会因为某个入口预热异常把企业队列卡死。回归测试见 `test_miit.py::test_queries_start_before_every_proxy_finishes_warmup` 与 `test_warmup_activates_lane_when_upstream_fails`。失败主体补查由 `ICP_COMPANY_RETRY_ROUNDS` 控制，测试见 `test_second_round_recovers_a_failed_company` / `test_second_round_exhaustion_marks_the_final_failure`。
 
