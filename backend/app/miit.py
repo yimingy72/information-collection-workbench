@@ -146,8 +146,9 @@ class IcpPageError(RuntimeError):
     """An ICP page request failed.
 
     ``page_kind`` mirrors YMICP's cold/warm session diagnostics. A cold page
-    pays the JSL + captcha + 创宇盾 handshake and is slow by design, so its
-    failure must not be counted as proof that the exit is dead.
+    pays the JSL + captcha + 创宇盾 handshake and is slow by design. It is a
+    diagnostic label only: quarantining an exit is decided by the failure
+    class (``egress_failure_is_connect_level``), not by the page kind.
     """
 
     page_kind: str = "warm"
@@ -1073,7 +1074,7 @@ async def _warmup_ready_proxies(
 
 
 def _tag_page_kind(error: IcpPageError, started: float) -> IcpPageError:
-    """Classify a failed page so cold handshakes do not look like dead exits."""
+    """Record cold/warm for diagnostics; death is decided by failure class."""
     elapsed = asyncio.get_running_loop().time() - started
     error.page_kind = "cold" if elapsed >= ICP_COLD_PAGE_SECONDS else "warm"
     return error
