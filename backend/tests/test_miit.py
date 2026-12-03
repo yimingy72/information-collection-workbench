@@ -3,6 +3,7 @@ from __future__ import annotations
 from uuid import uuid4
 import asyncio
 
+import httpx
 import pytest
 
 from app import miit
@@ -547,9 +548,11 @@ async def test_cache_restore_writes_multiple_companies_in_one_batch(monkeypatch)
 def test_concurrency_env_overrides_are_bounded(monkeypatch):
     monkeypatch.setenv("ICP_CONCURRENCY", "999")
     monkeypatch.setenv("ICP_WARMUP_CONCURRENCY", "0")
+    monkeypatch.setenv("ICP_PROBE_CONCURRENCY", "999")
     monkeypatch.setenv("ICP_WARMUP_TIMEOUT_SECONDS", "nope")
     assert miit._env_int("ICP_CONCURRENCY", 40, minimum=1, maximum=40) == 40
     assert miit._env_int("ICP_WARMUP_CONCURRENCY", 2, minimum=1, maximum=32) == 1
+    assert miit._env_int("ICP_PROBE_CONCURRENCY", 20, minimum=1, maximum=64) == 64
     assert miit._env_float("ICP_WARMUP_TIMEOUT_SECONDS", 60.0, minimum=5.0, maximum=300.0) == 60.0
 
 
@@ -558,16 +561,31 @@ def test_concurrency_env_overrides_apply_at_import(monkeypatch):
 
     monkeypatch.setenv("ICP_CONCURRENCY", "3")
     monkeypatch.setenv("ICP_WARMUP_CONCURRENCY", "4")
+    monkeypatch.setenv("ICP_PROBE_CONCURRENCY", "7")
     monkeypatch.setenv("ICP_WARMUP_TIMEOUT_SECONDS", "45")
     module = importlib.reload(miit)
     try:
         assert module.ICP_CONCURRENCY == 3
         assert module.ICP_WARMUP_CONCURRENCY == 4
+        assert module.ICP_PROBE_CONCURRENCY == 7
         assert module.ICP_WARMUP_TIMEOUT_SECONDS == 45.0
     finally:
         monkeypatch.delenv("ICP_CONCURRENCY")
         monkeypatch.delenv("ICP_WARMUP_CONCURRENCY")
+        monkeypatch.delenv("ICP_PROBE_CONCURRENCY")
         monkeypatch.delenv("ICP_WARMUP_TIMEOUT_SECONDS")
+        importlib.reload(miit)
+
+
+def test_probe_concurrency_defaults_to_twenty(monkeypatch):
+    import importlib
+
+    monkeypatch.delenv("ICP_PROBE_CONCURRENCY", raising=False)
+    module = importlib.reload(miit)
+    try:
+        assert module.settings.icp_probe_concurrency == 20
+        assert module.ICP_PROBE_CONCURRENCY == 20
+    finally:
         importlib.reload(miit)
 
 
@@ -883,3 +901,82 @@ async def test_warmup_skips_dead_egress_without_shifting_lane_indices(monkeypatc
     assert ready == [2, 3]
     assert summary["requested"] == 2 and summary["egresses"] == 1
     assert len(set(sessions)) == 2
+
+
+@pytest.mark.asyncio
+async def test_probe_stage_uses_its_own_wider_concurrency(monkeypatch):
+    """73 exits probe in parallel instead of queueing behind warmup slots."""
+    active = 0
+    peak = 0
+
+    async def probe(_route):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+
+    monkeypatch.setattr(miit, "ICP_PROBE_CONCURRENCY", 20)
+    monkeypatch.setattr(miit, "ICP_WARMUP_CONCURRENCY", 1)
+    routes = [f"http://exit{index}.test:1080" for index in range(73)]
+    scheduler = miit._IcpProxyPoolScheduler(routes, 5, probe=probe)
+
+    summary = await scheduler.probe_routes()
+
+    assert summary == {"probed": 73, "passed": 73, "failed": 0, "skipped": 0}
+    assert peak == 20
+    assert all(item["state"] == "healthy" for item in scheduler.health_snapshot())
+
+
+@pytest.mark.asyncio
+async def test_probe_concurrency_keeps_the_health_state_machine(monkeypatch):
+    """More parallel probes must not turn one failed probe into a dead exit."""
+    failed = {
+        "http://exit1.test:1080",
+        "http://exit2.test:1080",
+        "http://exit3.test:1080",
+    }
+
+    async def probe(route):
+        if route in failed:
+            raise miit.ProxyPoolError("connection refused")
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(miit, "ICP_PROBE_CONCURRENCY", 20)
+    routes = [f"http://exit{index}.test:1080" for index in range(73)]
+    scheduler = miit._IcpProxyPoolScheduler(routes, 5, probe=probe)
+
+    summary = await scheduler.probe_routes()
+
+    assert summary == {"probed": 73, "passed": 70, "failed": 3, "skipped": 0}
+    for index, route in enumerate(scheduler.routes):
+        health = scheduler.health[scheduler.budget_indices[index]]
+        assert health.state == ("suspect" if route in failed else "healthy")
+        assert health.consecutive_failures == (1 if route in failed else 0)
+
+
+@pytest.mark.asyncio
+async def test_warmup_stage_keeps_its_own_narrow_concurrency(monkeypatch):
+    """Raising the probe budget must not widen the JSL/captcha warmup."""
+    active = 0
+    peak = 0
+
+    class Client:
+        async def post(self, _path, **_kwargs):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.02)
+            finally:
+                active -= 1
+            return httpx.Response(200, json={"code": 200})
+
+    monkeypatch.setattr(miit, "ICP_PROBE_CONCURRENCY", 20)
+    monkeypatch.setattr(miit, "ICP_WARMUP_CONCURRENCY", 3)
+    routes = [f"http://exit{index}.test:1080" for index in range(73)]
+
+    summary = await miit._warmup_ready_proxies(Client(), routes)
+
+    assert summary["warmed"] == 73
+    assert peak == 3

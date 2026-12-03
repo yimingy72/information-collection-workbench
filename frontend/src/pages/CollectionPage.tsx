@@ -169,7 +169,7 @@ export function CollectionPage({
           requiredMark={false}
           colon={false}
           className="query-form"
-          initialValues={{ keyword: '', providers: ['tianyancha'], depth: 1, holding_percent: 100 }}
+          initialValues={{ keyword: '', providers: ['tianyancha'], depth: 1, holding_percent: 0 }}
           onFinish={onFinish}
           onFinishFailed={(info) => {
             const first = info.errorFields[0]?.errors[0]
@@ -203,10 +203,10 @@ export function CollectionPage({
             <Form.Item label="数据源">
               <Typography.Text>天眼查</Typography.Text>
             </Form.Item>
-            <Form.Item name="depth" label="查询深度">
+            <Form.Item name="depth" label="查询深度" extra="3 层可达上千家">
               <Select options={[1, 2, 3, 4, 5].map((value) => ({ value, label: `${value} 层` }))} style={{ width: 88 }} />
             </Form.Item>
-            <Form.Item label="持股 ≥">
+            <Form.Item label="持股 ≥" extra="100% = 仅全资子公司">
               <Space.Compact>
                 <Form.Item name="holding_percent" noStyle>
                   <InputNumber min={0} max={100} precision={0} controls={false} style={{ width: 64 }} />

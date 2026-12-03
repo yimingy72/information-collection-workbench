@@ -150,6 +150,7 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `ICP_CONCURRENCY` | 40（1～40） | 企业批次宽度；数据库全局仍最多 40 个 ICP 在途 |
 | `ICP_WARMUP_CONCURRENCY` | 4（1～32） | 并行预热的出口数；每条车道热完就立刻开始查询，其余入口后台继续 |
 | `ICP_WARMUP_TIMEOUT_SECONDS` | 60（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
+| `ICP_PROBE_CONCURRENCY` | **20**（1～64） | 车道分配前存活探测的并发数，与预热预算完全分开。每个出口仍只探一次，失败仍按健康状态机降级。73 个出口：原 4 并发实测约 100 秒，20 并发预期约 20 秒探完，首条 ICP 查询不再被探测阻塞 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭。两轮后仍失败才计入 partial |
 | `WORKER_CONCURRENCY` | 2 | worker 任务协程数 |
 | `WORKER_SHUTDOWN_TIMEOUT_SECONDS` | 30（1～600） | 收到 SIGTERM / SIGINT 后停止领取新任务，等在途任务结束的上限；超时后取消并释放租约。必须小于 compose 的 `stop_grace_period`（40 秒） |
@@ -167,7 +168,7 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 
 出口健康是 API / worker 进程内的快速失败保护，和提速参数分开：同一出口（按 URL 去重，不是按 lane 槽位）连续失败 3 次进入 `dead`，选路直接跳过；失败 1～2 次为 `suspect`，仍可选但排到队尾；成功一次即清零连续失败，连续成功 2 次恢复 `healthy`。单次探测失败只是 `suspect`，探测内部会立即重试一次；只有两次都失败才记一次失败。冷启动页面（`page_kind=cold`）的 JSL + 验证码 + 创宇盾握手本来就要 18～43 秒，其超时/失败只降级为 `suspect`，不增加 `dead` 计数；预热后的页面失败才可能是真死。`dead` 后，选路需要恢复容量时首次探测在 60 秒（`ICP_EGRESS_PROBE_FIRST_SECONDS`），失败按 60 / 120 / 240 … 指数退避到 `ICP_EGRESS_RECOVERY_SECONDS`，探测成功立即恢复 `healthy` 并清零计数。创宇盾计入失败/排队但不会单独把出口标 `dead`，共享冷却（`proxy_cooling`）和 429 不改变出口健康。状态只在本进程内、单次 run 的生命周期内有意义，进程重启或新 run 从 `healthy` 重新开始；同一出口的数据库预算和冷却仍跨任务 / 进程共享。
 
-车道分配前会对每个出口做存活探测：先 TCP 连接 3 秒，通过后再 `GET https://beian.miit.gov.cn/` 8 秒，只接受 200 / 521；失败立即重试一次，两次都失败才算本次探测失败。探测同样领取页面租约、计入每入口 5 页 / 8 秒的共享预算，重试也各自领取预算，并发不超过 `ICP_WARMUP_CONCURRENCY`；探测失败只把出口降级为 `suspect`，不中断任务，连续达到 `ICP_EGRESS_FAILURE_THRESHOLD` 才标 `dead`。页面请求失败（含超时）会立即解绑该公司的会话（轮换代次、换新 YMICP 会话键），下一次重试重新选一个 `healthy` 出口，不等 `_page_sessions` 的 180 秒 TTL；`page_kind=cold` 的失败不增加 `dead` 计数，WAF 仍按原规则先冷却、重建隧道。
+车道分配前会对每个出口做存活探测：先 TCP 连接 3 秒，通过后再 `GET https://beian.miit.gov.cn/` 8 秒，只接受 200 / 521；失败立即重试一次，两次都失败才算本次探测失败。探测同样领取页面租约、计入每入口 5 页 / 8 秒的共享预算，重试也各自领取预算，并发不超过 `ICP_PROBE_CONCURRENCY`（默认 20，范围 1～64；与预热用的 `ICP_WARMUP_CONCURRENCY` 分开，73 个出口原 4 并发实测约 100 秒，预期约 20 秒探完）；探测失败只把出口降级为 `suspect`，不中断任务，连续达到 `ICP_EGRESS_FAILURE_THRESHOLD` 才标 `dead`。页面请求失败（含超时）会立即解绑该公司的会话（轮换代次、换新 YMICP 会话键），下一次重试重新选一个 `healthy` 出口，不等 `_page_sessions` 的 180 秒 TTL；`page_kind=cold` 的失败不增加 `dead` 计数，WAF 仍按原规则先冷却、重建隧道。
 
 选路时若所有出口都已 `dead`，`acquire` 立即抛 `IcpEgressUnavailable`（错误信息含“出口均已失效”），不会死循环或静默返回空；企业级重试不再重复消耗。恢复探测通过 `SharedIcpLimiter.run(proxy:节点UUID)` 执行，数据库不可用或入口冷却时只跳过探测、保留原健康状态，不影响采集。
 
