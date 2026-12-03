@@ -656,3 +656,54 @@ async def test_sweep_only_lifts_the_retirement_of_an_exit_that_answered(virtual_
     assert scheduler.disabled[0] is False
     assert scheduler.disabled[1] is True
     assert scheduler.live_egress_count() == 1
+
+
+@pytest.mark.asyncio
+async def test_run_keeps_querying_when_a_429_wave_retires_the_pool_mid_sweep(monkeypatch):
+    """The 1435-company incident end to end: prove the pool alive, keep going.
+
+    Two exits die from connect-level page failures, the sweep probes both and
+    both answer, and a 429 wave retires them while that sweep is finishing. The
+    old code reported 「已重新探测 2 个出口，均不可用」 and failed every queued
+    company; the run must instead keep handing out lanes.
+    """
+    pages: list[str] = []
+    retires: list[int] = []
+
+    class RetiringScheduler(miit._IcpProxyPoolScheduler):
+        async def _probe_indices(self, indices, **kwargs):
+            summary = await super()._probe_indices(indices, **kwargs)
+            if self.recovery_sweep_running and not retires:
+                # In-flight page requests come back with an upstream 429.
+                for index in range(len(self.routes)):
+                    retires.append(index)
+                    await self.retire(index)
+            return summary
+
+    async def probe(route):
+        return None
+
+    async def page(client, name, pageno, **kwargs):
+        pages.append(name)
+        if len(pages) <= 2:
+            raise miit.IcpPageError("HTTP 请求异常：ConnectError")
+        return {"rows": [], "pages": 1, "total": 0}
+
+    monkeypatch.setattr(miit, "_IcpProxyPoolScheduler", RetiringScheduler)
+    monkeypatch.setattr(miit, "_build_egress_probe", lambda repo, config: probe)
+    monkeypatch.setattr(miit, "_fetch_page", page)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
+    monkeypatch.setattr(miit, "ICP_PROXY_ERROR_RETRIES", 0)
+    monkeypatch.setattr(miit, "ICP_PROXY_TIMEOUT_RETRIES", 0)
+    monkeypatch.setattr(miit, "ICP_COMPANY_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_ROUNDS", 0)
+    monkeypatch.setattr(miit, "ICP_CONCURRENCY", 2)
+    monkeypatch.setattr(miit.settings, "icp_egress_failure_threshold", 1)
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0.01)
+
+    errors = await miit.collect_icp(_Repo(2), uuid4(), ["A", "B"])
+
+    assert retires, "the 429 wave must have retired the whole pool"
+    assert errors == []
+    assert len(pages) > 2
