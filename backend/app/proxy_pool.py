@@ -39,6 +39,51 @@ class ProxyPoolError(RuntimeError):
     pass
 
 
+class ProxyConnectionError(ProxyPoolError):
+    """The exit listener itself is unreachable (TCP refused / timed out)."""
+
+
+# A failure only proves an exit dead when the exit could not be *reached*.
+# Anything the upstream answered (429, 403, 5xx, WAF challenge, HTTP-layer
+# timeout, malformed payload) means "connected, but no data for me right now":
+# reroute this request, never quarantine the exit. Counting a plain 429 was
+# what killed all 70 exits of a 2547-company run inside nine minutes.
+_CONNECT_FAILURE_MARKERS = (
+    "connecterror",
+    "connecttimeout",
+    "proxyerror",
+    "connect call failed",
+    "cannot connect",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "connection timeout",
+    "network is unreachable",
+    "proxy connection failed",
+    "tcp 连接失败",
+    "隧道建立失败",
+    "隧道连接失败",
+    "代理连接失败",
+    "代理握手失败",
+    "socks5 连接失败",
+)
+
+
+def is_connection_failure(error: BaseException | None) -> bool:
+    """True only when the exit itself could not be reached.
+
+    Every other failure class is a business answer from an exit that is still
+    reachable, so callers may downgrade it to ``suspect`` but must not count it
+    toward the dead threshold.
+    """
+    if isinstance(error, ProxyConnectionError):
+        return True
+    if error is None:
+        return False
+    detail = str(error).casefold()
+    return any(marker in detail for marker in _CONNECT_FAILURE_MARKERS)
+
+
 def parse_proxy_url(value: str) -> dict[str, Any]:
     raw = str(value or "").strip()
     if any(character.isspace() for character in raw):
@@ -236,13 +281,17 @@ def redact_proxy_error(exc: Exception) -> str:
 
 
 async def _tcp_reachable(host: str, port: int, timeout: float) -> None:
-    """Prove the proxy listener accepts a TCP connection within ``timeout``."""
+    """Prove the proxy listener accepts a TCP connection within ``timeout``.
+
+    Raises :class:`ProxyConnectionError`, the only probe failure that may count
+    toward an exit being dead: the listener did not accept a connection at all.
+    """
     writer = None
     try:
         async with asyncio.timeout(timeout):
             _reader, writer = await asyncio.open_connection(host, port)
     except (OSError, TimeoutError) as exc:
-        raise ProxyPoolError("TCP 连接失败或超时") from exc
+        raise ProxyConnectionError("TCP 连接失败或超时") from exc
     finally:
         if writer is not None:
             writer.close()
@@ -266,9 +315,16 @@ async def _fetch_homepage(proxy: str, http_timeout: float) -> httpx.Response:
             ) as client:
                 return await client.get(ICP_PROBE_URL)
     except httpx.TimeoutException as exc:
+        # The exit accepted TCP but did not answer: a business-layer timeout,
+        # not proof of death.
         raise ProxyPoolError(f"代理 {label} 访问工信部超时（{http_timeout:g} 秒）") from exc
     except TimeoutError as exc:
         raise ProxyPoolError(f"代理 {label} 访问工信部硬超时（{http_timeout:g} 秒）") from exc
+    except (httpx.ProxyError, httpx.ConnectError) as exc:
+        # TCP accepted, but the proxy handshake / tunnel never came up.
+        raise ProxyConnectionError(
+            f"代理 {label} 无法建立隧道：{redact_proxy_error(exc)}"
+        ) from exc
     except (httpx.HTTPError, OSError) as exc:
         raise ProxyPoolError(
             f"代理 {label} 访问工信部失败：{redact_proxy_error(exc)}"
@@ -287,7 +343,7 @@ async def _probe_egress_once(
     try:
         await _tcp_reachable(parsed["host"], int(parsed["port"]), connect_timeout)
     except ProxyPoolError as exc:
-        raise ProxyPoolError(f"代理 {label} {exc}") from None
+        raise ProxyConnectionError(f"代理 {label} {exc}") from None
 
     # The shared page budget must wrap the HTTP request itself, not the TCP
     # check, and every retry gets its own budget slot instead of bypassing it.
@@ -301,6 +357,7 @@ async def _probe_egress_once(
             retry_after_seconds(response.headers.get("Retry-After", "8")), upstream=True
         )
     if response.status_code not in (200, 521):
+        # An HTTP answer proves the exit is reachable: business failure only.
         raise ProxyPoolError(f"代理 {label} 访问工信部返回 HTTP {response.status_code}")
 
 
@@ -319,6 +376,11 @@ async def probe_egress(
     one homepage request. 200 and 521 are both healthy (521 is the JS-cookie
     challenge). 429 is reported as shared rate limiting instead of a dead
     exit so a rate-limited but working proxy is not quarantined.
+
+    Failures carry their severity: :class:`ProxyConnectionError` (TCP refused /
+    timed out, tunnel handshake failed) is the only one that may count toward
+    an exit being dead. An HTTP-layer timeout or a non-200/521 answer means the
+    exit is reachable, so it only downgrades the exit to ``suspect``.
 
     Public proxies blip constantly, so a failed probe is retried once
     immediately (``attempts=2``); only two consecutive failures count as this

@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from app import miit, proxy_pool
-from app.proxy_pool import ProxyPoolError
+from app.proxy_pool import ProxyConnectionError, ProxyPoolError
 from proxy_helpers import proxy_config
 
 
@@ -156,37 +156,31 @@ async def test_suspect_exit_is_queued_behind_healthy_exits(virtual_time):
 
 
 @pytest.mark.asyncio
-async def test_dead_exit_gets_first_recovery_probe_after_60_seconds(virtual_time):
+async def test_all_dead_pool_sweeps_every_exit_once_before_failing(virtual_time):
     probes = []
 
     async def probe(route):
         probes.append((route, virtual_time.now))
 
     scheduler = miit._IcpProxyPoolScheduler(
-        ["http://a.test:8080"], 5,
+        ["http://a.test:8080", "http://b.test:8080"], 5,
         pause_seconds=0, min_interval_seconds=0,
         failure_threshold=3, probe_first_seconds=60, recovery_seconds=600,
         success_threshold=2, probe=probe,
     )
     await _fail_times(scheduler, 0, 3)
-    assert scheduler.health[0].state == "dead"
-
-    with pytest.raises(miit.IcpEgressUnavailable, match="出口均已失效"):
-        await scheduler.acquire()
+    await _fail_times(scheduler, 1, 3)
+    assert scheduler.live_egress_count() == 0
     assert probes == []
 
-    virtual_time.now += 59
-    with pytest.raises(miit.IcpEgressUnavailable):
-        await scheduler.acquire()
-    assert probes == []
-
-    virtual_time.now += 1
+    # Every exit is quarantined: instead of failing the queued companies, the
+    # scheduler re-probes the whole pool synchronously and keeps routing when
+    # an exit answers again.
     route, index, _ = await scheduler.acquire()
-    assert route == "http://a.test:8080" and index == 0
-    assert probes == [("http://a.test:8080", 160.0)]
-    assert scheduler.health[0].state == "healthy"
-    assert scheduler.health[0].consecutive_failures == 0
-    assert scheduler.health[0].probe_failures == 0
+    assert {item[0] for item in probes} == {"http://a.test:8080", "http://b.test:8080"}
+    assert scheduler.live_egress_count() == 2
+    assert scheduler.health[index].state == "healthy"
+    assert scheduler.health[index].consecutive_failures == 0
     await scheduler.release(index)
 
 
@@ -196,7 +190,7 @@ async def test_failed_recovery_probe_keeps_exit_dead_and_backs_off(virtual_time)
 
     async def probe(route):
         calls.append(virtual_time.now)
-        raise ProxyPoolError("代理 TCP 连接失败或超时")
+        raise ProxyConnectionError("代理 TCP 连接失败或超时")
 
     scheduler = miit._IcpProxyPoolScheduler(
         ["http://a.test:8080"], 5,
@@ -205,24 +199,31 @@ async def test_failed_recovery_probe_keeps_exit_dead_and_backs_off(virtual_time)
         success_threshold=2, probe=probe,
     )
     await _fail_times(scheduler, 0, 3)
-    virtual_time.now += 60
 
-    with pytest.raises(miit.IcpEgressUnavailable):
+    # The sweep runs immediately and reports that it already re-probed the
+    # pool; only then is the run-level error raised.
+    with pytest.raises(miit.IcpEgressUnavailable, match="已重新探测 1 个出口，均不可用"):
         await scheduler.acquire()
-    assert calls == [160.0]
+    assert calls == [100.0]
     assert scheduler.health[0].state == "dead"
     assert scheduler.health[0].probe_failures == 1
 
-    # The second probe waits 120s (60 * 2), not another flat 600s.
-    virtual_time.now += 119
+    # A second acquire inside the sweep window reuses the result instead of
+    # probing the pool again for every queued company.
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
-    assert calls == [160.0]
+    assert calls == [100.0]
 
-    virtual_time.now += 1
+    virtual_time.now += 60
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
-    assert calls == [160.0, 280.0]
+    assert calls == [100.0]
+    # The dead exit backs off exponentially (60s * 2 after one failed probe),
+    # so the next sweep only happens when it is due again.
+    virtual_time.now += 60
+    with pytest.raises(miit.IcpEgressUnavailable):
+        await scheduler.acquire()
+    assert calls == [100.0, 220.0]
     assert scheduler.health[0].probe_failures == 2
 
 
@@ -286,12 +287,11 @@ async def test_skipped_recovery_probe_does_not_hot_loop(virtual_time):
         success_threshold=2, probe=probe,
     )
     await _fail_times(scheduler, 0, 3)
-    virtual_time.now += 60
 
     with pytest.raises(miit.IcpEgressUnavailable):
         await scheduler.acquire()
     assert calls == ["http://a.test:8080"]
-    assert scheduler.health[0].last_probe_at == 160.0
+    assert scheduler.health[0].last_probe_at == 100.0
 
     # A skipped probe keeps the exit dead but waits another first-probe window;
     # it must not hot-loop because the probe itself raised.
@@ -409,12 +409,9 @@ def test_failed_page_is_classified_by_elapsed_handshake_time(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("page_kind,expected_state", [
-    ("cold", "suspect"),
-    ("warm", "dead"),
-])
-async def test_cold_page_failure_never_counts_toward_the_dead_threshold(
-    monkeypatch, page_kind, expected_state,
+@pytest.mark.parametrize("page_kind", ["cold", "warm"])
+async def test_page_timeout_never_counts_toward_the_dead_threshold(
+    monkeypatch, page_kind,
 ):
     created = []
 
@@ -442,13 +439,11 @@ async def test_cold_page_failure_never_counts_toward_the_dead_threshold(
     assert errors and "超时" in errors[0]
     assert len(created) == 1
     health = created[0].health[0]
-    assert health.state == expected_state
-    if page_kind == "cold":
-        # A cold JSL/captcha timeout is slow by design and must not accumulate
-        # failures that later kill the exit.
-        assert health.consecutive_failures == 0
-    else:
-        assert health.consecutive_failures == 1
+    # A page timeout (cold or warm) is a business-layer failure: the exit is
+    # still reachable, so it is only downgraded to suspect. The old rule let a
+    # warm timeout quarantine the exit at once (threshold=1).
+    assert health.state == "suspect"
+    assert health.consecutive_failures == 0
 
 
 # --- proxy_pool.probe_egress ------------------------------------------------
