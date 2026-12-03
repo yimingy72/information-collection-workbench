@@ -40,6 +40,17 @@ class Settings(BaseSettings):
     proxy_disable_after_failures: int = Field(default=5, ge=1, le=20)
     icp_company_max_attempts: int = Field(default=2, ge=1, le=10)
     icp_company_retry_backoff_seconds: float = Field(default=0.5, ge=0.0, le=60.0)
+    # Adaptive lane count. YMICP authentication lives 20 seconds / 5 uses, so a
+    # pool that runs every lane constantly lets sessions expire between turns:
+    # the measured 40-lane / 70-exit run reused a lane every 19.3 s and 38% of
+    # its pages paid JSL + captcha again. The controller shrinks the lane count
+    # when the recent cold-page ratio is high and grows it again when pages are
+    # warm and the queue is backed up. Disable to pin the old fixed behaviour.
+    icp_lane_adaptive: bool = True
+    icp_lane_cold_ratio_high: float = Field(default=0.30, ge=0.05, le=0.9)
+    icp_lane_cold_ratio_low: float = Field(default=0.10, ge=0.01, le=0.5)
+    icp_lane_adjust_interval_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
+    icp_lane_window: int = Field(default=50, ge=10, le=500)
     # Extra full retry rounds for companies that still failed after the rolling
     # queue (and its in-round retries) drained. 0 disables the second pass.
     icp_company_retry_rounds: int = Field(default=1, ge=0, le=3)

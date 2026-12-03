@@ -148,7 +148,12 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `ICP_PROBE_ENABLED` | true | 车道分配前是否做 TCP + 工信部首页存活探测；关闭后不探测、不隔离，但也不会因探测失败而降级 |
 | `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` | 3（1～15） | 探测第一步 TCP 连接超时 |
 | `ICP_PROBE_HTTP_TIMEOUT_SECONDS` | 8（1～60） | 探测第二步 `GET https://beian.miit.gov.cn/` 超时；只接受 200 / 521；失败立即重试一次，两次都失败才算本次探测失败 |
-| `ICP_CONCURRENCY` | 40（1～40） | 企业批次宽度；数据库全局仍最多 40 个 ICP 在途 |
+| `ICP_CONCURRENCY` | 40（1～40） | 企业批次宽度，也是自适应车道数的上限（实际再与代理池车道数取较小值）；数据库全局仍最多 40 个 ICP 在途。调小会立刻变慢，除非冷页比例太高 |
+| `ICP_LANE_ADAPTIVE` | true | 按实测冷页比例自适应活跃车道数。开启时从 `ICP_CONCURRENCY`（与池内车道数取小）起步，只在实测变冷时收缩；关闭即退回固定车道数，行为与旧版本完全一致 |
+| `ICP_LANE_COLD_RATIO_HIGH` | 0.30（0.05～0.9） | 最近 `ICP_LANE_WINDOW` 页的冷页比例高于该值就收缩车道（×0.8，向下取整，最少 1 条） |
+| `ICP_LANE_COLD_RATIO_LOW` | 0.10（0.01～0.5） | 冷页比例低于该值、且队列入排队 > 当前车道、最近没有空闲车道时扩张车道（×1.25，不超过上限）。两个阈值必须 `LOW < HIGH`，否则只会单边调整 |
+| `ICP_LANE_ADJUST_INTERVAL_SECONDS` | 30（5～300） | 两次车道调整的最小间隔，防止抖动；未发生实际调整不会重置该计时 |
+| `ICP_LANE_WINDOW` | 50（10～500） | 统计冷页比例的滑动窗口页数；窗口未填满时不调整（避免少数冷启动就把池子压到 1 条） |
 | `ICP_WARMUP_CONCURRENCY` | 4（1～32） | 并行预热的出口数；每条车道热完就立刻开始查询，其余入口后台继续 |
 | `ICP_WARMUP_TIMEOUT_SECONDS` | 60（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
 | `ICP_PROBE_CONCURRENCY` | **20**（1～64） | 车道分配前存活探测的并发数，与预热预算完全分开。每个出口仍只探一次，失败仍按健康状态机降级。73 个出口：原 4 并发实测约 100 秒，20 并发预期约 20 秒探完，首条 ICP 查询不再被探测阻塞 |
@@ -174,6 +179,10 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 选路时若所有出口都不可路由（`dead`），`acquire` 不会立刻让排队企业各自失败：先由第一个等待者同步做一次**全量恢复探测**（每个出口一次 TCP + 首页，20 并发，70 个出口约 20 秒），探测出可用出口就直接继续本轮。**探活通过就是出口可达的最新证据，会把 `dead` 出口恢复为 `healthy`**；sweep 结束时再核对一次存活数，只有确实一个都不可路由才抛 `IcpEgressUnavailable`，错误信息写“连续失败达到阈值”（sweep 有通过项却因后续连接级失败没能留住时写“其中 M 个探活通过但没能留住”）。上游 429 不再把出口 `retire`：只把该出口冷却推后 `Retry-After` 秒，和全局共享冷却叠加，冷却结束自动回选路；因此不会再出现“一次 429 永久废掉一个出口、sweep 刚探活又被下一次 429 废掉”的情况。同一结果在探测周期内复用，2547 家企业不会各探一遍；不会死循环或静默返回空。企业级重试不再重复消耗。恢复探测通过 `SharedIcpLimiter.run(proxy:节点UUID)` 执行，数据库不可用或入口冷却时只跳过探测、保留原健康状态，不影响采集。
 
 本仓库没有 `ICP_PROXY_CONCURRENCY` 这个变量；历史文档里的全局上限现在是 `ICP_CONCURRENCY=40`。`ICP_PROXY_CONCURRENCY_PER_NODE` 才是每入口本地槽位。调并发时优先增加**独立出口**，不要把同一出口拆成多个“节点”，也不要指望调大 `ICP_PROXY_CONCURRENCY_PER_NODE` 突破 5 页 / 8 秒。
+
+**车道数不是越多越好。** 验证码认证在 YMICP 侧只有 20 秒 / 5 次；70 个出口开满 40 条车道时，实测每条车道 19.3 秒才轮到下一页，恰好卡在认证过期边界，于是 38% 的页面轮到时要重走 JSL + 验证码（14～16 秒），把平均单页拖到 7.9 秒、总吞吐只有 2.1 次/秒。开启 `ICP_LANE_ADAPTIVE` 后，控制器用最近 `ICP_LANE_WINDOW`（默认 50）页的 `page_kind` 统计冷页比例：冷页比例 > `ICP_LANE_COLD_RATIO_HIGH`（默认 30%）就把活跃车道 ×0.8；冷页比例 < `ICP_LANE_COLD_RATIO_LOW`（默认 10%）且队列积压、最近没有空闲车道就 ×1.25；其余保持不变；两次调整至少间隔 `ICP_LANE_ADJUST_INTERVAL_SECONDS`（默认 30 秒），车道数始终夹在 `[1, min(ICP_CONCURRENCY, 池内车道数)]`。worker 数量固定为上限定值，调整只改动态 gate 的许可数（`_IcpLaneGate`），不会重建任务；没有空闲车道时排队的 worker 就是“队列积压”的证据。每次调整打一条 `icp_lane_adjust` 日志（`from` / `to` / `cold_ratio` / `window` / `pending` / `ceiling`），轮次结束时打 `icp_lane_summary`（最终车道数、调整次数、窗口内冷页比例）。`icp_company_retry_round` 日志额外带 `adaptive_lanes`；run 统计表没有车道列（需要迁移），所以车道数只出现在日志里。
+
+排查时先看 `icp_lane_adjust` 是否持续向下：只有冷页比例真实偏高才会收缩。若 `from` 一路降到 20 以下而 `cold_ratio` 仍 > 0.3，说明瓶颈不是车道数（多半是出口质量、共享冷却或 429 退避），此时不要再调大 `ICP_CONCURRENCY`。若 `icp_lane_adjust` 显示车道数每隔一个调整间隔就反向（例如 25 ↔ 31 来回），说明 50 页窗口的采样噪声（冷页比例约 0.2 时标准差约 0.06）叠加 25% 步长造成了小幅振荡：把 `ICP_LANE_ADJUST_INTERVAL_SECONDS` 调到 60～120、把 `ICP_LANE_WINDOW` 调到 100～200，或把两个阈值拉开（例如 0.35 / 0.05）都能让它更稳，代价是收敛变慢。`ICP_LANE_COLD_RATIO_LOW` 必须小于 `HIGH`，否则控制器只会单边调整。关掉 `ICP_LANE_ADAPTIVE=false` 即完全回到旧的固定车道行为，用于对比或回滚。
 
 生效方式：
 
@@ -320,7 +329,7 @@ ORDER BY budget_key;
 
 迁移 040 撤销 039 的统一 3 秒完成间距及默认统一平滑，恢复健康入口的 5 次 / 8 秒滚动窗口和 0.4 秒完成间隔；不清空请求历史、租约或冷却。冷却恢复最多 2 轮；查看 `icp_task_pause` 的次数与恢复标记。验证码认证最多复用 5 次；刷新认证不重置页面或 HTTP 历史。
 
-迁移 038 将限流补到每次上游 HTTP，包含认证与 JS 验证。定位 429 查看 `icp_rate_limit_detail` 的原始脱敏业务消息，以及 `icp_page_result` / `icp_page_fetch` 的 `page_kind`（cold/warm）、认证年龄、uses、续期标记和 `icp_http_request` 的实际请求时间；入口预热看 `icp_warmup_summary` / `icp_warmup_entry`。日志不记录认证 Cookie、token 或代理密码。全量复测前确认共享冷却为零，运行中持续保存日志，完成后再重建 worker，避免丢失诊断。
+迁移 038 将限流补到每次上游 HTTP，包含认证与 JS 验证。定位 429 查看 `icp_rate_limit_detail` 的原始脱敏业务消息，以及 `icp_page_result` / `icp_page_fetch` 的 `page_kind`（cold/warm）、认证年龄、uses、续期标记和 `icp_http_request` 的实际请求时间；入口预热看 `icp_warmup_summary` / `icp_warmup_entry`；自适应车道看 `icp_lane_adjust`（每次调整）与 `icp_lane_summary`（本轮最终车道数、调整次数、窗口冷页比例）。日志不记录认证 Cookie、token 或代理密码。全量复测前确认共享冷却为零，运行中持续保存日志，完成后再重建 worker，避免丢失诊断。
 
 ### 验证冷页 / 热页耗时（短期预热与续期）
 

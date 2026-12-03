@@ -80,6 +80,7 @@ http://[2001:db8::1]:8080
 | 失败补查 | 主队列和轮内重试结束后，仍失败的主体再跑一整轮（`ICP_COMPANY_RETRY_ROUNDS`，默认 1，0 关闭），优先落在未失败入口的新代次会话上；两轮都失败才计入 partial 并写「二轮重试仍失败」 |
 | 主体最终状态 | 每个主体落库 pending / complete（有记录）/ zero（明确无备案）/ failed（含原因）；可按 run_id 统计总数与各状态计数，补查成功后旧状态被覆盖 |
 | 冷热观测 | `icp_page_result` / `icp_page_fetch` / `icp_warmup_*` 记录 `page_kind`（cold/warm）、认证年龄、剩余有效期、uses、续期标记与分段耗时；响应可带脱敏 `diagnostics` |
+| 自适应车道 | 按最近 50 页的冷页比例调活跃车道：> 30% 收缩 ×0.8，< 10% 且队列积压、无空闲车道时扩张 ×1.25，每次调整至少间隔 30 秒，车道数夹在 `[1, min(ICP_CONCURRENCY, 池内车道数)]`。验证码认证只有 20 秒 / 5 次，实测 40 车道 / 70 出口时每条车道 19.3 秒才轮到一次，38% 页面被迫重走 JSL + 验证码；开少一点反而更快。`ICP_LANE_ADAPTIVE=false` 退回固定车道；每次调整打 `icp_lane_adjust`，轮次结束打 `icp_lane_summary` |
 | WAF 拦截 | 按入口增加等待，8 / 16 / 24 秒起，当前最多 80 秒，并应用自适应平滑；真实业务成功后重置 |
 | 实际业务 429 | 隔离返回 429 的入口并写入全局冷却；无明确等待时按连续受限次数以 8 秒递增，明确的较长 `Retry-After` 优先 |
 | 任务恢复 | 保留待查队列，在共享冷却结束后最多恢复 2 轮；命中全局冷却的企业重新入队不算失败（默认最多 3 次，超限才报“全局冷却重试 N 次后仍失败”）；仍受限则保留未完成状态，支持后续定向补查 |
@@ -237,7 +238,8 @@ npm run build
 | `ICP_EGRESS_FAILURE_THRESHOLD` / `ICP_EGRESS_PROBE_FIRST_SECONDS` / `ICP_EGRESS_RECOVERY_SECONDS` / `ICP_EGRESS_SUCCESS_THRESHOLD` / `ICP_EGRESS_FAILURE_DECAY_SECONDS` | 3 / 60 / 600 / 2 / 300 | 出口健康：**只有连接级失败**（TCP 连不上、`ConnectError` / `ConnectTimeout` / `ProxyError`）累加连续失败，3 次标 `dead` 不再选路；429（任意文案）、403 / 5xx、创宇盾、页面超时只降级为 `suspect` 并换出口。连续失败超过 300 秒（30～3600）衰减为 0，不跨轮次累积。选路需要容量时首次恢复探测在 60 秒后，失败按 60 / 120 / 240 … 指数退避到 600 秒，探测成功立即复活并清零计数；失败过的出口连续成功 2 次回到 `healthy` |
 | `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` / `ICP_PROBE_CONCURRENCY` | true / 3 / 8 / 20 | 车道分配前的廉价存活探测（TCP + 工信部首页，接受 200 / 521）；失败立即重试一次，两次都失败只记一次失败并降级为 `suspect`；只有 TCP 段失败计入 `dead` 阈值，探测的 HTTP 层超时 / 非 200-521 与页面超时、429、创宇盾一样不计；探测同样计入共享页面预算。全部出口不可路由（`dead`）时先同步做一次全量恢复探测；**探活通过即把 `dead` 出口恢复为 `healthy`**，sweep 结束再核对存活数，仍一个都不可路由才报错（错误信息写“连续失败达到阈值”，sweep 有通过项却因后续连接级失败没能留住时写“其中 M 个探活通过但没能留住”）。上游 429 只推后该出口 `cooldown_until`（`Retry-After` 秒，和全局共享冷却叠加），不再 `retire` / 永久隔离，冷却结束自动回选路。探测并发默认 20（1～64），与预热并发分开：73 个出口原 4 并发实测约 100 秒，默认 20 并发预期约 20 秒，不再占住预热槽位拖慢首条查询 |
 | `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败多少次后置为 `dead` 并退出选路；此前只置 `error` 且仍参与选路。任何探测都不会修改 `enabled` |
-| `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_PROBE_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 4 / 20 / 60 | API / worker 批次并发、入口预热并发、存活探测并发 / 预热超时；预热完成的 lane 立即开始查询；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
+| `ICP_CONCURRENCY` / `ICP_WARMUP_CONCURRENCY` / `ICP_PROBE_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 40 / 4 / 20 / 60 | API / worker 批次并发（也是自适应车道上限）、入口预热并发、存活探测并发 / 预热超时；预热完成的 lane 立即开始查询；数据库仍硬限制 40 在途与每入口 5 页 / 8 秒 |
+| `ICP_LANE_ADAPTIVE` / `ICP_LANE_COLD_RATIO_HIGH` / `ICP_LANE_COLD_RATIO_LOW` / `ICP_LANE_ADJUST_INTERVAL_SECONDS` / `ICP_LANE_WINDOW` | true / 0.30 / 0.10 / 30 / 50 | 自适应车道控制器：按滑动窗口（10～500 页）的冷页比例调节活跃车道，> HIGH 收缩 ×0.8，< LOW 且队列积压、最近无空闲车道时扩张 ×1.25，两次调整至少间隔 5～300 秒；车道数始终在 `[1, min(ICP_CONCURRENCY, 池内车道数)]`。`false` 即回到固定车道数 |
 | `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 88 / 60 | 裸进程 YMICP 的单页 / 预热硬超时，写入 `/etc/default/ymicp` |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭 |

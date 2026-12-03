@@ -253,3 +253,76 @@ def test_icp_company_retry_bounds():
     ):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **{field: value})
+
+
+def test_icp_adaptive_lane_defaults_and_env(monkeypatch):
+    for name in (
+        "ICP_LANE_ADAPTIVE",
+        "ICP_LANE_COLD_RATIO_HIGH",
+        "ICP_LANE_COLD_RATIO_LOW",
+        "ICP_LANE_ADJUST_INTERVAL_SECONDS",
+        "ICP_LANE_WINDOW",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    configured = Settings(_env_file=None)
+    assert configured.icp_lane_adaptive is True
+    assert configured.icp_lane_cold_ratio_high == 0.30
+    assert configured.icp_lane_cold_ratio_low == 0.10
+    assert configured.icp_lane_adjust_interval_seconds == 30.0
+    assert configured.icp_lane_window == 50
+
+    monkeypatch.setenv("ICP_LANE_ADAPTIVE", "false")
+    monkeypatch.setenv("ICP_LANE_COLD_RATIO_HIGH", "0.45")
+    monkeypatch.setenv("ICP_LANE_COLD_RATIO_LOW", "0.05")
+    monkeypatch.setenv("ICP_LANE_ADJUST_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("ICP_LANE_WINDOW", "120")
+    configured = Settings(_env_file=None)
+    assert configured.icp_lane_adaptive is False
+    assert configured.icp_lane_cold_ratio_high == 0.45
+    assert configured.icp_lane_cold_ratio_low == 0.05
+    assert configured.icp_lane_adjust_interval_seconds == 60.0
+    assert configured.icp_lane_window == 120
+
+
+def test_icp_adaptive_lane_accepts_inclusive_bounds():
+    configured = Settings(
+        _env_file=None,
+        icp_lane_cold_ratio_high=0.05,
+        icp_lane_cold_ratio_low=0.01,
+        icp_lane_adjust_interval_seconds=5.0,
+        icp_lane_window=10,
+    )
+    assert configured.icp_lane_cold_ratio_high == 0.05
+    assert configured.icp_lane_cold_ratio_low == 0.01
+    assert configured.icp_lane_adjust_interval_seconds == 5.0
+    assert configured.icp_lane_window == 10
+
+    configured = Settings(
+        _env_file=None,
+        icp_lane_cold_ratio_high=0.9,
+        icp_lane_cold_ratio_low=0.5,
+        icp_lane_adjust_interval_seconds=300.0,
+        icp_lane_window=500,
+    )
+    assert configured.icp_lane_cold_ratio_high == 0.9
+    assert configured.icp_lane_cold_ratio_low == 0.5
+    assert configured.icp_lane_adjust_interval_seconds == 300.0
+    assert configured.icp_lane_window == 500
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("icp_lane_cold_ratio_high", 0.04),
+        ("icp_lane_cold_ratio_high", 0.91),
+        ("icp_lane_cold_ratio_low", 0.0),
+        ("icp_lane_cold_ratio_low", 0.51),
+        ("icp_lane_adjust_interval_seconds", 4.9),
+        ("icp_lane_adjust_interval_seconds", 300.1),
+        ("icp_lane_window", 9),
+        ("icp_lane_window", 501),
+    ],
+)
+def test_icp_adaptive_lane_rejects_out_of_range(field, value):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{field: value})

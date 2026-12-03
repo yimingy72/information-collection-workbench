@@ -6,9 +6,10 @@ import logging
 import json
 import os
 import re
+from collections import deque
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from collections.abc import Awaitable, Callable
 from typing import Any
 from weakref import WeakKeyDictionary
 from uuid import UUID, uuid4
@@ -149,9 +150,13 @@ class IcpPageError(RuntimeError):
     pays the JSL + captcha + 创宇盾 handshake and is slow by design. It is a
     diagnostic label only: quarantining an exit is decided by the failure
     class (``egress_failure_is_connect_level``), not by the page kind.
+    ``page_observed`` marks errors that were raised by a real page request:
+    local rejections (a cooldown armed before the request) never reach the
+    upstream and must not be counted as cold/warm evidence.
     """
 
     page_kind: str = "warm"
+    page_observed: bool = False
 
 
 class IcpRateLimited(IcpPageError):
@@ -325,6 +330,209 @@ def _build_egress_probe(
         await limiter.run(scope, operation)
 
     return probe
+
+
+def _loop_time() -> float:
+    """Monotonic clock for the lane controller and its gate."""
+    return asyncio.get_running_loop().time()
+
+
+@dataclass(frozen=True)
+class _IcpLaneAdjustment:
+    """One accepted lane-count change with the evidence that caused it."""
+
+    previous: int
+    current: int
+    cold_ratio: float
+    window: int
+    pending: int
+
+
+class _IcpLaneController:
+    """Feedback controller: live ICP lanes follow the cold-page ratio.
+
+    YMICP's captcha authentication lives 20 seconds / 5 uses. When the pool
+    runs more lanes than that budget can sustain, each lane only gets a page
+    every ``lanes / throughput`` seconds, so most pages find the session
+    expired and pay JSL + captcha again -- slower pages, more cold pages. The
+    2026-12 deployment (70 socks5 exits, 40 lanes, 2546 companies) measured
+    exactly that: 1005 cold pages (38%) in 14-16 s and 1629 warm pages (62%)
+    in 3.5 s, i.e. one page per lane every 19.3 s against a 20 s auth TTL.
+
+    A sliding window of ``window`` page kinds drives the lane count:
+
+    * cold ratio above ``cold_ratio_high`` -> lanes x 0.8 (floor, at least 1);
+    * cold ratio below ``cold_ratio_low`` while the queue is backed up and no
+      lane was idle recently -> lanes x 1.25 (capped at ``ceiling``);
+    * anything else leaves the count alone.
+
+    Adjustments are debounced by ``adjust_interval_seconds`` and the count is
+    always clamped to ``[1, ceiling]``. ``ceiling`` is the pool width
+    (``min(ICP_CONCURRENCY, lane count)``). With ``enabled=False`` the count
+    never leaves the ceiling, i.e. the previous fixed-lane behaviour.
+    """
+
+    def __init__(
+        self,
+        ceiling: int,
+        *,
+        enabled: bool = True,
+        cold_ratio_high: float = 0.30,
+        cold_ratio_low: float = 0.10,
+        adjust_interval_seconds: float = 30.0,
+        window: int = 50,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.ceiling = max(1, int(ceiling))
+        self.enabled = bool(enabled)
+        self.cold_ratio_high = float(cold_ratio_high)
+        self.cold_ratio_low = float(cold_ratio_low)
+        self.adjust_interval_seconds = max(0.0, float(adjust_interval_seconds))
+        self.window_size = max(1, int(window))
+        self.samples: deque[str] = deque(maxlen=self.window_size)
+        self.lanes = self.ceiling
+        self.adjustments = 0
+        self._clock = clock or _loop_time
+        self._last_adjust_at: float | None = None
+
+    @property
+    def cold_ratio(self) -> float:
+        """Cold share of the observed pages; 0.0 until the window fills."""
+        if not self.samples:
+            return 0.0
+        return sum(1 for kind in self.samples if kind == "cold") / len(self.samples)
+
+    @property
+    def window_full(self) -> bool:
+        """A decision needs a full window; a partial one misreads a burst."""
+        return len(self.samples) >= self.window_size
+
+    def record(self, page_kind: str | None) -> None:
+        """Remember one page observation. Unknown kinds are ignored."""
+        if page_kind in {"cold", "warm"}:
+            self.samples.append(page_kind)
+
+    def observe(
+        self, page_kind: str | None, *, pending: int, saturated: bool,
+    ) -> _IcpLaneAdjustment | None:
+        """Record one page and return the accepted adjustment, if any."""
+        self.record(page_kind)
+        return self.evaluate(pending=pending, saturated=saturated)
+
+    def evaluate(
+        self, *, pending: int, saturated: bool, now: float | None = None,
+    ) -> _IcpLaneAdjustment | None:
+        """Decide whether the lane count changes right now.
+
+        ``pending`` is the number of companies still waiting for a lane and
+        ``saturated`` says no lane was idle recently. Both are only used to
+        grow: shrinking is always allowed when the cold evidence says so.
+        """
+        if not self.enabled or not self.window_full:
+            return None
+        moment = self._clock() if now is None else float(now)
+        if (
+            self._last_adjust_at is not None
+            and moment - self._last_adjust_at < self.adjust_interval_seconds
+        ):
+            # Debounce: one change per interval, never per page.
+            return None
+        previous = self.lanes
+        ratio = self.cold_ratio
+        if ratio > self.cold_ratio_high:
+            # int() floors for positive values; never below one lane.
+            lanes = max(1, previous * 4 // 5)
+        elif ratio < self.cold_ratio_low and pending > previous and saturated:
+            # Guarantee real growth: 1.25 x of a tiny count would round back
+            # to the same number and stall the ramp-up.
+            lanes = max(previous + 1, previous * 5 // 4)
+        else:
+            return None
+        lanes = max(1, min(self.ceiling, lanes))
+        if lanes == previous:
+            # Already at a bound: not an adjustment, so it must not restart
+            # the debounce window either.
+            return None
+        self.lanes = lanes
+        self._last_adjust_at = moment
+        self.adjustments += 1
+        return _IcpLaneAdjustment(
+            previous=previous,
+            current=lanes,
+            cold_ratio=round(ratio, 4),
+            window=len(self.samples),
+            pending=max(0, int(pending)),
+        )
+
+
+class _IcpLaneGate:
+    """Dynamic concurrency limit inside a fixed pool of workers.
+
+    ``asyncio.Semaphore`` cannot be shrunk, and creating one worker per lane
+    count would rebuild the queue on every adjustment. The worker count stays
+    at the ceiling instead: a worker only runs a company while it holds a
+    permit, and the permit count follows the adaptive lane count. ``waiting``
+    counts workers parked without a permit, which is also the evidence that no
+    lane was idle (demand exceeded capacity).
+
+    ``capacity`` is the worker pool size. While ``lanes >= capacity`` the pool
+    already limits concurrency, so acquiring a permit is a plain counter bump:
+    the adaptive path or a disabled controller costs literally nothing
+    compared with the pre-controller code.
+    """
+
+    def __init__(self, lanes: int, *, capacity: int | None = None) -> None:
+        self.lanes = max(1, int(lanes))
+        self.capacity = max(self.lanes, int(capacity if capacity is not None else lanes))
+        self.in_use = 0
+        self.waiting = 0
+        self.last_saturated_at: float | None = None
+        self.condition = asyncio.Condition()
+
+    @property
+    def limited(self) -> bool:
+        """True only while fewer permits than workers are allowed."""
+        return self.lanes < self.capacity
+
+    async def acquire(self) -> None:
+        if not self.limited:
+            # Single-threaded event loop, no await between read and write.
+            self.in_use += 1
+            return
+        async with self.condition:
+            while self.in_use >= self.lanes:
+                self.waiting += 1
+                self.last_saturated_at = _loop_time()
+                try:
+                    await self.condition.wait()
+                finally:
+                    self.waiting -= 1
+            self.in_use += 1
+
+    async def release(self) -> None:
+        if not self.limited:
+            self.in_use = max(0, self.in_use - 1)
+            return
+        async with self.condition:
+            self.in_use = max(0, self.in_use - 1)
+            self.condition.notify_all()
+
+    async def set_lanes(self, lanes: int) -> None:
+        """Change the permit count; in-flight permits are never revoked."""
+        target = max(1, int(lanes))
+        async with self.condition:
+            if target == self.lanes:
+                return
+            self.lanes = target
+            self.condition.notify_all()
+
+    def saturated_recently(self, within: float) -> bool:
+        """True when a worker is parked now or was parked within ``within`` s."""
+        if self.waiting > 0:
+            return True
+        if self.last_saturated_at is None:
+            return False
+        return _loop_time() - self.last_saturated_at <= max(0.0, float(within))
 
 
 class _IcpProxyPoolScheduler:
@@ -1089,6 +1297,9 @@ def _tag_page_kind(error: IcpPageError, started: float) -> IcpPageError:
     """Record cold/warm for diagnostics; death is decided by failure class."""
     elapsed = asyncio.get_running_loop().time() - started
     error.page_kind = "cold" if elapsed >= ICP_COLD_PAGE_SECONDS else "warm"
+    # Only a failure raised by the page request itself carries usable
+    # cold/warm evidence; a cooldown rejected before the request does not.
+    error.page_observed = True
     return error
 
 
@@ -1564,6 +1775,19 @@ async def _collect_icp_from_queue(
     route_label = "代理池"
     routes = [route for route in route_proxies for _ in range(settings.icp_proxy_concurrency_per_node)]
     batch_size = min(max(1, ICP_CONCURRENCY), len(routes))
+    # The worker pool stays at the ceiling; the adaptive gate decides how many
+    # of those workers may hold a lane. Starting at the ceiling keeps a warm
+    # pool (measured: 62% warm pages) at today's throughput and only pulls the
+    # lane count down when the observations prove pages are going cold.
+    lane_controller = _IcpLaneController(
+        batch_size,
+        enabled=settings.icp_lane_adaptive,
+        cold_ratio_high=settings.icp_lane_cold_ratio_high,
+        cold_ratio_low=settings.icp_lane_cold_ratio_low,
+        adjust_interval_seconds=settings.icp_lane_adjust_interval_seconds,
+        window=settings.icp_lane_window,
+    )
+    lane_gate = _IcpLaneGate(lane_controller.lanes, capacity=batch_size)
     proxy_pool_scheduler = _IcpProxyPoolScheduler(
         routes, settings.icp_proxy_request_limit,
         pause_seconds=settings.icp_batch_pause_seconds,
@@ -1584,11 +1808,46 @@ async def _collect_icp_from_queue(
     saved_rows: dict[str, set[tuple[str, ...]]] = {}
     expected_totals: dict[str, int | None] = {}
 
+    async def observe_page_kind(
+        page_kind: str | None, pending: Callable[[], int],
+    ) -> None:
+        """Feed one page observation to the lane controller and apply it.
+
+        The lane count changes at most once per ``adjust_interval_seconds``;
+        the JSON log is the only observability surface (the run statistics
+        table has no lane column and adding one needs a migration).
+        """
+        adjustment = lane_controller.observe(
+            page_kind,
+            pending=pending(),
+            saturated=lane_gate.saturated_recently(
+                lane_controller.adjust_interval_seconds
+            ),
+        )
+        if adjustment is None:
+            return
+        await lane_gate.set_lanes(adjustment.current)
+        log.info("icp_lane_adjust=%s", json.dumps({
+            "event": "icp_lane_adjust",
+            "run_id": str(run_id),
+            "from": adjustment.previous,
+            "to": adjustment.current,
+            "cold_ratio": adjustment.cold_ratio,
+            "window": adjustment.window,
+            "pending": adjustment.pending,
+            "ceiling": lane_controller.ceiling,
+        }, ensure_ascii=False))
+
     async def collect_company_once(
-        name: str, client: httpx.AsyncClient, *, requeues: int = 0,
+        name: str,
+        client: httpx.AsyncClient,
+        *,
+        requeues: int = 0,
+        pending: Callable[[], int] | None = None,
     ) -> CompanyFailure | CooldownDeferral | None:
         nonlocal pause_count, pause_until, pause_exhausted
         started = asyncio.get_running_loop().time()
+        backlog = pending or (lambda: 0)
 
         def cooling_hold(reason: str) -> CompanyFailure | CooldownDeferral:
             """Hand the enterprise back instead of killing it on a throttle."""
@@ -1702,9 +1961,29 @@ async def _collect_icp_from_queue(
                             await proxy_pool_scheduler.mark_success(request_route_index)
                             if budget_started is None:
                                 budget_started = asyncio.get_running_loop().time()
+                            # Cold/warm evidence for the adaptive lane count.
+                            diagnostics = chunk.get("diagnostics")
+                            await observe_page_kind(
+                                diagnostics.get("page_kind")
+                                if isinstance(diagnostics, dict) else None,
+                                backlog,
+                            )
                         except IcpPageError as exc:
                             if isinstance(exc, IcpEgressUnavailable):
                                 raise
+                            if isinstance(exc, IcpEntryCooling):
+                                # The adapter rejected this page locally: no
+                                # upstream page ran, so it is not cold/warm
+                                # evidence for the lane controller.
+                                attempted_pages -= 1
+                                await proxy_pool_scheduler.defer(request_route_index, exc.delay)
+                                company_route_index = None
+                                continue
+                            if getattr(exc, "page_observed", False):
+                                # The page really ran (and paid the handshake
+                                # when cold), so it is lane-count evidence even
+                                # though the request failed.
+                                await observe_page_kind(exc.page_kind, backlog)
                             if isinstance(exc, IcpRateLimited):
                                 rate_limited = True
                                 loop = asyncio.get_running_loop()
@@ -1729,11 +2008,6 @@ async def _collect_icp_from_queue(
                                     "retry_after": exc.delay, "resume": not pause_exhausted,
                                 }))
                                 return _failure(name, started, attempted_pages, str(exc), retryable=not pause_exhausted)
-                            if isinstance(exc, IcpEntryCooling):
-                                attempted_pages -= 1
-                                await proxy_pool_scheduler.defer(request_route_index, exc.delay)
-                                company_route_index = None
-                                continue
                             detail = str(exc)
                             waf_hit = "创宇盾" in detail
                             timeout_hit = "超时" in detail
@@ -2017,10 +2291,18 @@ async def _collect_icp_from_queue(
                                 if remaining <= 0:
                                     break
                                 await asyncio.sleep(remaining)
-                            await _record_company(repo, run_id, name, 'running', attempts=1)
-                            outcome = await collect_company_once(
-                                name, client, requeues=cooldown_requeues.get(name, 0)
-                            )
+                            # One permit == one live ICP lane. The worker count is
+                            # the ceiling, so an adjustment never creates or
+                            # destroys tasks; parked workers are the backlog.
+                            await lane_gate.acquire()
+                            try:
+                                await _record_company(repo, run_id, name, 'running', attempts=1)
+                                outcome = await collect_company_once(
+                                    name, client, requeues=cooldown_requeues.get(name, 0),
+                                    pending=lambda: target.qsize() + lane_gate.waiting,
+                                )
+                            finally:
+                                await lane_gate.release()
                             if isinstance(outcome, CooldownDeferral):
                                 # The run-wide cooldown is a throttle, not this
                                 # enterprise's fault: put it back in the same
@@ -2149,6 +2431,7 @@ async def _collect_icp_from_queue(
                     "run_id": str(run_id),
                     "companies": len(retry_names),
                     "active_lanes": proxy_pool_scheduler.active_lanes,
+                    "adaptive_lanes": lane_gate.lanes,
                 }, ensure_ascii=False))
                 await proxy_pool_scheduler.activate_all()
                 round_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -2160,6 +2443,15 @@ async def _collect_icp_from_queue(
                     [make_worker(round_queue, allow_inline_retry=False, retry_round=True)()
                      for _ in range(max(1, min(batch_size, len(retry_names))))],
                 )
+
+            log.info("icp_lane_summary=%s", json.dumps({
+                "run_id": str(run_id),
+                "ceiling": lane_controller.ceiling,
+                "lanes": lane_gate.lanes,
+                "adjustments": lane_controller.adjustments,
+                "cold_ratio": round(lane_controller.cold_ratio, 4),
+                "window": len(lane_controller.samples),
+            }, ensure_ascii=False))
 
             failed: list[CompanyFailure] = []
             for name in live_names:
