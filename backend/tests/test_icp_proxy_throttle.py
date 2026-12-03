@@ -173,7 +173,7 @@ def test_lane_expansion_does_not_multiply_egress_budgets():
     # Budget state is per egress (2), session state is per lane (4).
     assert len(scheduler.used) == len(scheduler.successful) == 2
     assert len(scheduler.health) == len(scheduler.probe_locks) == 2
-    assert len(scheduler.disabled) == 2
+    assert len(scheduler.cooldown_until) == 2
     assert len(scheduler.busy) == len(scheduler.generations) == len(scheduler.lane_slots) == 4
 
 
