@@ -138,7 +138,7 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | --- | --- | --- |
 | `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | 每个代理的本地会话车道数。YMICP 对同一出口只发一个页面租约，调大不增加上游并发；预算仍按出口 URL 计价（5 页 / 8 秒），不会变成 10 页 / 8 秒 |
 | `ICP_PROXY_REQUEST_LIMIT` | 5（1～50） | 每入口本地连续请求上限；调大主要增加排队，PostgreSQL 仍按 5 页 / 8 秒放行 |
-| `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口本地最小间隔；调小更快但共享预算仍强制完成后至少 0.4 秒，且更易触发 429 / 创宇盾 |
+| `ICP_PROXY_REQUEST_GAP_SECONDS` | **1.0**（0.05～10） | 同入口本地最小间隔。2026-12-03 由 0.4 调到 1.0：100 家实测 0.4 秒出 139 次 429（3.3 家/分），1.0 秒 0 次 429（25 家/分），快 7.5 倍。调小更易触发 429 / 创宇盾 |
 | `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满本地上限后的冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易撞 429 / WAF，调大更保守、吞吐下降 |
 | `ICP_EGRESS_FAILURE_THRESHOLD` | 3（1～10） | 同一出口连续失败多少次后标 `dead` 并停止选路；单次探测失败、冷启动页面失败都不算致命，达到阈值才隔离 |
 | `ICP_EGRESS_PROBE_FIRST_SECONDS` | 60（10～600） | `dead` 后首次恢复探测的等待秒数（选路需要恢复容量时触发）；之后按 60 / 120 / 240 … 指数退避到 `ICP_EGRESS_RECOVERY_SECONDS`，探测成功立即恢复 `healthy` |

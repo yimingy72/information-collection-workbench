@@ -15,7 +15,7 @@ def test_icp_lane_throttle_defaults(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     configured = Settings(_env_file=None)
     assert configured.icp_proxy_request_limit == 5
-    assert configured.icp_proxy_request_gap_seconds == 0.4
+    assert configured.icp_proxy_request_gap_seconds == 1.0
     assert configured.icp_batch_pause_seconds == 8.0
 
 

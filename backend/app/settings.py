@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     icp_proxy_control_token: str = "asset-workbench-local"
     icp_proxy_concurrency_per_node: int = Field(default=1, ge=1, le=8)
     icp_proxy_request_limit: int = Field(default=5, ge=1, le=50)
-    icp_proxy_request_gap_seconds: float = Field(default=0.4, ge=0.05, le=10.0)
+    icp_proxy_request_gap_seconds: float = Field(default=1.0, ge=0.05, le=10.0)
     icp_batch_pause_seconds: float = Field(default=8.0, ge=0.5, le=120.0)
     # Per-egress health: 3 consecutive failures quarantine an exit. A single
     # failed probe only marks it suspect because public proxies blip. The first
