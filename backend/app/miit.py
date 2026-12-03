@@ -425,9 +425,12 @@ class _IcpProxyPoolScheduler:
         # Pool-wide recovery sweep: when every exit is quarantined, one caller
         # re-probes the whole pool synchronously instead of failing every
         # queued company. ``recovery_swept`` counts the exits of the last sweep
-        # so the error can say what was retried.
+        # so the error can say what was retried, ``recovery_swept_passed`` how
+        # many of those probes actually answered.
         self.recovery_sweep_running = False
         self.recovery_swept = 0
+        self.recovery_swept_passed = 0
+        self.recovery_sweep_started_at = 0.0
         self.condition = asyncio.Condition()
         self.changed = asyncio.Event()
 
@@ -551,6 +554,12 @@ class _IcpProxyPoolScheduler:
         health.successes = max(health.successes, self.success_threshold)
         health.last_ok_at = now
         self.successful[budget] = True
+        # A probe that answered (TCP connect + MIIT homepage inside the shared
+        # page budget) is proof the exit is reachable *now*, so it also lifts a
+        # run-level 429 retirement. Health alone was not enough: a retirement
+        # keyed ``disabled`` outranks ``health`` in ``live_egress_count``, so 68
+        # of 70 passing probes still counted as "no usable exit".
+        self.disabled[budget] = False
 
     def _record_probe_failure(self, budget: int, error: BaseException | None = None) -> None:
         now = asyncio.get_running_loop().time()
@@ -696,15 +705,20 @@ class _IcpProxyPoolScheduler:
         self.busy[index] = True
         return self.routes[index], index, self.generations[index]
 
-    def _one_lane_per_egress(self) -> list[int]:
+    def _one_lane_per_egress(self, include_retired: bool = False) -> list[int]:
         """Lane indices covering every distinct exit exactly once.
 
-        Retired exits are skipped: a 429 retired them for this run, so probing
-        them again would only spend their shared page budget.
+        A single recovery probe keeps skipping retired exits: a 429 retired
+        them for this run, so probing one of them again would only spend its
+        shared page budget. The pool-wide sweep is the exception
+        (``include_retired``): it is the only way back for an exit that was
+        retired while another lane held the page request that failed, and it is
+        the only evidence that can tell "70 broken proxies" from "a 429 wave
+        retired the pool".
         """
         first_lane: dict[int, int] = {}
         for index, budget in enumerate(self.budget_indices):
-            if self.disabled[budget]:
+            if self.disabled[budget] and not include_retired:
                 continue
             first_lane.setdefault(budget, index)
         return list(first_lane.values())
@@ -718,24 +732,58 @@ class _IcpProxyPoolScheduler:
         if self.recovery_sweep_running:
             return False
         self.recovery_sweep_running = True
+        self.recovery_sweep_started_at = asyncio.get_running_loop().time()
         return True
 
-    def _finish_recovery_sweep(self, probed: int) -> None:
+    def _finish_recovery_sweep(self, probed: int, passed: int = 0) -> None:
         self.recovery_sweep_running = False
-        # A sweep that revived an exit ends this death episode, so the next one
-        # gets its own free full probe. While every exit stays dead, remember
-        # the count so the error can report it and the next queued company
-        # does not re-probe the pool.
-        self.recovery_swept = 0 if self.live_egress_count() else max(0, int(probed))
+        if self.live_egress_count() == 0 and passed:
+            # A probe that answered is the newest evidence about that exit; a
+            # 429 ``retire`` landing *while the sweep runs* (the lane that held
+            # the failing page request retires its exit) must not turn it back
+            # into "no usable exit". Without this, 68 of 70 passing probes were
+            # reported as "已重新探测 70 个出口，均不可用" and every queued
+            # company failed in 0.03 s. Only exits this sweep saw answering are
+            # eligible; ``dead`` exits stay quarantined.
+            for budget in self._budgets():
+                health = self.health[budget]
+                if (
+                    health.state != "dead"
+                    and health.last_ok_at >= self.recovery_sweep_started_at
+                ):
+                    self.disabled[budget] = False
+        self.recovery_sweep_started_at = 0.0
+        # A sweep that left a routable exit ends this death episode, so the next
+        # one gets its own free full probe. While nothing is routable, remember
+        # what the sweep saw so the error can report it and the next queued
+        # company does not re-probe the pool.
+        if self.live_egress_count():
+            self.recovery_swept = 0
+            self.recovery_swept_passed = 0
+            return
+        self.recovery_swept = max(0, int(probed))
+        self.recovery_swept_passed = max(0, int(passed))
 
     def _unavailable_error(self) -> IcpEgressUnavailable:
-        swept = (
-            f"已重新探测 {self.recovery_swept} 个出口，均不可用；"
-            if self.recovery_swept
-            else ""
+        retired = sum(1 for budget in self._budgets() if self.disabled[budget])
+        if self.recovery_swept_passed:
+            swept = (
+                f"已重新探测 {self.recovery_swept} 个出口，"
+                f"其中 {self.recovery_swept_passed} 个探活通过但没能留住；"
+            )
+        elif self.recovery_swept:
+            swept = f"已重新探测 {self.recovery_swept} 个出口，均不可用；"
+        else:
+            swept = ""
+        # A retire-only pool is not the same failure as a pool of broken
+        # proxies: the exits answered, they were isolated by a 429 this run.
+        reason = (
+            f"ICP 代理出口本轮被 429 隔离 {retired} 个且无可用出口"
+            if retired
+            else "ICP 代理出口均已失效（连续失败达到阈值）"
         )
         return IcpEgressUnavailable(
-            "ICP 代理出口均已失效（连续失败达到阈值），已停止选路；"
+            f"{reason}，已停止选路；"
             f"{swept}"
             f"{self.probe_first_seconds:g} 秒后开始恢复探测，"
             f"失败按指数退避至 {self.recovery_seconds:g} 秒"
@@ -749,9 +797,6 @@ class _IcpProxyPoolScheduler:
             recovery: list[int] = []
             sweep = False
             async with self.condition:
-                budgets = self._budgets()
-                if all(self.disabled[budget] for budget in budgets):
-                    raise IcpPageError("本轮代理入口均已隔离，请等待冷却后检测代理")
                 now = asyncio.get_running_loop().time()
                 self._recycle_exhausted(now)
                 if preferred_index is not None and 0 <= preferred_index < len(self.routes):
@@ -769,9 +814,10 @@ class _IcpProxyPoolScheduler:
                     return self._claim(index, now)
                 recovery = [i for i in range(len(self.routes)) if self._probe_due(i, now)]
                 if self.live_egress_count() == 0:
-                    # Every exit is quarantined. A pool-wide "dead" is far more
-                    # often a transient (a 429 / WAF storm, an adapter blip)
-                    # than 70 broken proxies, so re-probe the whole pool
+                    # No exit is routable: every one is quarantined (dead) or
+                    # retired for this run by a 429. A pool-wide "dead" is far
+                    # more often a transient (a 429 / WAF storm, an adapter
+                    # blip) than 70 broken proxies, so re-probe the whole pool
                     # synchronously once before failing the run. The probe is
                     # cheap: TCP + one homepage per exit, 20 concurrent, so 70
                     # exits take about 20s. Further sweeps follow the normal
@@ -805,13 +851,19 @@ class _IcpProxyPoolScheduler:
             if sweep:
                 # Probing performs network I/O; never hold the condition lock.
                 probed = 0
+                passed = 0
                 try:
-                    summary = await self._probe_indices(self._one_lane_per_egress())
+                    # Every exit is routable-free: probe the retired ones too,
+                    # a passing probe is the only way back for them.
+                    summary = await self._probe_indices(
+                        self._one_lane_per_egress(include_retired=True)
+                    )
                     probed = int(summary.get("probed", 0))
+                    passed = int(summary.get("passed", 0))
                 finally:
                     # A cancelled sweep must not strand waiters on the flag.
                     async with self.condition:
-                        self._finish_recovery_sweep(probed)
+                        self._finish_recovery_sweep(probed, passed)
                         self.condition.notify_all()
                         self.changed.set()
                 continue
@@ -850,6 +902,12 @@ class _IcpProxyPoolScheduler:
             self.changed.set()
 
     async def retire(self, index: int) -> None:
+        """Isolate one exit for the rest of the run after an upstream 429.
+
+        The isolation is not permanent: a passing probe lifts it, and the
+        pool-wide recovery sweep is the one probe pass that targets retired
+        exits (see ``_one_lane_per_egress``).
+        """
         async with self.condition:
             self.disabled[self.budget_indices[index]] = True
             self.condition.notify_all()

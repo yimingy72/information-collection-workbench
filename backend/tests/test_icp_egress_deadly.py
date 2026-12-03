@@ -486,3 +486,173 @@ async def test_probe_failure_only_counts_at_the_tcp_layer(
     assert scheduler.health[0].consecutive_failures == (1 if counts else 0)
     assert scheduler.health[0].state == ("dead" if counts else "suspect")
     assert scheduler.live_egress_count() == (0 if counts else 1)
+
+
+# --- 6: a 429 retire must not condemn a pool the probes just proved alive ----
+
+
+ROUTES_70 = [f"socks5://10.0.0.{index}:1080" for index in range(70)]
+
+
+async def _kill_every_exit(scheduler, routes):
+    for route in routes:
+        index = scheduler.routes.index(route)
+        for _ in range(scheduler.failure_threshold):
+            _, claimed, generation = await scheduler.acquire(index)
+            await scheduler.release(claimed)
+            await scheduler.rotate(claimed, generation, failed=True, deadly=True)
+
+
+@pytest.mark.asyncio
+async def test_sweep_passes_revive_exits_even_if_a_429_retired_them_mid_sweep(virtual_time):
+    """68/70 probes pass, so the pool is alive no matter what ``retire`` said.
+
+    Real incident (60.205.145.231:8001, 70 socks5 exits): the sweep logged
+    ``probed=70, passed=68, failed=2`` and the run still reported
+    「已重新探测 70 个出口，均不可用」, failing 1435 queued companies in 0.03 s
+    each. The exits were fine: an upstream 429 on an in-flight page had set
+    ``disabled`` on them while the sweep was running, and ``disabled`` outranks
+    the ``healthy`` state the probes had just written.
+    """
+    flaky = set(ROUTES_70[:2])
+    probes = []
+
+    async def probe(route):
+        probes.append(route)
+        if route not in flaky:
+            # A page request already in flight on another lane gets an
+            # upstream 429 and retires its exit during the sweep.
+            await scheduler.retire(scheduler.routes.index(route))
+        if route in flaky:
+            raise ProxyConnectionError("代理 TCP 连接失败或超时")
+
+    scheduler = miit._IcpProxyPoolScheduler(
+        list(ROUTES_70), 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
+    )
+    await _kill_every_exit(scheduler, ROUTES_70)
+    assert scheduler.live_egress_count() == 0
+
+    # No IcpEgressUnavailable: the sweep is allowed to lift a 429 retirement,
+    # because a probe that answered MIIT's homepage proves the exit is usable.
+    route, index, _ = await scheduler.acquire()
+    assert route in set(ROUTES_70) - flaky
+    await scheduler.release(index)
+    assert len(probes) == len(ROUTES_70)  # one probe per exit, not per company
+    assert scheduler.live_egress_count() >= 68
+    assert scheduler.recovery_swept == 0
+
+    # The rest of the queue keeps flowing: no instant mass failure afterwards.
+    for _ in range(5):
+        route, index, _ = await scheduler.acquire()
+        assert route in set(ROUTES_70) - flaky
+        await scheduler.release(index)
+
+
+@pytest.mark.asyncio
+async def test_sweep_verdict_is_lifted_when_retires_land_after_the_probes(virtual_time):
+    async def probe(route):
+        return None
+
+    scheduler = miit._IcpProxyPoolScheduler(
+        list(ROUTES_70), 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
+    )
+    await _kill_every_exit(scheduler, ROUTES_70)
+    assert scheduler.live_egress_count() == 0
+
+    # Every probe passed, and every exit was retired by a 429 right after its
+    # own success, so liveness is 0 again when the sweep finishes.
+    for budget in scheduler._budgets():
+        scheduler._record_probe_success(budget)
+        scheduler.disabled[budget] = True
+    assert scheduler.live_egress_count() == 0
+
+    scheduler._finish_recovery_sweep(len(ROUTES_70), 68)
+
+    # A sweep that revived at least one exit must leave the pool routable and
+    # must not arm the "已重新探测 N 个出口，均不可用" verdict.
+    assert scheduler.live_egress_count() > 0
+    assert scheduler.recovery_swept == 0
+    assert scheduler.recovery_swept_passed == 0
+    route, index, _ = await scheduler.acquire()
+    assert route in ROUTES_70
+    await scheduler.release(index)
+
+
+@pytest.mark.asyncio
+async def test_all_retired_pool_is_probed_instead_of_failing_the_run(virtual_time):
+    """A retire-only pool is not a dead pool: probe it, do not refuse to route."""
+    probes = []
+
+    async def probe(route):
+        probes.append(route)
+
+    scheduler = miit._IcpProxyPoolScheduler(
+        list(ROUTES_70), 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
+    )
+    for index in range(len(ROUTES_70)):
+        await scheduler.retire(index)
+    assert scheduler.live_egress_count() == 0
+    assert all(scheduler.disabled)
+
+    route, index, _ = await scheduler.acquire()
+    assert route in ROUTES_70
+    await scheduler.release(index)
+    assert len(probes) == len(ROUTES_70)
+    assert not any(scheduler.disabled)
+    assert scheduler.live_egress_count() == len(ROUTES_70)
+
+
+@pytest.mark.asyncio
+async def test_retired_pool_error_names_the_429_isolation_not_a_broken_exit(virtual_time):
+    async def probe(route):
+        raise ProxyConnectionError("代理 TCP 连接失败或超时")
+
+    scheduler = miit._IcpProxyPoolScheduler(
+        list(ROUTES_70), 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
+    )
+    for index in range(len(ROUTES_70)):
+        await scheduler.retire(index)
+
+    with pytest.raises(miit.IcpEgressUnavailable) as raised:
+        await scheduler.acquire()
+    message = str(raised.value)
+    assert "本轮被 429 隔离 70 个" in message
+    assert "已重新探测 70 个出口，均不可用" in message
+    assert "连续失败达到阈值" not in message
+
+
+@pytest.mark.asyncio
+async def test_sweep_only_lifts_the_retirement_of_an_exit_that_answered(virtual_time):
+    async def probe(route):
+        if route == "http://b.test:8080":
+            # Reachable but a business answer: not death, and not proof either.
+            raise ProxyPoolError("代理访问工信部返回 HTTP 403")
+
+    scheduler = miit._IcpProxyPoolScheduler(
+        ["http://a.test:8080", "http://b.test:8080"], 5,
+        pause_seconds=0, min_interval_seconds=0,
+        failure_threshold=1, probe_first_seconds=60, recovery_seconds=600,
+        success_threshold=2, probe=probe,
+    )
+    await scheduler.retire(0)
+    await scheduler.retire(1)
+    assert scheduler.live_egress_count() == 0
+
+    route, index, _ = await scheduler.acquire()
+    assert route == "http://a.test:8080"
+    await scheduler.release(index)
+    assert scheduler.disabled[0] is False
+    assert scheduler.disabled[1] is True
+    assert scheduler.live_egress_count() == 1
