@@ -14,8 +14,8 @@
   --text: #0f172a;
   --secondary: #475569;
   --muted: #64748b;
-  --accent: #0d9488;
-  --link: #0d9488;
+  --accent: #0f766e;
+  --link: #0f766e;
   --active-bg: #eaf5f3;
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
   --mono:
@@ -33,7 +33,7 @@
   --divider: #223040;
   --text: #f1f5f9;
   --secondary: #94a3b8;
-  --muted: #64748b;
+  --muted: #8b9bb0;
   --link: #2dd4bf;
   --active-bg: #14302e;
 }
@@ -1189,6 +1189,9 @@ p {
   flex-wrap: wrap;
   gap: 4px;
 }
+.proxy-capabilities {
+  flex-wrap: nowrap;
+}
 .source-popover {
   display: flex;
   flex-direction: column;
@@ -1272,6 +1275,12 @@ p {
 }
 .scan-form .ant-slider {
   margin-bottom: 38px;
+}
+.depth-slider-field .ant-form-item-control-input-content {
+  padding-inline: 12px;
+}
+.depth-slider-field .ant-slider-mark-text {
+  white-space: nowrap;
 }
 .form-note {
   display: flex;

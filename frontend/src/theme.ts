@@ -4,12 +4,12 @@ export function workbenchTheme(dark: boolean): ThemeConfig {
   return {
     algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
     token: {
-      colorPrimary: "#0D9488",
+      colorPrimary: "#0F766E",
       colorInfo: "#0D9488",
-      colorPrimaryHover: dark ? "#14B8A6" : "#0F766E",
+      colorPrimaryHover: dark ? "#115E59" : "#0B625C",
       colorPrimaryActive: "#115E59",
       colorTextLightSolid: "#FFFFFF",
-      colorLink: dark ? "#2DD4BF" : "#0D9488",
+      colorLink: dark ? "#2DD4BF" : "#0F766E",
       colorSuccess: "#047857",
       colorWarning: "#B45309",
       colorError: "#B91C1C",
@@ -18,7 +18,7 @@ export function workbenchTheme(dark: boolean): ThemeConfig {
       colorBgElevated: dark ? "#131A22" : "#FFFFFF",
       colorText: dark ? "#F1F5F9" : "#0F172A",
       colorTextSecondary: dark ? "#94A3B8" : "#475569",
-      colorTextTertiary: "#64748B",
+      colorTextTertiary: dark ? "#8B9BB0" : "#64748B",
       colorTextPlaceholder: dark ? "#94A3B8" : "#64748B",
       colorBorder: dark ? "#223040" : "#E5E7EB",
       colorBorderSecondary: dark ? "#223040" : "#EAECEF",
@@ -32,8 +32,8 @@ export function workbenchTheme(dark: boolean): ThemeConfig {
     components: {
       Button: {
         primaryColor: "#FFFFFF",
-        colorPrimary: "#0D9488",
-        colorPrimaryHover: dark ? "#14B8A6" : "#0F766E",
+        colorPrimary: "#0F766E",
+        colorPrimaryHover: dark ? "#115E59" : "#0B625C",
         colorPrimaryActive: "#115E59",
         primaryShadow: "none",
         fontWeight: 500,

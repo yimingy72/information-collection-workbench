@@ -439,7 +439,7 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
   const columns: TableProps<NodeRow>["columns"] = [
     {
       title: "代理地址",
-      width: 220,
+      width: 200,
       render: (_, row) => (
         <div>
           <CopyCell
@@ -476,7 +476,7 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
     },
     {
       title: "来源 / 地区",
-      width: 145,
+      width: 165,
       render: (_, row) =>
         row.origin === "pool" ? (
           <div>
@@ -501,10 +501,10 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
     },
     {
       title: "能力",
-      width: 125,
+      width: 165,
       render: (_, row) =>
         row.origin === "pool" ? (
-          <div className="source-labels">
+          <div className="source-labels proxy-capabilities">
             {row.node.capabilities?.global_ok && (
               <span className="soft-label">HTTPS</span>
             )}
@@ -556,7 +556,7 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
     },
     {
       title: "延迟",
-      width: 90,
+      width: 85,
       align: "right",
       render: (_, row) => (
         <span className="mono">
@@ -577,7 +577,7 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
     },
     {
       title: "最近检测",
-      width: 120,
+      width: 110,
       render: (_, row) => (
         <Tooltip
           title={formatDate(
@@ -892,8 +892,13 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
           loading={origin === "pool" ? pool.loading : manual.loading}
           pagination={false}
           scroll={{ x: origin === "manual" ? 1200 : 1120 }}
-          rowSelection={{ selectedRowKeys: selected, onChange: setSelected }}
+          rowSelection={{
+            columnWidth: 36,
+            selectedRowKeys: selected,
+            onChange: setSelected,
+          }}
           expandable={{
+            columnWidth: 32,
             expandedRowRender: (row) => (
               <div className="node-evidence">
                 <span>最近说明：{row.node.last_error || "无异常记录"}</span>

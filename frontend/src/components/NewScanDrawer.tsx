@@ -255,6 +255,7 @@ function ScanForm({
           <Form.Item
             label="股权穿透深度"
             name="depth"
+            className="depth-slider-field"
             extra="1 层仅查询直接投资；层级越深，覆盖范围与耗时越大。"
           >
             <Slider
