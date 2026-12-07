@@ -1,5 +1,6 @@
 """182 incident regressions; fixture HTTP/DNS and isolated PostgreSQL only."""
 import asyncio
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -133,7 +134,8 @@ async def test_only_verified_candidates_enter_pool_and_business_admission_is_sep
 ])
 async def test_tyc_admission_rejects_geoblocks_and_interception(monkeypatch, status, body, expected):
     def reply(request):
-        assert request.url.params["key"] == "workbench-egress-validation"
+        assert request.method == "POST" and request.url.path.endswith("searchCompanyV3")
+        assert json.loads(request.content)["key"] == "workbench-egress-validation"
         return httpx.Response(status, json=body)
     monkeypatch.setattr(prober, "proxy_http_transport", lambda route: httpx.MockTransport(reply))
     if expected:

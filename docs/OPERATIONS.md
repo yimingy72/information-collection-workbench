@@ -347,7 +347,11 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 跨午夜请求按预留返回的 UTC 日结算，不能用完成时日期；“原日预留账本不存在或在途不足”表示结算未完成，需核查原日行，不得冲抵次日记录。余额检查点带原日，跨日返回丢弃；下一次正常余额查询再校准新日。子域名与代理池的 HTTP / 业务 429 都写同 Key 共享冷却，子域名同时记录来源冷却并保留 RATE_LIMITED 原因，当前调用不再分页或重试。
 
-正常授权业务的天眼查企业搜索使用 V3 POST 与 `Version: TYC-Web`。HTTP 405 直接抛方法 / 端点错误并记录诊断，本地回放只发送一次；不会重试、切换连接或按连接故障处理。此次不修改公开候选代理的地域 / 登录能力批测，也不改默认 Hunter 搜索。
+天眼查企业搜索和连接能力检测共用 V3 POST、`Version: TYC-Web`、payload 和搜索 schema 解析。检测为固定无实体匹配关键词、pageSize=1、5 秒超时的单请求，不重试、跳转或切换连接。HTTP 405 记录方法 / 端点错误；网络和错误 JSON / schema 是能力未知，不能归因为地域限制或计入连接失败。合法 `data.companyList` 才能通过，HTTP 200 / `data.token` 不算成功。419 / bannedLocation、登录 / 访问拒绝和 429 都停止后续能力检查，429 原样返回解析后的 Retry-After；不得换入口绕过。
+
+若历史错误为 `GET searchCompanyV4` 405，后台允许用当前 POST 契约复检，成功后自行清旧错误并授予能力；无需改 tyc_ok 或重建数据库。其他能力未知只暂停对应入口的自动复检，可在基础配置重新检测；真实限制仍暂停后续能力刷新，先按上游要求处理限制、遵守 Retry-After，再显式重新检测。成功复检更新 checked_at / tyc_ok 并清能力诊断，未通过继续阻止新查询。本次无迁移和环境变量变化；部署时用 `Dockerfile.local` 重建 api / worker，不改默认 Hunter 搜索或第三方限流策略。
+
+2026-12-07 Item 72 现场证据（旧服务 cf6781c，修复尚未部署）：失败任务 `6d733712-7c43-4e1b-9a31-a94618d5b4a0` 为“中国烟草总公司” / tianyancha / depth=3 / 51% / 不含分支 / invest，启动后 32ms 在 `build_providers → require_proxy_urls(tyc_ok)` 失败，业务搜索未发出。33 个启用手动入口全部 tyc_ok=false，其中一条旧 GET V4 405 的 last_error 让旧 tick 提前返回。11:02:55Z 经既有健康手动入口做**单主体搜索探针**：仅一次 V3 POST，无认证头、无重试，20 秒超时配置下 398ms 返回 HTTP 200 / state=error / errorCode=302004；data 只有 token 字段，没有 companyList，正式 provider 抛 TianyanchaLoginRequired。未输出 token 值或代理凭证，随即停止，未更换入口、未改生产能力标记、未创建完整三层新任务；此证据不能宣称查询成功。旧失败任务保留，正式复跑须等限制解决后新建任务 ID 并保持原参数。
 
 余额退款上限修复（迁移 054）：`balance_debt` 是低余额快照尚未覆盖的预留差额，不是实际收费。退款先抵消差额；按 `observe(20) → reserve(10) → checkpoint → observe(0/3/20) → settle(0)` 回放，可用余额应分别为 0 / 3 / 20，前两例不可再预留 10。其他在途、未知账单、原 UTC 日与日限继续保留；正常充值用新的有效余额快照校准，不手动清额度。旧版本丢失的精确负差额无法追溯，054 对旧零余额在途行先保守挂起退款额度，待新有效快照恢复；已结束的历史错误退款也需新快照校准，不推测历史余额。
 
