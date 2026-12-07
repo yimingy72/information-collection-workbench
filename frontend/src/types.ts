@@ -438,6 +438,7 @@ export type Stage = {
   elapsed_ms: number;
   wait_reason?: string | null;
   retry_at?: string | null;
+  source_counts?: Record<string, number>;
 };
 
 export type Pipeline = {
@@ -453,6 +454,13 @@ export type Pipeline = {
     complete: boolean;
     pending_items: number;
     incomplete_items: number;
+    details?: {
+      id: string;
+      label: string;
+      unit: string;
+      pending_items: number;
+      incomplete_items: number;
+    }[];
   };
   pool?: {
     routable: number;

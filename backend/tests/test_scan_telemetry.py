@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -103,6 +104,137 @@ def test_structured_completeness_never_depends_on_chinese_warning_text():
     assert all(stage.elapsed_ms == 0 for stage in progress.stages)
     assert next(stage for stage in progress.stages if stage.id == 'investment').total is None
     assert next(stage for stage in progress.stages if stage.id == 'icp').status == 'incomplete'
+
+
+def test_independent_investment_coverage_and_legacy_icp_states_remain_visible():
+    progress = build_progress(run(status="partial"), "collection",
+                              [dict(stage="investment", discovered=3, completed=3, succeeded=3),
+                               dict(stage="_coverage", failed=1)], dict(total=2, unknown=2), POOL)
+    investment = next(stage for stage in progress.stages if stage.id == "investment")
+    assert investment.status == "incomplete" and investment.total is None
+    assert next(stage for stage in progress.stages if stage.id == "icp").status == "incomplete"
+    assert {item.id: (item.unit, item.incomplete_items) for item in progress.completeness.details} == {
+        "investment_coverage": ("company", 1), "icp_unknown": ("company", 2),
+    }
+    # Additive response fields do not make saved v1 snapshots unreadable.
+    legacy = progress.model_dump()
+    legacy["completeness"].pop("details")
+    for stage in legacy["stages"]:
+        stage.pop("source_counts")
+    assert PipelineProgress.model_validate(legacy).completeness.details == []
+
+
+@pytest.mark.parametrize("state", ["partial", "failed", "cancelled", "pending", "running", "missing"])
+def test_processed_roots_do_not_prove_source_coverage(state):
+    row = {**run("subdomain", "succeeded"), "progress": 1}
+    progress = build_progress(row, "subdomain", [], dict(source_counts={state: 1}), POOL)
+    source = progress.stages[0]
+    assert (source.completed, source.total, source.unit) == (1, 1, "root")
+    assert source.status == "incomplete" and not progress.completeness.complete
+    assert source.succeeded == 0
+    assert progress.completeness.details[0].unit == "source_execution"
+
+
+def test_legacy_source_evidence_and_unprocessed_roots_are_not_fabricated_successes():
+    row = {**run("subdomain", "succeeded"), "progress": 1}
+    progress = build_progress(row, "subdomain", [], {}, POOL)
+    assert progress.stages[0].status == "unknown"
+    assert progress.stages[0].succeeded == 0 and not progress.completeness.complete
+    assert progress.completeness.details[0].id == "source_unknown"
+    row["options"] = {"passive": False}
+    assert build_progress(row, "subdomain", [], {}, POOL).completeness.complete
+    row["progress"] = 0
+    progress = build_progress(row, "subdomain", [], {}, POOL)
+    assert progress.stages[0].status == "incomplete"
+    assert progress.completeness.pending_items == 1 and not progress.completeness.complete
+    row.update(status="cancelled", options={"passive": True})
+    progress = build_progress(row, "subdomain", [], {}, POOL)
+    assert [item.id for item in progress.completeness.details] == ["subdomain_roots"]
+
+
+def test_complete_and_skipped_sources_do_not_hide_a_separate_dns_warning():
+    row = {**run("subdomain", "succeeded"), "progress": 1}
+    counts = dict(source_counts={"complete": 7, "skipped": 2})
+    assert build_progress(row, "subdomain", [], counts, POOL).completeness.complete
+    row["warnings"] = ["legacy DNS coverage warning"]
+    progress = build_progress(row, "subdomain", [], counts, POOL)
+    assert progress.stages[0].status == "complete"
+    assert not progress.completeness.complete
+    assert progress.completeness.details[0].id == "warnings"
+
+
+@pytest.mark.asyncio
+async def test_collection_failure_units_and_coverage_deduplication_in_postgres():
+    from test_infinite_timestamps import schema, MIGRATIONS
+    from app.repository import Repository
+    from app.models import CollectionRequest
+    async with schema(migrated=True) as pool:
+        repo = Repository(pool, MIGRATIONS)
+        run_id = await repo.create_run(CollectionRequest(keyword="fixture company").model_dump(mode="json"))
+        for company in range(1, 6):
+            for state in ("running", "failed", "running", "failed"):
+                await repo.record_scan_work(run_id, "collection", "investment", f"tianyancha:{company}:1", state)
+            await repo.record_scan_work(run_id, "collection", "_coverage", f"tianyancha:{company}", "failed")
+        await pool.execute("""INSERT INTO icp_company_queries(run_id,company_name,status)
+                              SELECT $1,'fixture '||n,'incomplete' FROM generate_series(1,239) n""", run_id)
+        await pool.execute("UPDATE collection_runs SET status='partial',finished_at=now() WHERE id=$1", run_id)
+        data = await repo.scan_progress_data(run_id, "collection")
+        progress = build_progress(data[0], "collection", *data[1:])
+        assert progress.completeness.incomplete_items == 244  # Was 5 pages + 5 coverage rows + 239 companies = 249.
+        assert {item.id: (item.unit, item.incomplete_items) for item in progress.completeness.details} == {
+            "investment": ("page", 5), "icp": ("company", 239),
+        }
+        # Prefix-similar company IDs and another provider must not deduplicate.
+        for key in ("tianyancha:11", "other:1"):
+            await repo.record_scan_work(run_id, "collection", "investment", f"{key}:1", "succeeded")
+            await repo.record_scan_work(run_id, "collection", "_coverage", key, "failed")
+        work = await repo.scan_work_counts(run_id, "collection")
+        assert next(item for item in work if item["stage"] == "_coverage")["failed"] == 2
+        progress = build_progress(data[0], "collection", work, data[2], data[3])
+        assert progress.completeness.incomplete_items == 246
+        assert next(item for item in progress.completeness.details if item.id == "investment_coverage").incomplete_items == 2
+
+
+@pytest.mark.asyncio
+async def test_subdomain_source_summary_uses_unique_persisted_executions_in_postgres():
+    from test_infinite_timestamps import schema, MIGRATIONS
+    from app.repository import Repository
+    async with schema(migrated=True) as pool:
+        repo = Repository(pool, MIGRATIONS)
+        roots = ["one.example.test", "two.example.test", "three.example.test"]
+        run_id = (await repo.create_subdomain_run(roots, [], {}))["id"]
+        await pool.execute("""UPDATE subdomain_runs SET status='partial',progress=3,total=3,
+                              warnings=$2::jsonb,finished_at=now() WHERE id=$1""", run_id,
+                           json.dumps(["source warning"] * 19))
+        states = ["complete"] * 7 + ["partial"] + ["failed"] * 19
+        executions = [(run_id, root, f"source{sid}", states[index * 9 + sid])
+                      for index, root in enumerate(roots) for sid in range(9)]
+        await pool.executemany("""INSERT INTO subdomain_run_sources(run_id,root_domain,source_id,status)
+                                  VALUES($1,$2,$3,$4) ON CONFLICT(run_id,root_domain,source_id)
+                                  DO UPDATE SET status=EXCLUDED.status""", executions * 2)
+        data = await repo.scan_progress_data(run_id, "subdomain")
+        progress = build_progress(data[0], "subdomain", *data[1:])
+        source = progress.stages[0]
+        assert (source.completed, source.total, source.unit, source.status) == (3, 3, "root", "incomplete")
+        assert source.source_counts == {"complete": 7, "partial": 1, "failed": 19}
+        assert source.failed == 3 and source.succeeded == 0
+        assert not progress.completeness.complete
+        assert progress.completeness.incomplete_items == 20  # Never 3 roots + 20 executions + 19 warnings.
+        assert {item.id: item.incomplete_items for item in progress.completeness.details} == {
+            "subdomain_sources": 20, "warnings": 19,
+        }
+        # An explicitly selected root/source pair without a saved row cannot
+        # disappear behind the completed root counter, even in old succeeded runs.
+        await pool.execute("""UPDATE subdomain_runs SET status='succeeded',selected_sources='["source0"]',warnings='[]'
+                              WHERE id=$1""", run_id)
+        await pool.execute("UPDATE subdomain_run_sources SET status='complete' WHERE run_id=$1", run_id)
+        await pool.execute("DELETE FROM subdomain_run_sources WHERE run_id=$1 AND root_domain=$2 AND source_id='source0'",
+                           run_id, roots[0])
+        data = await repo.scan_progress_data(run_id, "subdomain")
+        progress = build_progress(data[0], "subdomain", *data[1:])
+        assert progress.stages[0].source_counts == {"complete": 26, "missing": 1}
+        assert progress.stages[0].status == "incomplete"
+        assert progress.completeness.pending_items == 1 and not progress.completeness.complete
 
 
 @pytest.mark.asyncio

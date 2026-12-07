@@ -1,6 +1,7 @@
 """Small instrumentation hook shared by collectors and the read-only API."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 
 from app.proxy_pool import manual_proxy_url, manual_proxy_urls, managed_proxy_urls, proxy_region
@@ -82,7 +83,15 @@ class ScanTelemetryRepository:
                       count(*) FILTER(WHERE state IN ('succeeded','zero','failed')
                         AND updated_at>clock_timestamp()-interval '30 seconds') / 30.0 rate_per_sec,
                       min(started_at) started_at, max(updated_at) updated_at
-                 FROM scan_stage_items WHERE run_id=$1 AND run_kind=$2 GROUP BY stage""", run_id, kind,
+                 FROM scan_stage_items i WHERE run_id=$1 AND run_kind=$2
+                   -- A failed page already represents this company's coverage gap.
+                   -- Match the full provider/company key, never a name or prefix.
+                   AND NOT (stage='_coverage' AND state='failed' AND item_key IN (
+                     SELECT regexp_replace(p.item_key, ':[^:]+$', '') FROM scan_stage_items p
+                      WHERE p.run_id=$1 AND p.run_kind=$2
+                        AND p.stage='investment' AND p.state='failed'
+                   ))
+                 GROUP BY stage""", run_id, kind,
         )
         return [dict(row) for row in rows]
 
@@ -151,6 +160,21 @@ class ScanTelemetryRepository:
                           count(*) FILTER(WHERE http_status BETWEEN 200 AND 399) http_succeeded
                      FROM subdomain_results WHERE run_id=$1""", run_id,
             ))
+            sources = await self.pool.fetch(
+                """SELECT root_domain, source_id, status FROM subdomain_run_sources
+                     WHERE run_id=$1""", run_id,
+            )
+            observed = {(row["root_domain"], row["source_id"]) for row in sources}
+            expected = {(root, source) for root in run["domains"] for source in run.get("selected_sources") or []}
+            missing = expected - observed
+            source_counts = Counter(row["status"] for row in sources)
+            if missing:
+                source_counts["missing"] = len(missing)
+            counts["source_counts"] = dict(source_counts)
+            counts["source_incomplete_roots"] = len({row["root_domain"] for row in sources
+                                                    if row["status"] in {"partial", "failed", "cancelled"}})
+            problem_roots = {row["root_domain"] for row in sources if row["status"] not in {"complete", "skipped"}}
+            counts["source_problem_roots"] = len(problem_roots | {root for root, _ in missing})
         return dict(run), stages, counts, await self.scan_pool_health()
 
     async def scan_overview_data(self):

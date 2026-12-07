@@ -153,6 +153,10 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 `ScanTelemetryRepository` 的只读聚合由 `routes_overview.py` 暴露冻结 schema v1。discovery / investment 来自工作账本，ICP 来自主体状态表，persist 来自结果表；子域根域进度及 DNS / HTTP 计数来自既有 run/结果表。投资与 ICP 的完成吞吐取最近 30 秒的唯一项；总览是 run 生命周期平均速率。未开放的内部 DNS 候选/HTTP 队列与耗时不作估计，未知总量为 null。全局池健康只读表与当前预算租约，不做出口 IP 或网络探测。
 
+进度 v1 增量提供 `completeness.details[]` 和 `PipelineStage.source_counts`，旧字段、路由与历史任务状态保持兼容。企业发现的单位是来源；投资工作键为 `provider:company:page`，覆盖键为 `provider:company`，只读聚合用完整键匹配，排除已有失败页覆盖的 `_coverage.failed`，没有失败页的总量核验缺口仍单独计公司数。ICP 仍按 `icp_company_queries` 唯一主体计数，不与投资页跨阶段去重。
+
+子域来源明细来自 `subdomain_run_sources` 的 `(run_id,root_domain,source_id)` 唯一终态，不累计重试次数；按已选来源与根域补出未记录执行，作为 pending 证据，不写回数据库。阶段主计数仍以 root 为单位，failed 也是受影响根域数，`source_counts` 则以执行次数区分 complete / partial / failed / skipped / cancelled / pending / running / missing。根域处理完但来源有缺口时阶段为 incomplete，缺少历史来源证据为 unknown；字典模式不要求来源证据。兼容标量在子域取受影响根域、执行缺口与历史警告数的最大值，避免直接相加重复证据；它不是独立缺口或主体总数，前端只展示分单位 details。无法关联的警告保守保留，单列“可能与来源重叠”，不解析中文警告以猜测来源身份。
+
 企业 / 子域 SSE 满批立即续读，终态直到空批才发送带 watermark 的 done。运行态转终态先从零重读一次，解决序号先分配、事务后提交导致的低序号遗漏；这是幂等快照重放，不是新的事务 outbox 或进程重启检查点。投资预算领取只在短数据库调用内持连接，等待与退避不持 HTTP semaphore。ICP 页面、认证、JS、探测仍由原共享 PostgreSQL 预算约束，认证诊断区分 initial / ttl / uses / route_change / upstream_reject。
 
 每次投资请求先取得共享物理并发许可，再领取入口预算并立即发送；等待不持许可。ICP 缩容只依据明确 `auth_reason=ttl` 的可避免过期比例，initial、uses、未知慢页均不作为缩容证据。原始冷页比例单独记录；日志增加 `avoidable_ttl_expiry_ratio`。慢页（总耗时 >20 秒或认证 >15 秒）将该入口延后 60 秒，超时同样换入口；backend 默认页面 30 秒，YMICP 默认 28 秒并受后端超时约束，避免残留慢握手占租约。
