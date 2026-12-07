@@ -46,7 +46,7 @@
 
 `Repository.proxy_inventory_nodes` 只按清单规范化 endpoint 精确查询 `proxy_pool_nodes`。`add` 仅把缺失项交给已有 `ProxySourceService.ingest_candidates`，`recheck` 仅把交集交给原有带租约的 `probe_nodes(force=False)`；两者都不调用 `enqueue`、`fetch`、Hunter 搜索或任意发现端点。检测目标、并发、能力验证、ICP 共享预算与墓碑冷却沿用原实现。`link_proxy_inventory_sources` 只追加已存在清单节点的来源关系，不覆盖凭证或授予授权；不删除清单外节点，空清单从不扩大范围。
 
-脱敏计数和错误复用 `proxy_source_runs`：终态行 `source_ids=['authorized_inventory']`、`phase=inventory_add|inventory_recheck`，`stats` 保存 requested / unique / duplicate / existing / added / checked / ok / failed / skipped / missing / errors。不保存原始清单、URL、密码或授权 reference；不写 queued / running，因此 worker 不会把它当来源采集执行。`GET /proxy-source-runs` 同时显示旧来源记录和清单更新。无新表或迁移。
+脱敏计数和错误复用 `proxy_source_runs`：终态行 `source_ids=['authorized_inventory']`、`phase=inventory_add|inventory_recheck`，`stats` 保存 requested / unique / duplicate / existing / added / checked / ok / failed / skipped / missing / errors。`GET /proxy-source-runs` 顶层 `errors` 保持数字计数，清单的脱敏说明保留在 `summary.errors`；既有来源统计不变。不保存原始清单、URL、密码或授权 reference；不写 queued / running，因此 worker 不会把它当来源采集执行。该接口同时显示旧来源记录和清单更新。无新表或迁移。
 
 同步请求可能部分落库，失败响应提示先刷新列表并重试同一清单；不回滚已有健康或预算。命令使用内部工作台 API（默认 loopback），禁用环境代理与 HTTP 重定向，避免向重定向目标转交清单凭证。服务只适用于既有本机 / 受控私网部署边界，不添加账号或授权凭证验证系统。
 

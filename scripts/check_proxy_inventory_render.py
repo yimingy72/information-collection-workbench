@@ -112,7 +112,7 @@ def main():
         expect(settings.get_by_text("查询消耗共享 Hunter 额度；打开设置不查询余额", exact=True)).to_be_visible()
         assert not any("hunter/balance" in url or "queries/" in url or "refresh-all" in url for url in requests)
         page.screenshot(path=str(args.output / "settings.png"), full_page=True)
-        settings.get_by_role("button", name="Close", exact=True).click()
+        settings.get_by_role("button", name="关闭", exact=True).click()
         expect(settings).not_to_be_visible()
         page.set_viewport_size({"width": 390, "height": 844})
         page.screenshot(path=str(args.output / "mobile.png"), full_page=True)

@@ -68,6 +68,9 @@ async def test_empty_inventory_never_expands_to_pool_and_failure_feedback_is_saf
     failed = await sync_inventory(repo, payload())
     assert failed["status"] == "failed" and failed["errors"]
     assert "password" not in json.dumps(repo.runs, default=str)
+    history = service.run_view(repo.runs[0])
+    assert history["errors"] == len(failed["errors"])
+    assert history["summary"]["errors"] == failed["errors"]
 
 
 @pytest.mark.asyncio
