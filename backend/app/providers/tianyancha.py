@@ -196,6 +196,12 @@ class TianyanchaAccessDenied(ProviderError):
     retryable = False
 
 
+class TianyanchaInvestmentRoutesPaused(ProviderError):
+    """This task has received explicit access denials on every investment route."""
+
+    retryable = False
+
+
 class TianyanchaInvestQuotaLimited(ProviderError):
     """Legacy explicit quota signal handled by the investment request loop.
 
@@ -598,6 +604,9 @@ class AnonymousTianyancha:
         }
         self._client_lock = asyncio.Lock()
         self._allocation_lock = asyncio.Lock()
+        # Task-local investment refusals survive client replacement/config refresh.
+        # They do not revoke search/ICP capability or affect another instance.
+        self._investment_denied_routes: set[str] = set()
         self._retired_clients: list[httpx.AsyncClient] = []
         self._client_users: dict[httpx.AsyncClient, int] = {}
         self.retries = max(0, retries)
@@ -700,6 +709,8 @@ class AnonymousTianyancha:
 
     def _route_is_usable(self, index: int, *, investment: bool = False) -> bool:
         route = self._proxy_routes[index]
+        if investment and route in self._investment_denied_routes:
+            return False
         if egress_cooldown_remaining(route) > 0:
             return False
         return not (investment and investment_cooldown_remaining(route) > 0)
@@ -754,7 +765,7 @@ class AnonymousTianyancha:
 
     def _usable_invest_routes(self) -> list[str]:
         if not self._proxy_routes:
-            return [] if self._config_loader else [""]
+            return [] if self._config_loader or "" in self._investment_denied_routes else [""]
         return [
             route for index, route in enumerate(self._proxy_routes)
             if self._route_is_usable(index, investment=True)
@@ -780,6 +791,8 @@ class AnonymousTianyancha:
                 for offset in range(len(routes)):
                     index = (self._proxy_index + offset) % len(routes)
                     route = routes[index]
+                    if route in self._investment_denied_routes:
+                        continue
                     remaining = max(egress_cooldown_remaining(route), investment_cooldown_remaining(route))
                     if remaining:
                         cooling.append(remaining)
@@ -806,7 +819,10 @@ class AnonymousTianyancha:
         positive = [wait for wait in waits if wait > 0]
         return min(positive) if positive else 0.0
 
-    def _invest_quota_exhausted(self) -> TianyanchaInvestQuotaExhausted:
+    def _invest_quota_exhausted(self) -> ProviderError:
+        if all(route in self._investment_denied_routes for route in (self._proxy_routes or [""])):
+            return TianyanchaInvestmentRoutesPaused(
+                "本任务所有投资连接均因明确访问拒绝暂停，后续投资页面已停止派发")
         wait = self._investment_wait_seconds()
         usable = self._usable_invest_routes()
         if not usable:
@@ -967,10 +983,15 @@ class AnonymousTianyancha:
                     # _request_investment chooses the next exit.
                     record_investment_quota_strike(route)
                 raise
-            except (TianyanchaLoginRequired, TianyanchaInvestQuotaExhausted, TianyanchaRequestError,
-                    TianyanchaAccessUnconfirmed, TianyanchaAccessDenied):
-                # state=mustlogin is a real login wall; retrying or rotating
-                # cannot help.
+            except (TianyanchaLoginRequired, TianyanchaAccessDenied):
+                if path == INVEST_URL:
+                    # Serialize with budget reservations: already admitted work
+                    # finishes normally, and no new ticket follows this pause.
+                    async with self._allocation_lock:
+                        self._investment_denied_routes.add(route)
+                raise
+            except (TianyanchaInvestQuotaExhausted, TianyanchaRequestError,
+                    TianyanchaAccessUnconfirmed, TianyanchaInvestmentRoutesPaused):
                 raise
             except ProviderRateLimited:
                 raise
