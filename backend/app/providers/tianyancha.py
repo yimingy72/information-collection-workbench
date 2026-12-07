@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import re
 import time
+from asyncio import CancelledError
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -19,6 +22,89 @@ from app.settings import settings
 from app.proxy_pool import ProxyPoolError, require_proxy_urls
 
 logger = logging.getLogger(__name__)
+
+
+def _log_investment_attempt(route, body, started, response, outcome):
+    """Summarize a physical attempt, not a successfully parsed business page.
+
+    Only fixed keys, bounded numbers/enums and hashes leave this boundary.
+    Diagnostics must never replace the request's original result or exception.
+    """
+    try:
+        def number(value):
+            if type(value) is int and 0 <= value <= 999999999999999999:
+                return value
+            if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+                return int(value)
+            return None
+
+        event = {
+            "attempt_id": uuid4().hex, "scope": investment_scope(route),
+            "finished_at": round(time.time(), 6),
+            "gid": number(body.get("gid")), "page": number(body.get("pageNum")),
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+            "outcome": outcome, "response_received": response is not None,
+            "response_kind": "unknown",
+            "http_status": None, "error_code": None, "state": None, "special": None,
+            "data_type": None, "result_rows": None, "total": None,
+            "trace_hash": None, "retry_after_seconds": None,
+            "request_cookie": None,
+        }
+        if response is not None:
+            event["http_status"] = response.status_code
+            if response.status_code >= 400:
+                event["response_kind"] = "http_error"
+            elif 300 <= response.status_code < 400:
+                event["response_kind"] = "redirect"
+            event["request_cookie"] = "cookie" in response.request.headers
+            trace = response.headers.get("traceid")
+            if trace:
+                event["trace_hash"] = hashlib.sha256(trace.encode()).hexdigest()
+            retry_after = response.headers.get("retry-after")
+            if retry_after is not None:
+                delay = retry_after_seconds(retry_after)
+                if math.isfinite(delay):
+                    event["retry_after_seconds"] = delay
+            try:
+                envelope = response.json()
+            except (ValueError, UnicodeError, RecursionError):
+                envelope = None
+            if isinstance(envelope, dict):
+                code = number(envelope.get("errorCode"))
+                event["error_code"] = code if code is not None and code <= 999999 else None
+                for key in ("state", "special"):
+                    value = envelope.get(key)
+                    event[key] = value if value in (None, "", "ok", "mustlogin") else "unknown"
+                data = envelope.get("data")
+                event["data_type"] = (
+                    "object" if isinstance(data, dict) else "array" if isinstance(data, list)
+                    else "null" if data is None else "scalar"
+                )
+                if isinstance(data, dict):
+                    rows = data.get("result")
+                    if isinstance(rows, list):
+                        event["result_rows"] = len(rows)
+                    for key in ("itemTotal", "count", "total", "totalCount"):
+                        total = number(data.get(key))
+                        if total is not None:
+                            event["total"] = total
+                            break
+                if 200 <= response.status_code < 300:
+                    if _login_required(envelope):
+                        event["response_kind"] = "login_required"
+                    elif event["error_code"] == 302004:
+                        event["response_kind"] = "access_unconfirmed"
+                    elif envelope.get("errorCode") not in (None, "", 0, "0", False):
+                        event["response_kind"] = "business_error"
+                    elif event["state"] in (None, "", "ok") and event["result_rows"] is not None:
+                        # Shape only: the normal parser still validates every row/total.
+                        event["response_kind"] = "rows" if event["result_rows"] else "empty"
+            else:
+                event["data_type"] = "unknown"
+        logger.info("tyc_investment_attempt %s", json.dumps(event, separators=(",", ":")))
+    except Exception:
+        # Even a broken logging handler must not hide cancellation or denial.
+        pass
 
 
 def verified_tyc_routes(config: dict[str, Any]) -> list[str]:
@@ -909,14 +995,27 @@ class AnonymousTianyancha:
     @bounded_request
     async def _investment_packet(self, method, path, **kwargs):
         route = await self._reserve_invest_route(wait=False)
-        response = await self._raw_request(self._client_for(route), method, path, **kwargs)
+        response = await self._raw_request(
+            self._client_for(route), method, path, _investment_route=route, **kwargs)
         return response, route
 
-    async def _raw_request(self, client, method, path, **kwargs):
+    async def _raw_request(self, client, method, path, *, _investment_route=None, **kwargs):
         # Redirects would send unbudgeted packets; surface them for recovery.
         self._client_users[client] = self._client_users.get(client, 0) + 1
         try:
-            response = await client.request(method, path, follow_redirects=False, **kwargs)
+            response = None
+            outcome = "transport_error"
+            started = time.monotonic()
+            try:
+                response = await client.request(method, path, follow_redirects=False, **kwargs)
+                outcome = "response"
+            except CancelledError:
+                outcome = "cancelled"
+                raise
+            finally:
+                if _investment_route is not None:
+                    _log_investment_attempt(
+                        _investment_route, kwargs.get("json", {}), started, response, outcome)
         finally:
             self._client_users[client] -= 1
             if not self._client_users[client]:
