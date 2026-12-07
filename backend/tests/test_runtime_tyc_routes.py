@@ -28,7 +28,7 @@ def budgets():
 
 
 @asynccontextmanager
-async def endpoint():
+async def endpoint(graph=None, root=None):
     seen = []
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -36,11 +36,15 @@ async def endpoint():
         body = await request.json()
         seen.append((request.method, request.raw_path, body))
         if urlsplit(request.raw_path).path == tyc.SEARCH_URL:
-            return web.json_response({"state": "ok", "data": {"companyList": []}})
+            companies = [{"id": root, "name": root}] if root else []
+            return web.json_response({"state": "ok", "data": {"companyList": companies}})
         if body["gid"] == "hold":
             entered.set()
             await release.wait()
-        return web.json_response({"state": "ok", "data": {"result": [], "total": 0}})
+        children = (graph or {}).get(body["gid"], [])
+        page = int(body["pageNum"])
+        return web.json_response({"state": "ok", "data": {
+            "result": children[(page-1)*100:page*100], "total": len(children)}})
 
     app = web.Application()
     app.router.add_route("*", "/{path:.*}", respond)
@@ -215,6 +219,60 @@ async def test_refresh_failure_and_cancel_cannot_authorize_stale_snapshot():
         await source.refresh_routes()
     assert not source._clients
     await source.close()
+
+
+@pytest.mark.asyncio
+async def test_saved_graph_same_results_through_real_http_and_pg(pg_repo, monkeypatch):
+    import json
+    from pathlib import Path
+    from collections import defaultdict
+    from app import collector
+
+    data = json.loads((Path(__file__).parents[2] / "docs/benchmarks/runtime_routes_graph.json").read_text())
+    graph = defaultdict(list)
+    for parent, child, percent in data["edges"]:
+        graph[parent].append({"id": child, "name": child, "percent": percent})
+    monkeypatch.setattr(tyc.settings, "tianyancha_base_url", "http://business.invalid")
+    # Scale only the PG budget window for this completeness regression;
+    # the separate recovery test above keeps the production 50/min window.
+    monkeypatch.setattr(tyc, "INVEST_WINDOW_SECONDS", .2)
+    tyc.configure_investment_budget(pg_repo.pool)
+    async with endpoint(graph, data["root"]) as (a, seen_a, _, _), endpoint(graph, data["root"]) as (b, seen_b, _, _):
+        await register(pg_repo, a, verified=True)
+        row_b = await register(pg_repo, b, verified=False)
+        results = []
+        for dynamic in (False, True):
+            source = build_providers(["tianyancha"], await pg_repo.get_runtime_config(),
+                                     pg_repo.get_proxy_runtime_config if dynamic else None)[0]
+            run_id = await pg_repo.create_run({"keyword": data["root"], "depth": 3,
+                "holding_percent": 51, "include_branches": False,
+                "fields": ["invest"], "providers": ["tianyancha"]})
+            seen_a.clear()
+            seen_b.clear()
+            running = asyncio.create_task(collector._collect_one(pg_repo, source,
+                collector.RunSpec(run_id, data["root"], 3, 51, ["invest"])))
+            try:
+                if dynamic:
+                    while not any("gid" in item[2] for item in seen_a):
+                        await asyncio.sleep(.01)
+                    assert await verify_tianyancha(b)
+                    await pg_repo.set_manual_proxy_tyc_result(row_b["id"], True, row_b["updated_at"])
+                assert await asyncio.wait_for(running, 30) == []
+                edges = await pg_repo.pool.fetch("""SELECT p.name AS parent,c.name AS child,r.holding_percent
+                    FROM relationships r JOIN entities p ON p.id=r.parent_entity_id
+                    JOIN entities c ON c.id=r.child_entity_id WHERE r.run_id=$1""", run_id)
+                results.append(sorted((r["parent"], r["child"], float(r["holding_percent"])) for r in edges))
+                assert results[-1] == sorted(tuple(edge) for edge in data["edges"])
+                calls = [item[2] for item in [*seen_a, *seen_b] if "gid" in item[2]]
+                assert len(calls) == 591
+                assert len({name for edge in results[-1] for name in edge[:2]}) == 1290
+                if dynamic:
+                    assert any("gid" in item[2] for item in seen_b)
+            finally:
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+                await source.close()
+        assert results[0] == results[1]
 
 
 @pytest.mark.asyncio
