@@ -1,0 +1,46 @@
+/tmp/workbench-test-venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:207: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture caching scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to function scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session"
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+........................................................................ [  6%]
+........................................................................ [ 13%]
+........................................................................ [ 19%]
+........................................................................ [ 26%]
+........................................................................ [ 32%]
+........................................................................ [ 39%]
+........................................................................ [ 45%]
+........................................................................ [ 52%]
+........................................................................ [ 58%]
+........................................................................ [ 65%]
+........................................................................ [ 72%]
+........................................................................ [ 78%]
+........................................................................ [ 85%]
+........................................................................ [ 91%]
+........................................................................ [ 98%]
+...................                                                      [100%]
+=============================== warnings summary ===============================
+tests/test_proxy_integration.py::test_ymicp_adapter_uses_authenticated_proxy_and_keeps_connection[socks5]
+tests/test_proxy_integration.py::test_ymicp_adapter_uses_authenticated_proxy_and_keeps_connection[socks5h]
+  /tmp/workbench-test-venv/lib/python3.12/site-packages/aiohttp/connector.py:1002: DeprecationWarning: enable_cleanup_closed ignored because https://github.com/python/cpython/pull/118960 is fixed in Python version sys.version_info(major=3, minor=12, micro=16, releaselevel='final', serial=0)
+    super().__init__(
+
+tests/test_proxy_inventory.py::test_out_of_inventory_targets_and_csrf_never_reach_repo
+  /tmp/workbench-test-venv/lib/python3.12/site-packages/websockets/legacy/__init__.py:6: DeprecationWarning: websockets.legacy is deprecated; see https://websockets.readthedocs.io/en/stable/howto/upgrade.html for upgrade instructions
+    warnings.warn(  # deprecated in 14.0 - 2024-11-09
+
+tests/test_proxy_inventory.py::test_out_of_inventory_targets_and_csrf_never_reach_repo
+  /tmp/workbench-test-venv/lib/python3.12/site-packages/uvicorn/protocols/websockets/websockets_impl.py:17: DeprecationWarning: websockets.server.WebSocketServerProtocol is deprecated
+    from websockets.server import WebSocketServerProtocol
+
+tests/test_shared_icp_budget.py::test_client_disconnect_keeps_shared_lease_until_ymicp_request_finishes
+  /var/lib/orca/orca/workspaces/information-collection-workbench/speed-10x-impl/backend/tests/test_shared_icp_budget.py:279: NotAppKeyWarning: It is recommended to use web.AppKey instances for keys.
+  https://docs.aiohttp.org/en/stable/web_advanced.html#application-s-config
+    app["appth"] = {"web": query}
+
+tests/test_shared_icp_budget.py::test_client_disconnect_keeps_shared_lease_until_ymicp_request_finishes
+  /var/lib/orca/orca/workspaces/information-collection-workbench/speed-10x-impl/backend/tests/test_shared_icp_budget.py:280: NotAppKeyWarning: It is recommended to use web.AppKey instances for keys.
+  https://docs.aiohttp.org/en/stable/web_advanced.html#application-s-config
+    app["bappth"] = {}
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+1099 passed, 6 warnings in 139.92s (0:02:19)
