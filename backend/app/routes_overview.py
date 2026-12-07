@@ -10,7 +10,7 @@ from app.scan_telemetry import TERMINAL, incomplete_warnings
 
 overview_router = APIRouter(prefix="/api/v1")
 LABELS = {
-    "discovery": ("企业发现", "company"), "investment": ("企业股权穿透", "page"),
+    "discovery": ("企业发现", "source"), "investment": ("企业股权穿透", "page"),
     "icp": ("ICP备案", "company"), "subdomain_sources": ("根域来源收集", "root"),
     "dns": ("DNS 验证", "host"), "http": ("站点探测", "host"), "persist": ("结果落库", "row"),
 }
@@ -32,8 +32,14 @@ def build_progress(run, kind, work, counts, pool, now=None):
     elapsed = elapsed_ms(run.get("started_at"), end)
     sealed = terminal or any(row["stage"] == "_producer" and row["succeeded"] for row in work)
     stages = []
+    details = []
 
-    def stage(stage_id, values, *, total=None, known=False):
+    def detail(identifier, label, unit, *, pending=0, incomplete=0):
+        if pending or incomplete:
+            details.append(dict(id=identifier, label=label, unit=unit,
+                                pending_items=pending, incomplete_items=incomplete))
+
+    def stage(stage_id, values, *, total=None, known=False, has_gaps=False, status=None):
         label, unit = LABELS[stage_id]
         values = dict(values)
         started = values.pop("started_at", None)
@@ -41,9 +47,12 @@ def build_progress(run, kind, work, counts, pool, now=None):
         values.pop("stage", None)
         # No fabricated whole-run duration for an uninstrumented stage.
         duration = elapsed_ms(started, updated if terminal and updated else end) if started else 0
-        state = ("incomplete" if values.get("failed") or values.get("queued") or values.get("inflight") else "complete") if terminal else (
-            "running" if values.get("discovered") else "pending"
-        )
+        if terminal:
+            unfinished = has_gaps or any(values.get(key) for key in ("failed", "queued", "inflight"))
+            state = "incomplete" if unfinished else "complete"
+        else:
+            state = "running" if values.get("discovered") else "pending"
+        state = status or state
         if not terminal and pool.get("global_cooldown_until") and stage_id == "icp":
             state = "cooling"
         stages.append(PipelineStage(
@@ -59,9 +68,17 @@ def build_progress(run, kind, work, counts, pool, now=None):
         discovery = observed.get("discovery", {})
         total_providers = len(run.get("providers") or [run.get("provider", "tianyancha")])
         stage("discovery", discovery, total=total_providers, known=True)
+        detail("discovery", "企业发现", "source", pending=discovery.get("queued", 0) + discovery.get("inflight", 0),
+               incomplete=discovery.get("failed", 0))
         investment = observed.get("investment", {})
-        known = bool(investment) and sealed and not investment.get("failed") and not discovery.get("failed") and not observed.get("_coverage", {}).get("failed")
-        stage("investment", investment, total=investment.get("discovered", 0) if known else None, known=known)
+        coverage_gaps = observed.get("_coverage", {}).get("failed", 0)
+        known = (bool(investment) and sealed and not coverage_gaps and not discovery.get("failed")
+                 and not any(investment.get(key) for key in ("failed", "queued", "inflight")))
+        stage("investment", investment, total=investment.get("discovered", 0) if known else None, known=known,
+              has_gaps=bool(coverage_gaps))
+        detail("investment", "投资分页", "page", pending=investment.get("queued", 0) + investment.get("inflight", 0),
+               incomplete=investment.get("failed", 0))
+        detail("investment_coverage", "投资总量核验（不含已计失败页）", "company", incomplete=coverage_gaps)
         total = counts.get("total", 0)
         complete = counts.get("complete", 0) + counts.get("zero", 0)
         stage("icp", dict(discovered=total, completed=complete + counts.get("failed", 0),
@@ -70,12 +87,35 @@ def build_progress(run, kind, work, counts, pool, now=None):
                           succeeded=counts.get("complete", 0), zero=counts.get("zero", 0),
                           failed=counts.get("failed", 0), queued=counts.get("queued", counts.get("pending", 0)),
                           inflight=counts.get("inflight", 0), rate_per_sec=counts.get("recent_completed", 0) / 30),
-              total=total if sealed else None, known=sealed)
+              total=total if sealed else None, known=sealed, has_gaps=bool(counts.get("unknown")))
+        icp = stages[-1]
+        detail("icp", "ICP备案", "company", pending=icp.queued + icp.inflight, incomplete=icp.failed)
+        detail("icp_unknown", "ICP 历史待核验", "company", incomplete=counts.get("unknown", 0))
         persisted = counts.get("persisted", 0)
     else:
         roots = len(run.get("domains") or [])
+        processed = run.get("progress", 0)
+        remaining = max(0, roots - processed)
+        source_counts = counts.get("source_counts") or {}
+        source_incomplete = sum(source_counts.get(state, 0) for state in ("partial", "failed", "cancelled"))
+        source_pending = sum(source_counts.get(state, 0) for state in ("pending", "running", "missing"))
+        incomplete_roots = counts.get("source_incomplete_roots", 0)
+        source_unverified = processed > 0 and not source_counts and (run.get("options") or {}).get("passive", True)
+        problem_roots = counts.get("source_problem_roots", roots if source_incomplete or source_pending else 0)
+        verified_roots = max(0, roots - problem_roots) if terminal and not remaining and not source_unverified else 0
         stage("subdomain_sources", dict(discovered=roots, completed=run.get("progress", 0),
-                                        succeeded=run.get("progress", 0)), total=roots, known=True)
+                                        succeeded=verified_roots,
+                                        failed=incomplete_roots, queued=remaining, source_counts=source_counts),
+              total=roots, known=True, has_gaps=bool(source_incomplete or source_pending),
+              status="unknown" if terminal and source_unverified and not remaining else None)
+        detail("subdomain_roots", "根域处理", "root", pending=remaining)
+        detail("subdomain_sources", "来源执行", "source_execution", pending=source_pending, incomplete=source_incomplete)
+        if terminal and source_unverified:
+            detail("source_unknown", "来源覆盖待核验", "item", incomplete=1)
+        # Legacy text has no stable source/root identity. Show warning evidence
+        # separately; it can describe the same failed execution or a DNS gap.
+        warning_count = incomplete_warnings(run.get("warnings") or [])
+        detail("warnings", "覆盖警告（可能与来源重叠）", "warning", incomplete=warning_count)
         persisted = counts.get("persisted", 0)
         known = terminal and run["status"] == "succeeded"
         stage("dns", dict(discovered=persisted, completed=persisted, succeeded=persisted),
@@ -92,14 +132,19 @@ def build_progress(run, kind, work, counts, pool, now=None):
     incomplete += observed.get("_coverage", {}).get("failed", 0)
     incomplete += counts.get("unknown", 0)
     if kind == "subdomain":
-        incomplete += incomplete_warnings(run.get("warnings") or [])
+        # Compatibility counters are conservative signals, not a sum of roots,
+        # source executions and warning lines. Prefer the unit-bearing details.
+        incomplete = max(incomplete, source_incomplete, warning_count, int(terminal and source_unverified))
+        pending = max(pending, source_pending)
     if terminal and run["status"] != "succeeded":
         incomplete = max(1, incomplete)
+        if not details:
+            detail("run", "任务异常（见任务记录）", "item", incomplete=1)
     return PipelineProgress(
         run_id=run["id"], run_kind=kind, status=run["status"], observed_at=now,
         elapsed_ms=elapsed, producer_sealed=sealed, stages=stages,
         completeness=dict(complete=terminal and run["status"] == "succeeded" and not pending and not incomplete,
-                          pending_items=pending, incomplete_items=incomplete),
+                          pending_items=pending, incomplete_items=incomplete, details=details),
         pool=dict(routable=pool["routable"], healthy=pool["ready"], cooling=pool["cooling"],
                   dead=pool["dead"], active_lanes=pool["active_lanes"]),
     )

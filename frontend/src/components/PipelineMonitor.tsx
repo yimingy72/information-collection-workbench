@@ -20,6 +20,12 @@ const units: Record<string, string> = {
   http_request: "请求",
   http_requests: "请求",
   request: "请求",
+  root: "个根域",
+  row: "条",
+  source: "个来源",
+  source_execution: "次",
+  warning: "条",
+  item: "项",
 };
 
 const stageStates: Record<string, [string, Tone]> = {
@@ -36,6 +42,12 @@ const stageStates: Record<string, [string, Tone]> = {
   pending: ["等待中", "neutral"],
   queued: ["等待中", "neutral"],
   cancelled: ["已取消", "neutral"],
+  unknown: ["待核验", "neutral"],
+};
+
+const sourceStates: Record<string, string> = {
+  complete: "完整", partial: "部分", failed: "失败", skipped: "跳过",
+  cancelled: "取消", pending: "待处理", running: "处理中", missing: "未记录",
 };
 
 export function PipelineMonitor({
@@ -49,6 +61,14 @@ export function PipelineMonitor({
   run: Run | SubdomainRun;
   stale: boolean;
 }) {
+  const details = pipeline?.completeness.details?.flatMap((detail) => {
+    const label = `${detail.label} `;
+    const unit = units[detail.unit] ?? detail.unit;
+    return [
+      ...(detail.pending_items ? [`${label}${number(detail.pending_items)} ${unit}待处理`] : []),
+      ...(detail.incomplete_items ? [`${label}${number(detail.incomplete_items)} ${unit}${detail.id === "warnings" ? "" : "不完整"}`] : []),
+    ];
+  }).join(" · ");
   const fallback =
     kind === "collection"
       ? [
@@ -111,12 +131,21 @@ export function PipelineMonitor({
                     )}
                   </div>
                   <div className="stage-stat">
+                    {stage.unit === "root" && <small>已处理</small>}
                     <b>{number(stage.completed)}</b>
                     <span>
                       / {stage.total_known ? number(stage.total) : "发现中"}
                     </span>
                     <small>{units[stage.unit] ?? stage.unit}</small>
                   </div>
+                  {stage.source_counts && Object.keys(stage.source_counts).length > 0 && (
+                    <p className="muted stage-wait">
+                      来源执行（根域 × 来源）：{Object.entries(sourceStates)
+                        .filter(([state]) => stage.source_counts?.[state])
+                        .map(([state, label]) => `${label} ${number(stage.source_counts?.[state])}`)
+                        .join(" · ")}
+                    </p>
+                  )}
                   <Progress
                     percent={percent ?? 0}
                     showInfo={false}
@@ -164,9 +193,9 @@ export function PipelineMonitor({
             ? pipeline?.completeness.complete
               ? "完整性核对通过"
               : pipeline
-                ? `已结束 · ${number(pipeline.completeness.incomplete_items + pipeline.completeness.pending_items)} 项不完整`
+                ? `已结束 · ${details || "完整性未通过，详见任务记录"}`
                 : "已结束 · 完整性快照尚未提供"
-            : `完整性核对中 · ${pipeline ? `${number(pipeline.completeness.pending_items)} 项待处理，${number(pipeline.completeness.incomplete_items)} 项不完整` : "以最终快照与备案 total 核对为准"}`}
+            : `完整性核对中 · ${details || "以最终快照与备案 total 核对为准"}`}
         </span>
         {pipeline?.pool && (
           <span>

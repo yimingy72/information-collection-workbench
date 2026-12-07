@@ -733,12 +733,23 @@ class PipelineStage(BaseModel):
     elapsed_ms: int = 0
     wait_reason: str | None = None
     retry_at: datetime | None = None
+    source_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class PipelineCompletenessDetail(BaseModel):
+    id: str
+    label: str
+    unit: str
+    pending_items: int = 0
+    incomplete_items: int = 0
 
 
 class PipelineCompleteness(BaseModel):
     complete: bool
     pending_items: int
     incomplete_items: int
+    # Different units (and warning evidence) must not be summed as companies.
+    details: list[PipelineCompletenessDetail] = Field(default_factory=list)
 
 
 class PipelinePool(BaseModel):
