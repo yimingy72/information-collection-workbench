@@ -1,0 +1,181 @@
+import {
+  CheckOutlined,
+  ClockCircleOutlined,
+  RightOutlined,
+} from "@ant-design/icons";
+import { Progress } from "antd";
+import { Countdown, Pill, number } from "./ui";
+import type { HistoryKind, Pipeline, Run, SubdomainRun } from "../types";
+
+const units: Record<string, string> = {
+  page: "页",
+  pages: "页",
+  company: "家",
+  companies: "家",
+  candidate: "候选",
+  candidates: "候选",
+  host: "主机",
+  hosts: "主机",
+  http_request: "请求",
+  http_requests: "请求",
+  request: "请求",
+};
+
+export function PipelineMonitor({
+  pipeline,
+  kind,
+  run,
+  stale,
+}: {
+  pipeline?: Pipeline;
+  kind: HistoryKind;
+  run: Run | SubdomainRun;
+  stale: boolean;
+}) {
+  const fallback =
+    kind === "collection"
+      ? [
+          { id: "investment", label: "企业股权穿透" },
+          { id: "icp", label: "ICP 备案查询" },
+        ]
+      : [
+          { id: "subdomain_sources", label: "子域名多源采集" },
+          { id: "dns", label: "DNS 异步解析" },
+          { id: "http", label: "HTTP 存活探测" },
+        ];
+  return (
+    <section className="panel pipeline-panel">
+      <div className="panel-heading">
+        <h2>分阶段流水线</h2>
+        <span className="muted">
+          {pipeline
+            ? `数据截至 ${new Date(pipeline.observed_at).toLocaleTimeString("zh-CN", { hour12: false })}`
+            : "阶段指标尚未提供"}
+        </span>
+      </div>
+      <div className="pipeline-stages">
+        {pipeline?.stages.length
+          ? pipeline.stages.map((stage, index) => {
+              const complete = stage.status === "succeeded";
+              const active = ["running", "waiting"].includes(stage.status);
+              const percent =
+                stage.total_known && stage.total
+                  ? Math.min(100, (stage.completed / stage.total) * 100)
+                  : undefined;
+              const perSecond = [
+                "host",
+                "hosts",
+                "candidate",
+                "candidates",
+              ].includes(stage.unit);
+              const rate =
+                stage.rate_per_sec == null || stale
+                  ? null
+                  : stage.rate_per_sec * (perSecond ? 1 : 60);
+              return (
+                <div
+                  className={`pipeline-stage${active ? " stage-active" : ""}`}
+                  key={stage.id}
+                >
+                  <div className="stage-title">
+                    <span
+                      className={`stage-step${complete ? " step-complete" : ""}`}
+                    >
+                      {complete ? (
+                        <CheckOutlined />
+                      ) : (
+                        String(index + 1).padStart(2, "0")
+                      )}
+                    </span>
+                    <strong>{stage.label}</strong>
+                    {index < pipeline.stages.length - 1 && (
+                      <RightOutlined className="stage-arrow" />
+                    )}
+                  </div>
+                  <div className="stage-stat">
+                    <b>{number(stage.completed)}</b>
+                    <span>
+                      / {stage.total_known ? number(stage.total) : "发现中"}
+                    </span>
+                    <small>{units[stage.unit] ?? stage.unit}</small>
+                  </div>
+                  <Progress
+                    percent={percent ?? 0}
+                    showInfo={false}
+                    strokeWidth={4}
+                    status={stage.status === "failed" ? "exception" : "normal"}
+                  />
+                  <div className="stage-footer">
+                    <Pill
+                      tone={
+                        complete
+                          ? "success"
+                          : active
+                            ? "info"
+                            : stage.status === "failed"
+                              ? "danger"
+                              : stage.status === "partial"
+                                ? "warning"
+                                : "neutral"
+                      }
+                      pulse={active && !stale}
+                    >
+                      {complete
+                        ? "已完成"
+                        : stage.status === "partial"
+                          ? "部分完成"
+                          : stage.status === "failed"
+                            ? "失败"
+                            : stage.status === "cancelled"
+                              ? "已取消"
+                              : active
+                                ? "处理中"
+                                : "等待中"}
+                    </Pill>
+                    <span className="numeric">
+                      {rate == null
+                        ? "速率待更新"
+                        : `${rate.toFixed(rate < 10 ? 1 : 0)} ${units[stage.unit] ?? stage.unit}/${perSecond ? "秒" : "分"}`}
+                    </span>
+                  </div>
+                  {stage.retry_at ? (
+                    <div className="stage-cooldown">
+                      <Countdown until={stage.retry_at} />
+                    </div>
+                  ) : stage.wait_reason ? (
+                    <p className="muted stage-wait">
+                      <ClockCircleOutlined /> {stage.wait_reason}
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })
+          : fallback.map((stage, index) => (
+              <div className="pipeline-stage" key={stage.id}>
+                <div className="stage-title">
+                  <span className="stage-step">0{index + 1}</span>
+                  <strong>{stage.label}</strong>
+                </div>
+                <p className="muted">阶段明细尚未提供</p>
+                <Pill>
+                  {run.status === "running" ? "等待统计" : "以任务状态为准"}
+                </Pill>
+              </div>
+            ))}
+      </div>
+      <div className="pipeline-footnote">
+        <span>
+          {pipeline?.completeness.complete
+            ? "所有已发现条目均完成完整性核对"
+            : `完整性核对中 · ${pipeline ? `${number(pipeline.completeness.pending_items)} 项待处理，${number(pipeline.completeness.incomplete_items)} 项不完整` : "以最终快照与备案 total 核对为准"}`}
+        </span>
+        {pipeline?.pool && (
+          <span>
+            可用代理 <b>{pipeline.pool.healthy}</b> · 工作入口{" "}
+            <b>{pipeline.pool.active_lanes}</b>
+          </span>
+        )}
+      </div>
+    </section>
+  );
+}

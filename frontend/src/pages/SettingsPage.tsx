@@ -1,129 +1,136 @@
-import { useEffect, useState } from 'react'
+import { Button, Segmented } from "antd";
 import {
   ApiOutlined,
+  ArrowRightOutlined,
   DatabaseOutlined,
-  SaveOutlined,
-} from '@ant-design/icons'
-import {
-  App,
-  Button,
-  Card,
-  Form,
-  Input,
-  Segmented,
-} from 'antd'
-import {
-  getSettings,
-  saveSubdomainApi,
-} from '../api'
-import type { SettingsView, SubdomainApiValues } from '../types'
-import { ProxySettingsPage } from './ProxySettingsPage'
+  MoonOutlined,
+  SunOutlined,
+} from "@ant-design/icons";
+import { api } from "../api";
+import { LoadError, PageHeading, Panel, Pill, number } from "../components/ui";
+import { useResource } from "../hooks/useResource";
+import type { Overview } from "../types";
 
-type SettingsSection = 'sources' | 'proxy'
-
-export function SettingsPage() {
-  const { message } = App.useApp()
-  const [subdomainApiForm] = Form.useForm<SubdomainApiValues>()
-  const [settings, setSettings] = useState<SettingsView | null>(null)
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('sources')
-  const [loading, setLoading] = useState(true)
-  const [savingSubdomainApi, setSavingSubdomainApi] = useState(false)
-
-  const applySettings = (next: SettingsView) => {
-    setSettings(next)
-    subdomainApiForm.setFieldsValue({
-      fofa_email: next.subdomain_api?.fofa_email || '',
-      fofa_key: undefined,
-      hunter_key: undefined,
-    })
-  }
-
-  const refresh = async () => {
-    try {
-      applySettings(await getSettings())
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '无法读取基础配置')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    void refresh()
-  }, [])
-
-  const saveSubdomainApiSettings = async () => {
-    setSavingSubdomainApi(true)
-    try {
-      const values = await subdomainApiForm.validateFields()
-      const payload: SubdomainApiValues = {
-        fofa_email: (values.fofa_email || '').trim(),
-      }
-      const fofaKey = (values.fofa_key || '').trim()
-      const hunterKey = (values.hunter_key || '').trim()
-      if (fofaKey) payload.fofa_key = fofaKey
-      if (hunterKey) payload.hunter_key = hunterKey
-      if (payload.fofa_email && !payload.fofa_key && !settings?.subdomain_api.has_fofa_key) {
-        message.error('配置 FOFA 时需要填写 API Key')
-        return
-      }
-      applySettings(await saveSubdomainApi(payload))
-      subdomainApiForm.setFieldsValue({ fofa_key: undefined, hunter_key: undefined })
-      message.success('子域名数据源已保存')
-    } catch (error) {
-      if (error instanceof Error) message.error(error.message)
-    } finally {
-      setSavingSubdomainApi(false)
-    }
-  }
-
-  const dataSourceTab = (
-    <div className="settings-source-page">
-      <Card
-        title="子域名情报源"
-        size="small"
-        loading={loading}
-        extra={(
-          <Button size="small" icon={<SaveOutlined />} loading={savingSubdomainApi} onClick={() => void saveSubdomainApiSettings()}>
-            保存
-          </Button>
-        )}
-      >
-        <Form form={subdomainApiForm} size="small" layout="vertical" className="subdomain-api-form">
-          <div className="settings-form-grid">
-            <Form.Item name="fofa_email" label="FOFA 邮箱">
-              <Input autoComplete="off" placeholder="fofa.info 账号邮箱" />
-            </Form.Item>
-            <Form.Item name="fofa_key" label="FOFA API Key">
-              <Input.Password autoComplete="new-password" placeholder={settings?.subdomain_api.has_fofa_key ? '已保存，留空不修改' : 'fofa.info API Key'} />
-            </Form.Item>
-            <Form.Item name="hunter_key" label="Hunter API Key">
-              <Input.Password autoComplete="new-password" placeholder={settings?.subdomain_api.has_hunter_key ? '已保存，留空不修改' : 'hunter.qianxin.com API Key'} />
-            </Form.Item>
-          </div>
-        </Form>
-      </Card>
-    </div>
-  )
-
-  const proxyPoolTab = <ProxySettingsPage embedded />
-
+export default function SettingsPage({
+  dark,
+  setDark,
+  density,
+  setDensity,
+  overview,
+  onNavigate,
+}: {
+  dark: boolean;
+  setDark: (value: boolean) => void;
+  density: "standard" | "compact";
+  setDensity: (value: "standard" | "compact") => void;
+  overview?: Overview;
+  onNavigate: (path: string) => void;
+}) {
+  const health = useResource(() => api<{ status: string }>("/api/health"));
   return (
     <div className="page settings-page">
-      <div className="settings-section-switch">
-        <Segmented
-          size="small"
-          value={settingsSection}
-          options={[
-            { value: 'sources', label: '数据源配置', icon: <DatabaseOutlined /> },
-            { value: 'proxy', label: '代理池配置', icon: <ApiOutlined /> },
-          ]}
-          onChange={(value) => setSettingsSection(value as SettingsSection)}
-        />
-      </div>
-      <div className="settings-section-content">
-        {settingsSection === 'sources' ? dataSourceTab : proxyPoolTab}
-      </div>
+      <PageHeading
+        eyebrow="WORKSPACE PREFERENCES"
+        title="系统设置"
+        description="让工作台适应你的工作习惯。偏好仅保存在当前浏览器。"
+      />
+      <Panel title="外观与阅读">
+        <div className="preference-row">
+          <div>
+            <strong>界面主题</strong>
+            <p>柔和建筑灰白，或黑曜石护眼深色</p>
+          </div>
+          <Segmented
+            value={dark}
+            options={[
+              {
+                label: (
+                  <>
+                    <SunOutlined /> 浅色
+                  </>
+                ),
+                value: false,
+              },
+              {
+                label: (
+                  <>
+                    <MoonOutlined /> 深色
+                  </>
+                ),
+                value: true,
+              },
+            ]}
+            onChange={(value) => setDark(value as boolean)}
+          />
+        </div>
+        <div className="preference-row">
+          <div>
+            <strong>默认表格密度</strong>
+            <p>在信息密度与阅读留白之间自由切换</p>
+          </div>
+          <Segmented
+            value={density}
+            options={[
+              { label: "标准", value: "standard" },
+              { label: "紧凑", value: "compact" },
+            ]}
+            onChange={(value) => setDensity(value as typeof density)}
+          />
+        </div>
+      </Panel>
+      <Panel title="配置快捷入口">
+        <div className="settings-shortcuts">
+          <button onClick={() => onNavigate("subdomain-sources")}>
+            <ApiOutlined />
+            <span>
+              <strong>子域名源与密钥</strong>
+              <small>逐源凭证、代理策略与能力检测</small>
+            </span>
+            <ArrowRightOutlined />
+          </button>
+          <button onClick={() => onNavigate("proxies")}>
+            <DatabaseOutlined />
+            <span>
+              <strong>代理池与采集</strong>
+              <small>入口、公开渠道、Hunter 与调度</small>
+            </span>
+            <ArrowRightOutlined />
+          </button>
+        </div>
+      </Panel>
+      <Panel title="运行健康摘要" extra={<Pill>只读</Pill>}>
+        {health.error && (
+          <LoadError
+            message={health.error}
+            retry={() => void health.reload()}
+          />
+        )}
+        <div className="system-health-grid">
+          <div>
+            <span>API / 数据库</span>
+            <Pill tone={health.data?.status === "ok" ? "success" : "neutral"}>
+              {health.data?.status === "ok" ? "运行正常" : "尚未确认"}
+            </Pill>
+          </div>
+          <div>
+            <span>可用代理入口</span>
+            <strong className="numeric">
+              {number(overview?.proxies.ready)}
+            </strong>
+          </div>
+          <div>
+            <span>HTTP 网络策略</span>
+            <strong>强制代理池</strong>
+          </div>
+          <div>
+            <span>DNS 验证</span>
+            <strong>系统解析器</strong>
+          </div>
+        </div>
+        <div className="directory-footnote">
+          部署参数与进程管理遵循运维流程；网页不提供重启、部署或共享额度重置。
+        </div>
+      </Panel>
     </div>
-  )
+  );
 }

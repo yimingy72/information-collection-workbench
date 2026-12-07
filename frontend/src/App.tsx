@@ -1,393 +1,176 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { App as AntdApp, ConfigProvider, Form, Spin } from 'antd'
-import zhCN from 'antd/locale/zh_CN'
-import {
-  cancelCollectionRun,
-  collectionEventUrl,
-  createCollectionRun,
-  deleteRuns,
-  getQuery,
-  getRun,
-  getSettings,
-  listRuns,
-} from './api'
-import { AppShell } from './components/AppShell'
-import { CollectionPage } from './pages/CollectionPage'
-import { sourceTags } from './formatters'
-import { workbenchTheme } from './theme'
-import type {
-  CollectionDelta,
-  CollectionValues,
-  IcpRow,
-  InvestmentRow,
-  QueryView,
-  Run,
-  SettingsView,
-} from './types'
-import './styles.css'
+import { lazy, Suspense, useEffect, useState } from "react";
+import { App as AntdApp, ConfigProvider, Skeleton } from "antd";
+import zhCN from "antd/locale/zh_CN";
+import { getOverview } from "./api";
+import { AppShell } from "./components/AppShell";
+import { NewScanDrawer, type ScanSeed } from "./components/NewScanDrawer";
+import { useResource } from "./hooks/useResource";
+import { OverviewPage } from "./pages/OverviewPage";
+import { workbenchTheme } from "./theme";
+import "./styles.css";
 
-const SettingsPage = lazy(() => import('./pages/SettingsPage').then((module) => ({
-  default: module.SettingsPage,
-})))
-const SubdomainPage = lazy(() => import('./pages/SubdomainPage').then((module) => ({
-  default: module.SubdomainPage,
-})))
-const TasksPage = lazy(() => import('./pages/TasksPage').then((module) => ({
-  default: module.TasksPage,
-})))
+const TasksPage = lazy(() => import("./pages/TasksPage"));
+const TaskDetailPage = lazy(() => import("./pages/TaskDetailPage"));
+const SourcesPage = lazy(() => import("./pages/SubdomainSourcesPage"));
+const ProxiesPage = lazy(() => import("./pages/ProxySettingsPage"));
+const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
-const terminalStatuses = new Set(['succeeded', 'partial', 'failed', 'cancelled'])
-
-const parseHash = () => {
-  const raw = location.hash.replace(/^#/, '') || 'collection'
-  if (raw === 'dashboard' || raw === 'history') return 'tasks'
-  if (raw === 'proxy-settings') return 'settings'
-  if (raw.startsWith('results/')) return `collection/${raw.slice('results/'.length)}`
-  return raw
-}
-
-const investmentKey = (row: InvestmentRow) =>
-  [row.parent_name, row.child_name, row.depth, row.holding_percent ?? ''].join('\u0000')
-
-const mergeInvestments = (current: InvestmentRow[], incoming: InvestmentRow[]) => {
-  if (!incoming.length) return current
-  const rows = new Map(current.map((item) => [investmentKey(item), item]))
-  let changed = false
-  incoming.forEach((item) => {
-    const key = investmentKey(item)
-    const existing = rows.get(key)
-    if (!existing) {
-      rows.set(key, item)
-      changed = true
-      return
-    }
-    const source = sourceTags(`${existing.source}、${item.source}`).join('、')
-    if (source !== existing.source) {
-      rows.set(key, { ...existing, source })
-      changed = true
-    }
-  })
-  return changed ? [...rows.values()] : current
-}
-
-const icpKey = (row: IcpRow) =>
-  [row.unit_name, row.main_licence, row.service_licence, row.domain].join('\u0000')
-
-const mergeIcpRecords = (current: IcpRow[], incoming: IcpRow[]) => {
-  if (!incoming.length) return current
-  const rows = new Map(current.map((item) => [icpKey(item), item]))
-  let changed = false
-  incoming.forEach((item) => {
-    const key = icpKey(item)
-    const existing = rows.get(key)
-    if (!existing) {
-      rows.set(key, item)
-      changed = true
-      return
-    }
-    const merged: IcpRow = {
-      ...existing,
-      ...item,
-      unit_name: item.unit_name || existing.unit_name,
-      main_licence: item.main_licence || existing.main_licence,
-      service_licence: item.service_licence || existing.service_licence,
-      domain: item.domain || existing.domain,
-      nature_name: item.nature_name || existing.nature_name,
-      update_time: item.update_time || existing.update_time,
-      source: sourceTags(`${existing.source}、${item.source}`).join('、'),
-    }
-    if (
-      merged.unit_name !== existing.unit_name
-      || merged.main_licence !== existing.main_licence
-      || merged.service_licence !== existing.service_licence
-      || merged.domain !== existing.domain
-      || merged.nature_name !== existing.nature_name
-      || merged.update_time !== existing.update_time
-      || merged.source !== existing.source
-    ) {
-      rows.set(key, merged)
-      changed = true
-    }
-  })
-  return changed ? [...rows.values()] : current
+function parseHash() {
+  const path = location.hash.replace(/^#\/?/, "") || "overview";
+  if (["dashboard", "history"].includes(path)) return "tasks";
+  if (path === "proxy-settings") return "proxies";
+  if (path.startsWith("results/")) return `tasks/collection/${path.slice(8)}`;
+  if (path.startsWith("collection/"))
+    return `tasks/collection/${path.slice(11)}`;
+  if (path.startsWith("subdomains/"))
+    return `tasks/subdomain/${path.slice(11)}`;
+  return path;
 }
 
 function Workbench({
   dark,
-  onDarkChange,
+  setDark,
+  density,
+  setDensity,
 }: {
-  dark: boolean
-  onDarkChange: (value: boolean) => void
+  dark: boolean;
+  setDark: (value: boolean) => void;
+  density: "standard" | "compact";
+  setDensity: (value: "standard" | "compact") => void;
 }) {
-  const { message } = AntdApp.useApp()
-  const [page, setPage] = useState(parseHash)
-  const [query, setQuery] = useState<QueryView | null>(null)
-  const [querying, setQuerying] = useState(false)
-  const [queryError, setQueryError] = useState<string | null>(null)
-  const [apiError, setApiError] = useState<string | null>(null)
-  const [form] = Form.useForm<CollectionValues>()
-  const loadedId = useRef<string | null>(null)
-  const collectionEventSource = useRef<EventSource | null>(null)
-  const [settings, setSettings] = useState<SettingsView | null>(null)
-
-  const refreshSettings = async () => {
-    try {
-      setSettings(await getSettings())
-      setApiError(null)
-    } catch {
-      setApiError('无法连接工作台 API。')
-    }
-  }
-
+  const [route, setRoute] = useState(parseHash);
+  const [seed, setSeed] = useState<ScanSeed>();
+  const overview = useResource(getOverview);
   const navigate = (next: string) => {
-    location.hash = next
-    setPage(next)
-  }
-
-  const go = (next: string) => {
-    if (next === 'collection') {
-      setQuery(null)
-      setQueryError(null)
-      setQuerying(false)
-      loadedId.current = null
-      void refreshSettings()
-    }
-    navigate(next)
-  }
-
+    location.hash = next;
+  };
+  const newScan = (next: ScanSeed = { kind: "collection" }) => setSeed(next);
   useEffect(() => {
-    const onHash = () => setPage(parseHash())
-    addEventListener('hashchange', onHash)
-    return () => removeEventListener('hashchange', onHash)
-  }, [])
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
-    document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
-    localStorage.setItem('theme', dark ? 'dark' : 'light')
-  }, [dark])
-
-  const [recents, setRecents] = useState<Run[]>([])
-
-  const refreshRecents = async () => {
-    try {
-      const data = await listRuns(1, 12)
-      const seen = new Set<string>()
-      setRecents(
-        data.items.filter((run) => {
-          const key = run.keyword.trim()
-          if (!key || seen.has(key)) return false
-          seen.add(key)
-          return true
-        }),
-      )
-      setApiError(null)
-    } catch {
-      setApiError('无法连接工作台 API。')
-    }
-  }
-
-  useEffect(() => {
-    void refreshRecents()
-    void refreshSettings()
-  }, [])
-
-  useEffect(() => {
-    collectionEventSource.current?.close()
-    collectionEventSource.current = null
-    if (!page.startsWith('collection/')) return
-    const id = page.slice('collection/'.length)
-    if (!id) return
-
-    let cancelled = false
-    setQuerying(true)
-    setQueryError(null)
-
-    const load = async () => {
-      const view = await getQuery(id)
-      if (cancelled) return
-      setQuery(view)
-      if (loadedId.current !== id) {
-        loadedId.current = id
-        form.setFieldsValue({
-          keyword: view.run.keyword,
-          providers: ['tianyancha'],
-          depth: view.run.depth,
-          holding_percent: Number(view.run.holding_percent),
-        })
-      }
-      if (terminalStatuses.has(view.run.status)) {
-        setQuerying(false)
-        return
-      }
-
-      const source = new EventSource(
-        collectionEventUrl(id, view.relationship_cursor, view.result_cursor),
-      )
-      collectionEventSource.current = source
-      source.addEventListener('delta', (event) => {
-        const delta = JSON.parse((event as MessageEvent).data) as CollectionDelta
-        setQuery((current) => {
-          if (!current || current.run.id !== id) return current
-          return {
-            ...current,
-            investments: mergeInvestments(current.investments, delta.investments),
-            icp_records: mergeIcpRecords(current.icp_records, delta.icp_records),
-            relationship_cursor: Math.max(current.relationship_cursor, delta.relationship_cursor),
-            result_cursor: Math.max(current.result_cursor, delta.result_cursor),
-          }
-        })
-      })
-      source.addEventListener('progress', (event) => {
-        const run = JSON.parse((event as MessageEvent).data) as Run
-        setQuery((current) => current?.run.id === id ? { ...current, run } : current)
-        setQuerying(!terminalStatuses.has(run.status))
-      })
-      source.addEventListener('done', (event) => {
-        const run = JSON.parse((event as MessageEvent).data) as Run
-        setQuery((current) => current?.run.id === id ? { ...current, run } : current)
-        setQuerying(false)
-        source.close()
-        collectionEventSource.current = null
-        void getQuery(id)
-          .then((finalView) => {
-            if (cancelled) return
-            setQuery((current) => {
-              if (!current || current.run.id !== id) return finalView
-              return {
-                ...finalView,
-                investments: mergeInvestments(current.investments, finalView.investments),
-                icp_records: mergeIcpRecords(current.icp_records, finalView.icp_records),
-              }
-            })
-            if (finalView.source_errors.length && finalView.run.status !== 'cancelled') {
-              message.warning('部分数据源未返回结果')
-            }
-          })
-          .catch(() => undefined)
-        void refreshRecents()
-      })
-      source.onerror = () => {
-        // EventSource reconnects automatically. Refresh only the run summary;
-        // the full snapshot is intentionally reserved for the final event.
-        void getRun(id)
-          .then((run) => {
-            if (cancelled) return
-            setQuery((current) => current?.run.id === id ? { ...current, run } : current)
-            setQuerying(!terminalStatuses.has(run.status))
-          })
-          .catch(() => undefined)
-      }
-    }
-
-    void load().catch((error) => {
-      if (cancelled) return
-      setQuerying(false)
-      setQueryError(error instanceof Error ? error.message : '查询记录不存在')
-    })
-
+    const hashChange = () => setRoute(parseHash());
+    addEventListener("hashchange", hashChange);
+    const refresh = setInterval(() => {
+      if (!document.hidden) void overview.reload();
+    }, 15000);
     return () => {
-      cancelled = true
-      collectionEventSource.current?.close()
-      collectionEventSource.current = null
+      removeEventListener("hashchange", hashChange);
+      clearInterval(refresh);
+    };
+  }, [overview.reload]);
+  useEffect(() => {
+    if (route === "collection" || route === "subdomains") {
+      newScan({ kind: route === "collection" ? "collection" : "subdomain" });
+      navigate(
+        `tasks?kind=${route === "collection" ? "collection" : "subdomain"}`,
+      );
     }
-  }, [page, form])
+  }, [route]);
 
-  const submit = async (values: CollectionValues) => {
-    setQuerying(true)
-    setQuery(null)
-    setQueryError(null)
-    loadedId.current = null
-    try {
-      const created = await createCollectionRun(values)
-      navigate(`collection/${created.id}`)
-      void refreshRecents()
-    } catch (error) {
-      setQuerying(false)
-      setQueryError(error instanceof Error ? error.message : '查询失败')
-    }
-  }
-
-  const cancelCurrentQuery = async () => {
-    if (!query || terminalStatuses.has(query.run.status)) return
-    try {
-      const run = await cancelCollectionRun(query.run.id)
-      setQuery((current) => current?.run.id === run.id ? { ...current, run } : current)
-      setQuerying(false)
-      message.success('查询已停止，现有结果已保留')
-      void refreshRecents()
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '停止查询失败')
-    }
-  }
-
-  const title = page.startsWith('subdomains') ? '子域名查询' : page === 'settings' ? '基础配置' : page === 'proxy-settings' ? '基础配置' : page === 'tasks' ? '历史查询' : 'ICP备案查询'
-
-  const content = page === 'settings' ? (
-    <SettingsPage />
-  ) : page === 'proxy-settings' ? (
-    <SettingsPage />
-  ) : page.startsWith('subdomains') ? (
-    <SubdomainPage
-      runId={page.startsWith('subdomains/') ? page.slice('subdomains/'.length) : undefined}
-      onOpenRun={(id) => navigate(id ? `subdomains/${id}` : 'subdomains')}
+  const detail = route.match(/^tasks\/(collection|subdomain)\/([^?]+)/);
+  const page = route.split("?")[0];
+  const title = detail
+    ? "扫描详情"
+    : page === "overview"
+      ? "总览工作台"
+      : page === "subdomain-sources"
+        ? "子域名源与密钥"
+        : page === "proxies"
+          ? "代理池与采集"
+          : page === "settings"
+            ? "系统设置"
+            : "扫描任务";
+  let content = (
+    <OverviewPage
+      resource={overview}
+      onNavigate={navigate}
+      onNewScan={newScan}
     />
-  ) : page === 'tasks' ? (
-    <TasksPage />
-  ) : (
-    <CollectionPage
-      form={form}
-      loading={querying}
-      query={query}
-      error={queryError}
-      recents={recents}
-      onFinish={submit}
-      onPick={(run) => {
-        form.setFieldsValue({ keyword: run.keyword })
-      }}
-      onForget={async (run) => {
-        try {
-          await deleteRuns([run.id])
-          await refreshRecents()
-        } catch (error) {
-          message.error(error instanceof Error ? error.message : '删除失败')
-        }
-      }}
-      onCancel={cancelCurrentQuery}
-      settings={settings}
-    />
-  )
-
+  );
+  if (detail)
+    content = (
+      <TaskDetailPage
+        key={`${detail[1]}/${detail[2]}`}
+        kind={detail[1] as "collection" | "subdomain"}
+        id={detail[2]}
+        onNavigate={navigate}
+        onNewScan={newScan}
+      />
+    );
+  else if (page === "tasks")
+    content = <TasksPage route={route} onNavigate={navigate} />;
+  else if (page === "subdomain-sources") content = <SourcesPage />;
+  else if (page === "proxies")
+    content = (
+      <ProxiesPage
+        health={overview.data?.proxies}
+        onHealthChange={() => void overview.reload()}
+      />
+    );
+  else if (page === "settings")
+    content = (
+      <SettingsPage
+        dark={dark}
+        setDark={setDark}
+        density={density}
+        setDensity={setDensity}
+        overview={overview.data}
+        onNavigate={navigate}
+      />
+    );
   return (
     <AppShell
-      page={page.startsWith('collection') ? 'collection' : page}
-      dark={dark}
+      page={route}
       title={title}
-      apiWarning={apiError}
-      onNavigate={go}
-      onDarkChange={onDarkChange}
+      dark={dark}
+      overview={overview.data}
+      onNavigate={navigate}
+      onDarkChange={setDark}
+      onNewScan={() => newScan()}
     >
-      <Suspense
-        fallback={(
-          <div style={{ minHeight: 240, display: 'grid', placeItems: 'center' }}>
-            <Spin />
-          </div>
-        )}
-      >
+      <Suspense fallback={<Skeleton active paragraph={{ rows: 10 }} />}>
         {content}
       </Suspense>
+      <NewScanDrawer
+        seed={seed}
+        onClose={() => setSeed(undefined)}
+        onCreated={(kind, id) => {
+          setSeed(undefined);
+          navigate(`tasks/${kind}/${id}`);
+          void overview.reload();
+        }}
+        onNavigate={navigate}
+      />
     </AppShell>
-  )
+  );
 }
 
 export default function App() {
-  const [dark, setDark] = useState(localStorage.getItem('theme') === 'dark')
-
+  const [dark, setDark] = useState(localStorage.getItem("theme") === "dark");
+  const [density, setDensity] = useState<"standard" | "compact">(
+    localStorage.getItem("density") === "compact" ? "compact" : "standard",
+  );
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document.documentElement.style.colorScheme = dark ? "dark" : "light";
+    localStorage.setItem("theme", dark ? "dark" : "light");
+  }, [dark]);
+  useEffect(() => {
+    document.documentElement.dataset.density = density;
+    localStorage.setItem("density", density);
+  }, [density]);
   return (
-    <ConfigProvider locale={zhCN} theme={workbenchTheme(dark)}>
+    <ConfigProvider
+      locale={zhCN}
+      theme={workbenchTheme(dark)}
+      componentSize={density === "compact" ? "small" : "middle"}
+    >
       <AntdApp>
-        <Workbench dark={dark} onDarkChange={setDark} />
+        <Workbench
+          dark={dark}
+          setDark={setDark}
+          density={density}
+          setDensity={setDensity}
+        />
       </AntdApp>
     </ConfigProvider>
-  )
+  );
 }
