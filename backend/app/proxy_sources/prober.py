@@ -15,6 +15,10 @@ import httpx
 from python_socks.async_.asyncio import Proxy
 
 from app.icp_budget import retry_after_seconds
+from app.providers.tianyancha import (
+    AnonymousTianyancha, ProviderError, SEARCH_URL, TianyanchaLoginRequired,
+    parse_search_response, search_payload,
+)
 from app.proxy_pool import proxy_http_transport, proxy_tls_context
 from app.proxy_sources.base import Candidate
 from app.settings import settings
@@ -23,7 +27,7 @@ S1_TARGET = ("1.1.1.1", 443)  # numeric IPv4, including for SOCKS4 (not SOCKS4a)
 GENERIC_TARGETS = ("https://www.cloudflare.com/cdn-cgi/trace", "https://example.com/")
 S1_TIMEOUT = 2.0
 S2_TIMEOUT = 5.0
-TYC_PROBE_URL = "https://capi.tianyancha.com/cloud-tempest/web/searchCompanyV4?key=workbench-egress-validation&pageNum=1&pageSize=1"
+TYC_PROBE_KEYWORD = "workbench-egress-validation"
 log = logging.getLogger(__name__)
 
 
@@ -40,20 +44,22 @@ class TianyanchaCapabilityError(RuntimeError):
 
 
 async def verify_tianyancha(route: str) -> bool:
-    """Observe the legacy contract once; never retry with a different method/exit.
+    """One small V3 POST, with the provider's headers, payload and parser.
 
-    This caller has no ownership/authorization provenance. In particular, a
-    405 must not trigger a successful business search against public candidates.
+    Bypass the business retry/rotation loop: a denial ends this check, never
+    falling back to another method, redirect, credential or connection.
     """
+    provider = AnonymousTianyancha(settings.tianyancha_base_url, timeout=5, retries=0, proxy=route,
+                                   transport_factory=proxy_http_transport)
+    response = None
     try:
         async with asyncio.timeout(5):
-            async with httpx.AsyncClient(transport=proxy_http_transport(route), timeout=5,
-                                         trust_env=False, follow_redirects=False) as client:
-                response = await client.get(TYC_PROBE_URL)
+            response = await provider.client.post(SEARCH_URL, follow_redirects=False,
+                                                  json=search_payload(TYC_PROBE_KEYWORD, page_size=1))
         status = response.status_code
         if status == 405:
             raise TianyanchaCapabilityError(
-                "检查请求方法或端点配置错误（HTTP 405，GET searchCompanyV4）", http_status=status)
+                f"检查请求方法或端点配置错误（HTTP 405，POST {SEARCH_URL}）", http_status=status)
         if status == 429:
             delay = retry_after_seconds(response.headers.get("Retry-After", "60"))
             raise TianyanchaCapabilityError(
@@ -63,26 +69,35 @@ async def verify_tianyancha(route: str) -> bool:
                                            available=False, http_status=status)
         if status == 418:
             raise TianyanchaCapabilityError("WAF 拦截（HTTP 418）", available=False, http_status=status)
+        if status in {401, 403}:
+            raise TianyanchaCapabilityError(f"登录或访问限制（HTTP {status}）", available=False, http_status=status)
         if status != 200:
             raise TianyanchaCapabilityError(f"上游返回 HTTP {status}", http_status=status)
         data = response.json()
-        if (isinstance(data, dict) and data.get("state") == "ok"
-                and data.get("errorCode") in (None, 0, "0", "")
-                and isinstance(data.get("data"), dict)):
-            return True
         code = str(data.get("errorCode")) if isinstance(data, dict) else ""
-        if code in {"301000", "302004"}:
-            reason = "地域受限" if code == "301000" else "登录限制"
-            raise TianyanchaCapabilityError(f"{reason}（业务码 {code}）", available=False, http_status=status)
-        raise TianyanchaCapabilityError("响应缺少成功业务证据", http_status=status)
+        if code == "301000":
+            raise TianyanchaCapabilityError("地域受限（业务码 301000）", available=False, http_status=status)
+        try:
+            if not isinstance(data, dict):
+                raise ProviderError("Invalid envelope")
+            parse_search_response(data)
+        except TianyanchaLoginRequired:
+            reason = "登录限制（业务码 302004）" if code == "302004" else "登录限制"
+            raise TianyanchaCapabilityError(reason, available=False, http_status=status) from None
+        except ProviderError:
+            raise TianyanchaCapabilityError("响应缺少成功业务证据", http_status=status) from None
+        return True
     except (httpx.HTTPError, ValueError, OSError, TimeoutError) as exc:
         # Fixed diagnostics only: upstream text/exception URLs can contain secrets.
-        error = TianyanchaCapabilityError(f"检查未完成（{type(exc).__name__}）")
+        error = TianyanchaCapabilityError(f"检查未完成（{type(exc).__name__}）",
+                                         http_status=response.status_code if response is not None else None)
         log.warning("%s", error)
         raise error from None
     except TianyanchaCapabilityError as exc:
         log.warning("%s", exc)
         raise
+    finally:
+        await provider.close()
 
 
 @dataclass

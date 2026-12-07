@@ -416,6 +416,42 @@ def _validate_envelope(data: dict[str, Any], *, investment: bool = False) -> Non
         raise ProviderError(f"天眼查返回异常状态（state={state}）：{message}")
 
 
+def search_payload(keyword: str, *, page_size: int = 20) -> dict[str, str]:
+    return {"key": keyword, "pageNum": "1", "pageSize": str(page_size),
+            "referer": "search", "sortType": "0", "word": keyword}
+
+
+def parse_search_response(data: dict[str, Any]) -> list[Company]:
+    """The same business envelope/schema is required for searches and probes."""
+    _validate_envelope(data)
+    # A login marker is a wall even if an upstream mistakenly labels it ok.
+    if _login_required(data):
+        raise TianyanchaLoginRequired("天眼查需要登录")
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        raise ProviderError(
+            "天眼查搜索响应缺少 data 对象"
+            f"（state={data.get('state')!r}，traceId={data.get('traceId')!r}），"
+            "不能当成没有匹配企业"
+        )
+    rows = payload.get("companyList")
+    if not isinstance(rows, list):
+        reason = payload.get("emptyResultInfo") or data.get("message") or "字段缺失"
+        raise ProviderError(
+            "天眼查搜索响应缺少 companyList 列表"
+            f"（state={data.get('state')!r}，{reason}），不能当成没有匹配企业"
+        )
+    candidates = []
+    for item in rows:
+        if not isinstance(item, dict):
+            raise ProviderError("天眼查搜索响应 companyList 中存在非对象条目")
+        external_id = str(item.get("id") or item.get("graphId") or item.get("cid") or "")
+        name = clean_text(str(item.get("name") or item.get("companyName") or ""))
+        if external_id and name:
+            candidates.append(Company(external_id, name, item))
+    return candidates
+
+
 class AnonymousTianyancha:
     """Tianyancha CAPI equity reader; no Cookie or auth headers are sent."""
 
@@ -823,39 +859,11 @@ class AnonymousTianyancha:
         data = await self._request(
             "POST",
             SEARCH_URL,
-            json={
-                "key": keyword,
-                "pageNum": "1",
-                "pageSize": "20",
-                "referer": "search",
-                "sortType": "0",
-                "word": keyword,
-            },
+            json=search_payload(keyword),
         )
-        payload = data.get("data")
-        if not isinstance(payload, dict):
-            raise ProviderError(
-                "天眼查搜索响应缺少 data 对象"
-                f"（state={data.get('state')!r}，traceId={data.get('traceId')!r}），"
-                "不能当成没有匹配企业"
-            )
-        rows = payload.get("companyList")
-        if not isinstance(rows, list):
-            reason = payload.get("emptyResultInfo") or data.get("message") or "字段缺失"
-            raise ProviderError(
-                "天眼查搜索响应缺少 companyList 列表"
-                f"（state={data.get('state')!r}，{reason}），不能当成没有匹配企业"
-            )
-        candidates = []
-        for item in rows:
-            if not isinstance(item, dict):
-                raise ProviderError("天眼查搜索响应 companyList 中存在非对象条目")
-            external_id = str(item.get("id") or item.get("graphId") or item.get("cid") or "")
-            name = clean_text(str(item.get("name") or item.get("companyName") or ""))
-            if external_id and name:
-                candidates.append(Company(external_id, name, item))
+        candidates = parse_search_response(data)
         if not candidates:
-            reason = payload.get("searchVersion") or data.get("message") or "no companyList"
+            reason = data["data"].get("searchVersion") or data.get("message") or "no companyList"
             raise ProviderError(f"No Tianyancha company matched {keyword!r}: {reason}")
         normalized = normalize_name(keyword)
         selected = next((item for item in candidates if normalize_name(item.name) == normalized), candidates[0])

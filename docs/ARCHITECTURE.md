@@ -60,7 +60,9 @@
 
 来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要避免未变清单重复解析。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
 
-两级探测使用容量 2000 的有界队列、250 / 30 worker，单 IP 同时最多 2 个。S1 在 2 秒内校验真实代理协议；S2 验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。CN HTTP / HTTPS CONNECT 与 SOCKS5 自动再验证 ICP / 天眼查能力，SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查用固定无实体匹配的轻量查询校验地域，419 / bannedLocation 不准入。
+两级探测使用容量 2000 的有界队列、250 / 30 worker，单 IP 同时最多 2 个。S1 在 2 秒内校验真实代理协议；S2 验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。CN HTTP / HTTPS CONNECT 与 SOCKS5 自动再验证 ICP / 天眼查能力，SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查检测复用 `AnonymousTianyancha` 客户端头、`search_payload` 和 `parse_search_response`，以固定无实体匹配关键词、pageSize=1、5 秒超时发一次 V3 POST，绕开业务重试 / 切换循环。合法空 companyList 可证明搜索契约可用，缺失该列表或仅有 token 不可通过；419 / bannedLocation 不准入。
+
+`tyc_ok` 只由真实成功响应授予。405 / 网络 / schema 异常持久化未知（false / checked_at=NULL），不改变通用健康、失败次数或用户 enabled；真实地域 / 登录 / 访问拒绝持久化未通过，429 保留 Retry-After。手动入口后台刷新遇真实限制停止后续检查，避免换入口绕过；未知错误仅暂停本入口自动复检，显式重新检测可恢复。旧 GET V4 405 是已修正的契约缺陷，允许自动用 V3 POST 复检一次，新结果覆盖旧诊断，无需手改数据库；新请求仍失败就按新分类停止或隔离。
 
 新测通节点自动 `approved=true`。路由按 `global_ok` / `icp_ok` / `tyc_ok` 分离，并优先低延迟入口；天眼查不再仅凭 ICP 成功分配入口。SOCKS4 在 ICP / YMICP 路径硬拒。天眼查单页遭 419 时长冷却问题入口，并有界切换健康入口重试；总请求上限 80，企业遍历宽度 `min(上限,max(16,健康出口数*2))`，单企业分页窗口 `min(12,max(4,健康出口数//3))`，单出口投资 50/min 预算不变。
 
@@ -70,7 +72,7 @@ Hunter helper 统一 URL-safe base64、is_web=3 和无时间范围请求，但�
 
 迁移 054 增加 `balance_debt`，保存有效余额减去检查点关联的保守占用后低于零的差额。旧实现只把结果截为零，退款会凭空补回已被快照否定的余额；现在结算先在 `remaining-balance_debt` 上扣实际与预留的差额，再截为非负可用余额并受剩余日限约束。快照、预留和结算仍是原子 SQL；新快照重新计算差额，允许正常充值校准，但不清未知消费或日限。升级对旧零余额且仍有在途的行保守预置差额，等待新有效快照恢复精确值，不修改历史消费。
 
-Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算操作符）。`HunterError` 携带业务码、已知消费数和退避时间；展示保留脱敏 message。代理池与子域名两入口的 HTTP / 业务 429 均写 `hunter:<SHA256(key)>` 的共享冷却，取 60 秒、Retry-After 与响应明确等待的较大值并结束当前调用；子域名保留来源冷却和 RATE_LIMITED 分类。正常业务的天眼查搜索改为 V3 POST，405 抛不可重试的 `TianyanchaRequestError`，不触发重试、连接轮换或出口冷却。公开候选的批量地域 / 登录能力筛选及默认 Hunter 查询不在本次变更内。
+Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算操作符）。`HunterError` 携带业务码、已知消费数和退避时间；展示保留脱敏 message。代理池与子域名两入口的 HTTP / 业务 429 均写 `hunter:<SHA256(key)>` 的共享冷却，取 60 秒、Retry-After 与响应明确等待的较大值并结束当前调用；子域名保留来源冷却和 RATE_LIMITED 分类。正常业务的天眼查搜索使用 V3 POST，405 抛不可重试的 `TianyanchaRequestError`，不触发重试、连接轮换或出口冷却；能力检测共用该契约并采用单次发送。默认 Hunter 查询及第三方限流策略不变。
 
 ## 企业与 ICP 数据流
 

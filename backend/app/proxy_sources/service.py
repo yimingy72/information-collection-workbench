@@ -304,13 +304,21 @@ class ProxySourceService:
         # Legacy manual entries must also prove mainland access before the
         # provider can use them; successful ICP tests alone are insufficient.
         config = await self.repo.get_runtime_config()
-        # A restricted or inconclusive check requires explicit operator action.
-        # Do not repeatedly test the remaining connections or public candidates.
-        if any(row.get("enabled") and str(row.get("last_error") or "").startswith(("天眼查能力未知：", "天眼查能力未通过："))
+        # Real restrictions still stop the batch across ticks; another entry
+        # must not be used to work around a login wall, denial or rate limit.
+        if any(row.get("enabled") and (
+                str(row.get("last_error") or "").startswith("天眼查能力未通过：")
+                or (str(row.get("last_error") or "").startswith("天眼查能力未知：")
+                    and "HTTP 429" in str(row["last_error"])))
                for row in config.get("manual_proxies", [])):
             return
         pending = [row for row in config.get("manual_proxies", [])
                    if row.get("enabled") and row.get("status") in {"ok", "ready"}
+                   # Inconclusive errors isolate only their entry until an
+                   # explicit recheck. The retired GET V4 defect can recover
+                   # once through the corrected contract without editing rows.
+                   and (not str(row.get("last_error") or "").startswith("天眼查能力未知：")
+                        or "GET searchCompanyV4" in str(row["last_error"]))
                    and (not row.get("tyc_checked_at") or (now-row["tyc_checked_at"]).total_seconds() >= 1800)]
         from app.proxy_pool import manual_proxy_url
         for row in pending:
