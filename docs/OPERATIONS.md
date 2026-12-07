@@ -675,3 +675,5 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 并发 span 总和不是墙钟；进度中的 inflight 是运行主体数，不等于有效页面租约数。稀疏租约采样峰值不是实际峰值。持久化 span 当前只单列完整结果路径，部分结果/失败状态写入包含于主体 span。未增加数据库计数、改变 24/6 小时缓存 TTL 或认证/限流合同。日志不新增代理凭据、Cookie 或认证 token。
 
 此变更含 YMICP 预算包装日志，后续授权部署需同时重建 worker/API（Dockerfile.local）和 YMICP 镜像；只更新 worker 会缺少预算分解。本地无 Docker 的验证环境可用隔离 PostgreSQL 与 MockTransport，不代表验证了真实镜像和网络吞吐。
+
+若任务提示所有投资连接因明确访问拒绝暂停，这是本任务局部的停止派发，不是额度耗尽或永久节点失效。用 tyc_investment_attempt 的 scope/gid/page 核对拒绝与已在途收尾；未发请求不应有物理日志或预算票。不要通过刷新资格、复制会话、预热或自动重建任务重试拒绝页；此措施不能证明上游原因或恢复完整召回。
