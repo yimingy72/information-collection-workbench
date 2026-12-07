@@ -177,3 +177,175 @@ async def test_subject_api_filters_and_retry_validation_without_live_worker(repo
         child=await client.post(f'/api/v1/collection-runs/{run_id}/retry-icp',json={'company_names':['未完成']})
         assert child.status_code==201 and child.json()['icp_retry_of']==str(run_id)
         assert child.json()['status']=='queued'
+
+
+@pytest.mark.asyncio
+async def test_cached_subject_batch_matches_individual_writes_and_preserves_attempts(repo):
+    before, after = await run(repo), await run(repo)
+    for run_id in (before, after):
+        await repo.register_icp_companies(run_id, ['有备案', '无备案', '未命中'])
+        await repo.update_icp_company(run_id, '有备案', 'incomplete', record_count=1,
+                                      reported_total=3, attempts=2, page_requests=5, reason='缺页')
+        await repo.update_icp_company(run_id, '无备案', 'running', attempts=1)
+    counts = [('有备案', 2), ('无备案', 0), ('未注册', 1)]
+    for name, count in counts:
+        await repo.update_icp_company(before, name, 'complete', record_count=count,
+                                      reported_total=count, from_cache=True)
+    await repo.complete_cached_icp_companies(after, [*counts, counts[0]])
+    async def snapshot(run_id):
+        return [dict(row) for row in await repo.pool.fetch(
+            '''SELECT company_name,status,record_count,reported_total,attempts,page_requests,reason,from_cache
+                 FROM icp_company_queries WHERE run_id=$1 ORDER BY company_name''', run_id)]
+    assert await snapshot(before) == await snapshot(after)
+    states = {row['company_name']: row for row in await snapshot(after)}
+    assert states['有备案']['attempts'] == 2 and states['有备案']['page_requests'] == 5
+    assert states['有备案']['reason'] == '' and states['无备案']['reported_total'] == 0
+    assert states['未命中']['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_cache_restore_1281_subjects_batches_only_verified_hits(repo, monkeypatch):
+    import json
+    names = [f'夹具主体{i:04}' for i in range(1281)]
+    found, zero, failed = names[:142], names[142:1042], names[1042:]
+    run_id = await run(repo)
+    await repo.register_icp_companies(run_id, names)
+    snapshots = [[{'domain': f'{i}.fixture.test', 'unitName': name, 'mainId': f'main-{i}'}]
+                 if i < 142 else [] for i, name in enumerate(names[:1042])]
+    await repo.pool.execute('''INSERT INTO icp_company_cache
+        (company_name,rows,reported_total,saved_total,complete,query_version,expires_at)
+        SELECT name,rows::jsonb,n,n,TRUE,$4,now()+interval '1 hour'
+          FROM unnest($1::text[],$2::text[],$3::int[]) AS t(name,rows,n)''',
+        names[:1042], [json.dumps(rows) for rows in snapshots],
+        [len(rows) for rows in snapshots], miit.ICP_CACHE_VERSION)
+    queries = []
+    pool = repo.pool
+    class CountingPool:
+        def __getattr__(self, key):
+            return getattr(pool, key)
+        async def execute(self, sql, *args):
+            queries.append(sql)
+            return await pool.execute(sql, *args)
+    monkeypatch.setattr(repo, 'pool', CountingPool())
+    hits, misses = await miit._restore_icp_cache(repo, run_id, names)
+    assert hits == [*found, *zero] and misses == failed
+    assert sum('INSERT INTO icp_company_queries' in query for query in queries) == 1
+    assert await repo.icp_company_states(run_id) == {
+        'total': 1281, 'pending': 239, 'complete': 142, 'zero': 900, 'failed': 0, 'unknown': 0,
+    }
+    assert await pool.fetchval("SELECT count(*) FROM results WHERE run_id=$1 AND category='icp'", run_id) == 142
+    assert await pool.fetchval('SELECT count(*) FROM icp_company_cache') == 1042
+
+
+@pytest.mark.asyncio
+async def test_cache_restore_preserves_expiry_and_rejects_incomplete_proofs(repo):
+    run_id = await run(repo)
+    names = ['有效', '零结果', '已过期', '到期边界', '旧版本', '超额', '重复记录', '不完整', '非记录']
+    row = {'domain': 'fixture.test', 'mainId': 'fixture-main'}
+    for name in names:
+        rows = [] if name == '零结果' else [row]
+        await repo.upsert_icp_company_cache(name, rows, len(rows), miit.ICP_CACHE_VERSION, 3600)
+    await repo.pool.execute("UPDATE icp_company_cache SET expires_at=now()-interval '1 second' WHERE company_name='已过期'")
+    # now() is fixed inside a transaction, so expires_at == now() is an exact boundary.
+    async with repo.pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute("UPDATE icp_company_cache SET expires_at=now() WHERE company_name='到期边界'")
+            assert not await Repository(connection, None).get_icp_company_caches(['到期边界'], miit.ICP_CACHE_VERSION)
+    await repo.pool.execute("UPDATE icp_company_cache SET query_version='old' WHERE company_name='旧版本'")
+    await repo.pool.execute("UPDATE icp_company_cache SET saved_total=2 WHERE company_name='超额'")
+    await repo.pool.execute("UPDATE icp_company_cache SET rows=rows||rows,reported_total=2,saved_total=2 WHERE company_name='重复记录'")
+    await repo.pool.execute("UPDATE icp_company_cache SET complete=FALSE WHERE company_name='不完整'")
+    await repo.pool.execute("UPDATE icp_company_cache SET rows='[null]'::jsonb WHERE company_name='非记录'")
+    caches_before = await repo.pool.fetch('SELECT * FROM icp_company_cache ORDER BY company_name')
+    hits, misses = await miit._restore_icp_cache(repo, run_id, names)
+    assert hits == names[:2] and misses == names[2:]
+    assert await repo.pool.fetch('SELECT * FROM icp_company_cache ORDER BY company_name') == caches_before
+    assert await repo.pool.fetchval('SELECT count(*) FROM icp_company_queries WHERE run_id=$1', run_id) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state_batch_failure', [False, True])
+async def test_cache_restore_fallback_never_completes_a_failed_result_write(repo, monkeypatch, state_batch_failure):
+    run_id = await run(repo)
+    names = ['成功', '零结果', '落库失败']
+    await repo.register_icp_companies(run_id, names)
+    for name in names:
+        rows = [] if name == '零结果' else [{'domain': name+'.fixture.test'}]
+        await repo.upsert_icp_company_cache(name, rows, len(rows), miit.ICP_CACHE_VERSION, 3600)
+    save_page = miit._save_icp_page
+    async def fail_batch(*args):
+        raise RuntimeError('injected batch failure')
+    async def save_one(store, job, name, *args):
+        if name == '落库失败':
+            raise RuntimeError('injected subject failure')
+        await save_page(store, job, name, *args)
+    batches = []
+    record_cached = repo.complete_cached_icp_companies
+    async def record_batch(job, companies):
+        batches.append(companies)
+        if state_batch_failure:
+            raise RuntimeError('injected state batch failure')
+        await record_cached(job, companies)
+    monkeypatch.setattr(miit, '_save_icp_pages', fail_batch)
+    monkeypatch.setattr(miit, '_save_icp_page', save_one)
+    # An unavailable batch state write must retain the previous individual path.
+    monkeypatch.setattr(repo, 'complete_cached_icp_companies', record_batch)
+    hits, misses = await miit._restore_icp_cache(repo, run_id, names)
+    assert batches == [[('成功', 1), ('零结果', 0)]]
+    assert hits == ['成功', '零结果'] and misses == ['落库失败']
+    states = {row['company_name']: row for row in await repo.pool.fetch(
+        'SELECT * FROM icp_company_queries WHERE run_id=$1', run_id)}
+    assert states['成功']['status'] == states['零结果']['status'] == 'complete'
+    assert states['成功']['from_cache'] and states['零结果']['reported_total'] == 0
+    assert states['落库失败']['status'] == 'pending' and not states['落库失败']['from_cache']
+
+
+@pytest.mark.asyncio
+async def test_cache_replay_and_forced_retry_keep_failure_ttl_and_duplicate_semantics(repo, monkeypatch):
+    from collections import Counter
+    from proxy_helpers import proxy_config
+    calls = Counter()
+    async def config():
+        return proxy_config()
+    async def page(_client, name, _page, **kwargs):
+        calls[name] += 1
+        if name == '失败':
+            return {'rows': [], 'pages': 1, 'total': None}
+        rows = [{'domain': 'fixture.test', 'mainId': 'fixture-main'}] if name == '有备案' else []
+        return {'rows': rows, 'pages': 1, 'total': len(rows)}
+    monkeypatch.setattr(repo, 'get_runtime_config', config)
+    monkeypatch.setattr(miit, '_fetch_page', page)
+    monkeypatch.setattr(miit, 'ICP_WARMUP_ENABLED', False)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_MAX_ATTEMPTS', 2)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_ROUNDS', 1)
+    monkeypatch.setattr(miit, 'ICP_COMPANY_RETRY_BACKOFF_SECONDS', 0)
+    monkeypatch.setattr(miit.settings, 'icp_proxy_request_gap_seconds', 0)
+    monkeypatch.setattr(miit.settings, 'icp_cache_ttl_hours', 24)
+    monkeypatch.setattr(miit.settings, 'icp_zero_cache_ttl_hours', 6)
+    names = ['有备案', '无备案', '失败'] * 4
+    first = await run(repo)
+    assert await miit.collect_icp(repo, first, names)
+    assert calls == {'有备案': 1, '无备案': 1, '失败': 3}
+    cache_before = await repo.pool.fetch('SELECT * FROM icp_company_cache ORDER BY company_name')
+    assert {row['company_name'] for row in cache_before} == {'有备案', '无备案'}
+    assert {row['company_name']: (row['expires_at']-row['checked_at']).total_seconds()
+            for row in cache_before} == {'有备案': 86400, '无备案': 21600}
+    second = await run(repo)
+    assert await miit.collect_icp(repo, second, names)
+    assert calls == {'有备案': 1, '无备案': 1, '失败': 6}
+    assert await repo.pool.fetch('SELECT * FROM icp_company_cache ORDER BY company_name') == cache_before
+    await repo.finish(second, 'partial')
+    # Default retry selects zero + failed, keeps found results, and must ignore fresh caches.
+    child = await repo.create_icp_retry(second)
+    selected = (await repo.get_run(child))['icp_retry_names']
+    assert set(selected) == {'无备案', '失败'}
+    assert await miit.collect_icp(repo, child, selected, force_live=True)
+    assert calls == {'有备案': 1, '无备案': 2, '失败': 9}
+    for run_id in (first, second, child):
+        states = {row['company_name']: row for row in await repo.pool.fetch(
+            'SELECT * FROM icp_company_queries WHERE run_id=$1', run_id)}
+        assert states['失败']['status'] == 'incomplete' and states['失败']['reported_total'] is None
+        assert states['失败']['attempts'] == states['失败']['page_requests'] == 3
+        assert states['无备案']['status'] == 'complete' and states['无备案']['reported_total'] == 0
+        assert states['无备案']['from_cache'] == (run_id == second)
+    assert not await repo.pool.fetchval("SELECT count(*) FROM icp_company_cache WHERE company_name='失败'")

@@ -381,6 +381,18 @@ async def test_icp_company_cache_upsert_replaces_complete_snapshot():
 
 
 @pytest.mark.asyncio
+async def test_cached_icp_subjects_use_one_statement_and_skip_empty_batch():
+    pool = FakePool()
+    repo = Repository(pool, None)
+    run_id = uuid4()
+    await repo.complete_cached_icp_companies(run_id, [])
+    assert pool.queries == []
+    await repo.complete_cached_icp_companies(run_id, [("有备案", 2), ("无备案", 0), ("有备案", 2)])
+    assert len(pool.queries) == 1
+    assert pool.queries[0][1] == (run_id, ["有备案", "无备案"], [2, 0])
+
+
+@pytest.mark.asyncio
 async def test_cancel_run_marks_active_work_cancelled_and_releases_lease():
     pool = FakePool()
     repo = Repository(pool, None)

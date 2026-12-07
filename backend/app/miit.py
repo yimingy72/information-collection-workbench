@@ -1695,10 +1695,18 @@ async def _restore_icp_cache(
                 hits.append(name)
             except Exception:
                 misses.append(name)
-    for name, rows in pending:
-        if name in hits:
-            await _record_company(repo, run_id, name, 'complete', record_count=len(rows),
-                                  reported_total=len(rows), from_cache=True)
+    hit_names = set(hits)
+    completed = [(name, len(rows)) for name, rows in pending if name in hit_names]
+    record_cached = getattr(repo, "complete_cached_icp_companies", None)
+    if record_cached is not None:
+        try:
+            await record_cached(run_id, completed)
+            return hits, misses
+        except Exception:  # noqa: BLE001 - retain per-company isolation on batch failure
+            pass
+    for name, count in completed:
+        await _record_company(repo, run_id, name, 'complete', record_count=count,
+                              reported_total=count, from_cache=True)
     return hits, misses
 
 

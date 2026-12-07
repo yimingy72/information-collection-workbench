@@ -162,6 +162,24 @@ class Repository(ScanTelemetryRepository):
             run_id,name,status,record_count,reported_total,attempts,page_requests,reason,from_cache,
         )
 
+    async def complete_cached_icp_companies(
+        self, run_id: UUID, companies: list[tuple[str, int]],
+    ) -> None:
+        if not companies:
+            return
+        counts = dict(companies)
+        await self.pool.execute(
+            """INSERT INTO icp_company_queries
+                   (run_id,company_name,status,record_count,reported_total,from_cache)
+               SELECT $1,company_name,'complete',record_count,record_count,TRUE
+                 FROM unnest($2::text[],$3::int[]) AS t(company_name,record_count)
+               ON CONFLICT(run_id,company_name) DO UPDATE SET
+                   status='complete',record_count=EXCLUDED.record_count,
+                   reported_total=EXCLUDED.reported_total,reason='',from_cache=TRUE,
+                   updated_at=clock_timestamp()""",
+            run_id, list(counts), list(counts.values()),
+        )
+
     async def icp_companies(self, run_id: UUID, view: str, limit: int, offset: int) -> dict:
         names = await self.entity_names_for_run(run_id)
         await self.pool.execute(
