@@ -103,6 +103,17 @@ def test_successful_zero_results_have_positive_completion_evidence():
     assert empty["discovery"].status == empty["investment"].status == "unknown"
 
 
+def test_explicit_aborted_producer_evidence_wins_over_a_stale_success_label():
+    row = run(status="succeeded")
+    work = [dict(stage="discovery", discovered=1, completed=1, succeeded=1),
+            dict(stage="investment", discovered=1, completed=1, zero=1),
+            dict(stage="_producer", failed=1)]
+    progress = build_progress(row, "collection", work, dict(total=1, zero=1), POOL)
+    result = {stage.id: stage.status for stage in progress.stages}
+    assert result == dict(discovery="complete", investment="incomplete", icp="incomplete", persist="unknown")
+    assert not progress.producer_sealed and not progress.completeness.complete
+
+
 @pytest.mark.parametrize("fields, investment_status", [(["invest"], "pending"), (["partner"], "skipped")])
 def test_collection_fields_do_not_disable_icp(fields, investment_status):
     row = {**run(), "fields": fields}

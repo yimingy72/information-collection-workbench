@@ -33,8 +33,9 @@ def build_progress(run, kind, work, counts, pool, now=None):
     observed = {row["stage"]: row for row in work}
     unrecorded_history = not work and (run.get("progress", 0) > 0 or counts.get("persisted", 0) > 0)
     retry = kind == "collection" and bool(run.get("icp_retry_of"))
+    producer = observed.get("_producer", {})
     sealed = (terminal if kind == "subdomain" else
-              retry or run["status"] == "succeeded" or bool(observed.get("_producer", {}).get("succeeded")))
+              retry or bool(producer.get("succeeded")) or run["status"] == "succeeded" and not producer)
     stages = []
     details = []
 
@@ -153,7 +154,7 @@ def build_progress(run, kind, work, counts, pool, now=None):
             stage("http", dict(discovered=persisted, completed=counts.get("http_completed", 0),
                                succeeded=counts.get("http_succeeded", 0)),
                   total=persisted if http_known else None, known=http_known, done=terminal and (persisted > 0 or known))
-    persist_done = terminal and (persisted > 0 or run["status"] == "succeeded")
+    persist_done = terminal and (persisted > 0 or run["status"] == "succeeded" and sealed)
     stage("persist", dict(discovered=persisted, completed=persisted, succeeded=persisted),
           total=persisted if persist_done else None, known=persist_done, done=persist_done)
     pending = sum(item.queued + item.inflight for item in stages)
