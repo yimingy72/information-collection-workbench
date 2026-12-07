@@ -158,13 +158,19 @@ class HunterProxyPoolService:
         probe_inline: bool = True,
         background_probe: bool = True,
         seen_endpoints: set[str] | None = None,
+        daily_limit: int | None = None,
+        usage: dict | None = None,
+        refresh_seconds: int | None = None,
+        run_id=None, token=None,
     ) -> dict[str, Any]:
         settings = await self.settings()
+        usage = usage if usage is not None else {"reserved_points": 0, "confirmed_points": 0, "unknown_charge_requests": 0}
         key = str(settings.get("hunter_key") or "").strip()
         if not key:
             raise HunterProxyPoolBlocked("未配置 Hunter API Key，请先在代理池设置中填写")
         query_id = query["id"]
-        claimed = await self.repo.claim_hunter_proxy_query(query_id)
+        claimed = await self.repo.claim_hunter_proxy_query(query_id, **(
+            {"refresh_seconds": refresh_seconds} if refresh_seconds is not None else {}))
         if claimed is None:
             raise HunterProxyPoolError("该 Hunter 语法正在拉取，请稍后再试")
         current = _as_dict(claimed)
@@ -177,6 +183,7 @@ class HunterProxyPoolService:
         quota_detail = ""
         probe_stats = dict.fromkeys(("stage1_done", "stage1_ok", "stage2_done", "tls_ok", "global_ok", "cn_ok", "rejected"), 0)
         rejected_endpoints = []
+        protocols, failure_reasons = {}, {}
         async def observed(probe):
             probe_stats["stage1_done"] += 1
             probe_stats["stage1_ok"] += probe.stage1_ok
@@ -184,6 +191,13 @@ class HunterProxyPoolService:
             probe_stats["tls_ok"] += probe.tls_ok
             probe_stats["global_ok"] += probe.global_ok
             probe_stats["cn_ok"] += probe.global_ok and probe.region == "cn"
+            protocol = protocols.setdefault(probe.candidate.scheme, {"tested": 0, "handshake": 0, "tls": 0, "verified": 0,
+                                                                   "icp_verified": 0, "icp_latency_total_ms": 0})
+            for name, value in (("tested", 1), ("handshake", probe.stage1_ok), ("tls", probe.tls_ok), ("verified", probe.global_ok),
+                                ("icp_verified", bool(probe.capabilities.get("icp_ok"))), ("icp_latency_total_ms", probe.icp_latency_ms or 0)):
+                protocol[name] += value
+            if probe.error:
+                failure_reasons[probe.error] = failure_reasons.get(probe.error, 0) + 1
             if not probe.global_ok:
                 probe_stats["rejected"] += 1
                 rejected_endpoints.append(probe.candidate.endpoint_key)
@@ -201,9 +215,11 @@ class HunterProxyPoolService:
                     await self.repo.hunter_budget_observe(scope, available, checkpoint=checkpoint)
                 for page in range(1, pages + 1):
                     await acquire_hunter_slot(self.repo, scope)
-                    budget_day = await self.repo.reserve_hunter_budget(scope, page_size)
+                    budget_day = await self.repo.reserve_hunter_budget(scope, page_size, **(
+                        {"daily_limit": daily_limit} if daily_limit is not None else {}))
                     if not budget_day:
                         raise HunterQuotaError("Hunter 当日共享采集预算不足，已停止采集")
+                    usage["reserved_points"] += page_size
                     consumed_points = None
                     try:
                         payload = await hunter_search(
@@ -215,6 +231,8 @@ class HunterProxyPoolService:
                         raise
                     finally:
                         await self.repo.settle_hunter_budget(scope, page_size, budget_day=budget_day, consumed_points=consumed_points)
+                        usage["confirmed_points"] += consumed_points or 0
+                        usage["unknown_charge_requests"] += consumed_points is None
                     if page == 1:
                         total = int(payload.get("total") or 0)
                         if total > HUNTER_MAX_TOTAL:
@@ -231,7 +249,8 @@ class HunterProxyPoolService:
             proxies = hunter_proxies(records)
             from app.proxy_sources.service import ProxySourceService
             nodes = await ProxySourceService(self.repo).ingest_candidates(
-                [p for p in proxies if seen_endpoints is None or p["url"] not in seen_endpoints], "hunter", syntax, on_result=observed)
+                [p for p in proxies if seen_endpoints is None or p["url"] not in seen_endpoints], "hunter", syntax,
+                on_result=observed, run_id=run_id, token=token)
         except asyncio.CancelledError:
             await self.repo.release_hunter_proxy_query(
                 query_id, hit_count=0, total=0, error="拉取被中断"
@@ -250,7 +269,8 @@ class HunterProxyPoolService:
             proxies = hunter_proxies(records)
             from app.proxy_sources.service import ProxySourceService
             nodes = await ProxySourceService(self.repo).ingest_candidates(
-                [p for p in proxies if seen_endpoints is None or p["url"] not in seen_endpoints], "hunter", syntax, on_result=observed)
+                [p for p in proxies if seen_endpoints is None or p["url"] not in seen_endpoints], "hunter", syntax,
+                on_result=observed, run_id=run_id, token=token)
         except Exception as exc:
             detail = _safe_error(exc)
             await self.repo.release_hunter_proxy_query(
@@ -289,11 +309,13 @@ class HunterProxyPoolService:
             "pending_nodes": pending,
             "candidates": proxies,
             "probe_stats": probe_stats,
+            "protocols": protocols, "failure_reasons": failure_reasons,
             "rejected": probe_stats["rejected"],
             "rejected_endpoints": rejected_endpoints,
             "limited": bool(quota_detail),
             "error": quota_detail,
             "probed": None,
+            **usage,
         }
         if probe_inline and pending:
             result["probed"] = await self.probe_nodes(pending, failure_threshold=threshold)
@@ -422,15 +444,36 @@ class HunterProxyPoolService:
         return {"items": list(items), "ok": ok, "failed": failed,
                 "skipped": skipped, "limited": stop.is_set(), "message": message}
 
-    async def fetch_enabled_queries(self, *, probe_inline: bool = True) -> dict[str, Any]:
+    async def fetch_enabled_queries(self, *, probe_inline: bool = True, source_refresh: bool = False,
+                                    run_id=None, token=None) -> dict[str, Any]:
         settings = await self.settings()
         key = str(settings.get("hunter_key") or "").strip()
         if not key:
             raise HunterProxyPoolBlocked("未配置 Hunter API Key，请先在代理池设置中填写")
         queries = [dict(row) for row in await self.repo.list_hunter_proxy_queries()]
         enabled = [query for query in queries if query.get("enabled")]
+        skipped = []
+        daily_limit = None
+        if source_refresh:
+            from app.settings import settings as app_settings
+            daily_limit = app_settings.hunter_source_daily_max_points
+            sources = await self.repo.list_proxy_sources()
+            source = next((dict(row) for row in sources if row["id"] == "hunter"), {})
+            reason = ("source_disabled" if not source.get("enabled") else
+                      "automatic_budget_disabled" if not daily_limit else "")
+            if reason:
+                return {"queries": 0, "records": 0, "nodes": 0, "errors": [], "skipped_reasons": [reason]}
+            now = datetime.now(timezone.utc)
+            due = []
+            for query in enabled:
+                if query.get("last_run_at") and (now-query["last_run_at"]).total_seconds() < source["refresh_seconds"]:
+                    skipped.append("query_not_due")
+                else:
+                    due.append(query)
+            enabled = due
         if not enabled:
-            return {"queries": 0, "records": 0, "nodes": 0, "errors": []}
+            return {"queries": 0, "records": 0, "nodes": 0, "errors": [],
+                    "skipped_reasons": skipped or ["no_enabled_queries"]}
         errors: list[str] = []
         records = 0
         pending_nodes: list[dict[str, Any]] = []
@@ -441,23 +484,38 @@ class HunterProxyPoolService:
         probe_stats: dict[str, int] = {}
         rejected_endpoints = []
         quota_hit = False
+        usage = {"reserved_points": 0, "confirmed_points": 0, "unknown_charge_requests": 0}
+        protocols, failure_reasons = {}, {}
         for query in enabled:
             try:
                 result = await self.fetch_query(
-                    query, probe_inline=False, background_probe=False, seen_endpoints=seen
+                    query, probe_inline=False, background_probe=False, seen_endpoints=seen,
+                    daily_limit=daily_limit, usage=usage,
+                    refresh_seconds=source["refresh_seconds"] if source_refresh else None,
+                    run_id=run_id, token=token
                 )
             except HunterProxyPoolQuotaError as exc:
                 errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
                 quota_hit = True
                 break
-            except (HunterProxyPoolBlocked, HunterProxyPoolRateLimited):
+            except (HunterProxyPoolBlocked, HunterProxyPoolRateLimited) as exc:
                 # Missing prerequisites or a throttled key stop this batch;
                 # never continue with another query during the same call.
+                if source_refresh:
+                    errors.append(str(exc))
+                    skipped.append("blocked_or_rate_limited")
+                    break
                 raise
             except HunterProxyPoolError as exc:
                 errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
                 continue
             records += int(result.get("records") or 0)
+            for scheme, counts in result.get("protocols", {}).items():
+                dest = protocols.setdefault(scheme, {})
+                for name, value in counts.items():
+                    dest[name] = dest.get(name, 0) + value
+            for reason, count in result.get("failure_reasons", {}).items():
+                failure_reasons[reason] = failure_reasons.get(reason, 0) + count
             pending_nodes.extend(result.get("pending_nodes") or [])
             all_nodes.extend(result.get("nodes") or [])
             candidates.update({p["url"]: p for p in result.get("candidates", [])})
@@ -475,14 +533,15 @@ class HunterProxyPoolService:
             probed = await self.probe_nodes(pending_nodes)
             if probed.get("limited"):
                 errors.append(str(probed.get("message") or "共享冷却中"))
-        if quota_hit and not records:
+        if quota_hit and not records and not source_refresh:
             raise HunterProxyPoolQuotaError("；".join(errors))
         return {"queries": len(enabled), "records": records,
                 **probe_stats, "rejected_endpoints": rejected_endpoints,
                 "nodes": len(seen), "added": added, "duplicate": duplicate,
                 "cooldown_skipped": cooldown_skipped, "pending_nodes": pending_nodes,
                 "all_nodes": all_nodes, "candidates": list(candidates.values()), "errors": errors,
-                "limited": quota_hit}
+                "limited": quota_hit, "skipped_reasons": skipped, **usage,
+                "protocols": protocols, "failure_reasons": failure_reasons}
 
     async def fetch_due(self) -> dict[str, Any]:
         settings = await self.settings()
@@ -493,7 +552,7 @@ class HunterProxyPoolService:
             if (now - last).total_seconds() < interval:
                 return {"skipped": True, "message": "未到拉取间隔"}
         try:
-            result = await self.fetch_enabled_queries(probe_inline=True)
+            result = await self.fetch_enabled_queries(probe_inline=True, source_refresh=True)
         except HunterProxyPoolBlocked as exc:
             await self.repo.set_proxy_pool_error(str(exc))
             return {"skipped": False, "error": str(exc), "blocked": True}

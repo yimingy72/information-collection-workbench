@@ -1,4 +1,5 @@
 import importlib.util
+import asyncio
 import ast
 import json
 import logging
@@ -62,6 +63,25 @@ def request():
             if ip is None:
                 pool.global_delay = delay
     return SimpleNamespace(app={"icp_budget_pool": pool, "icp_limiter": Limiter()}), events
+
+
+@pytest.mark.asyncio
+async def test_budget_timing_distinguishes_wait_and_cancelled_operation(adapter, monkeypatch, caplog):
+    req, events = request()
+    ticks = iter([10.0, 13.0, 18.0])
+    monkeypatch.setattr(adapter, "time", SimpleNamespace(monotonic=lambda: next(ticks), time=lambda: 100.0))
+    caplog.set_level(logging.INFO)
+    async def operation():
+        raise asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await adapter.execute_with_budget(req, "http://first.test:8080", "secret-session", operation)
+    timing = json.loads(next(record.message.split("=", 1)[1] for record in caplog.records
+                             if record.message.startswith("icp_budget_timing=")))
+    assert timing["budget_wait_seconds"] == 3
+    assert timing["operation_and_release_seconds"] == 5
+    assert timing["operation_entered"] is True and timing["outcome"] == "CancelledError"
+    assert events == [("claim", FIRST_SCOPE), ("release", FIRST_SCOPE)]
+    assert "secret-session" not in caplog.text and "first.test" not in caplog.text
 
 
 @pytest.mark.asyncio

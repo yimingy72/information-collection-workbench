@@ -2053,14 +2053,17 @@ class Repository(ScanTelemetryRepository):
         )
         return int(str(result).split()[-1])
 
-    async def claim_hunter_proxy_query(self, query_id: UUID) -> asyncpg.Record | None:
+    async def claim_hunter_proxy_query(self, query_id: UUID, *, refresh_seconds: int | None = None) -> asyncpg.Record | None:
         return await self.pool.fetchrow(
             """UPDATE hunter_proxy_queries
                   SET running_at=now(), updated_at=now()
                 WHERE id=$1
                   AND (running_at IS NULL OR running_at < now() - interval '15 minutes')
+                  AND ($2::int IS NULL OR (enabled AND (last_run_at IS NULL OR
+                    last_run_at<=now()-$2*interval '1 second') AND EXISTS
+                    (SELECT 1 FROM proxy_sources WHERE id='hunter' AND enabled)))
                 RETURNING *""",
-            query_id,
+            query_id, refresh_seconds,
         )
 
     async def release_hunter_proxy_query(
@@ -2219,6 +2222,10 @@ class Repository(ScanTelemetryRepository):
                                  refresh_seconds: int | None) -> asyncpg.Record | None:
         return await self.pool.fetchrow(
             """UPDATE proxy_sources SET enabled=COALESCE($2,enabled),
+                   next_due_at=CASE WHEN $3::int IS NOT NULL THEN
+                     GREATEST(now(),COALESCE(last_run_at,now()) +
+                       GREATEST($3,COALESCE((stats->>'retry_seconds')::int,0))*interval '1 second')
+                     ELSE next_due_at END,
                    refresh_seconds=COALESCE($3,refresh_seconds)
                  WHERE id=$1 RETURNING *""", source_id, enabled, refresh_seconds)
 
@@ -2422,12 +2429,14 @@ class Repository(ScanTelemetryRepository):
             """SELECT remaining FROM hunter_daily_budgets
                WHERE scope=$1 AND budget_day=$2""", scope, day)
 
-    async def reserve_hunter_budget(self, scope: str, points: int) -> date | None:
+    async def reserve_hunter_budget(self, scope: str, points: int, *, daily_limit: int | None = None) -> date | None:
+        from app.settings import settings
         day = await self._hunter_budget_day()
         return await self.pool.fetchval(
             """UPDATE hunter_daily_budgets SET remaining=remaining-$2,reserved=reserved+$2,spent=spent+$2,in_flight=in_flight+$2
-               WHERE scope=$1 AND budget_day=$3 AND remaining>=$2
-               RETURNING budget_day""", scope, points, day)
+               WHERE scope=$1 AND budget_day=$3 AND remaining>=$2 AND spent+$2<=$4
+               RETURNING budget_day""", scope, points, day,
+            min(settings.hunter_daily_max_points, daily_limit) if daily_limit is not None else settings.hunter_daily_max_points)
 
     async def settle_hunter_budget(self, scope: str, points: int,
                                   *, budget_day: date, consumed_points: int | None = None) -> None:

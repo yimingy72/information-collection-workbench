@@ -1,5 +1,6 @@
 """Refunds cannot recreate credits rejected by a newer balance snapshot."""
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -191,4 +192,4 @@ async def test_upgrade_preserves_old_ledger_and_bounds_a_pending_legacy_refund(p
     await pg_repo.hunter_budget_observe(scope, 3, checkpoint=checkpoint)
     assert await pg_repo.hunter_budget_remaining(scope) == 3  # Fresh evidence can restore the real balance.
     await pg_repo.migrate()
-    assert await pool.fetchval("SELECT count(*) FROM schema_migrations") == 54
+    assert await pool.fetchval("SELECT count(*) FROM schema_migrations") == len(list((Path(__file__).parents[1] / "migrations").glob("*.sql")))

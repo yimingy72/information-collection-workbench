@@ -134,6 +134,20 @@ async def refresh_all():
     return await enqueue()
 
 
+@router.post("/proxy-sources/refresh-configured")
+async def refresh_configured(request: Request):
+    # Reuse the protected UDS management channel; client input cannot select
+    # endpoints, credentials, queries, or override a source's enable switch.
+    if not is_inventory_admin(request):
+        return failure(403, "ADMIN_CHANNEL_REQUIRED", "仅允许受保护的本地管理通道刷新已配置来源")
+    async for chunk in request.stream():
+        if chunk:
+            return failure(422, "INVALID_TRIGGER", "刷新已配置来源不接受请求参数")
+    if request.query_params:
+        return failure(422, "INVALID_TRIGGER", "刷新已配置来源不接受请求参数")
+    return await enqueue()
+
+
 @router.post("/proxy-sources/{source_id}/refresh")
 async def refresh_source(source_id: str):
     return await enqueue([source_id])

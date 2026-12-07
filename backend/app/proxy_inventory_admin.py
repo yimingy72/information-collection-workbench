@@ -39,10 +39,11 @@ def management_socket(path: Path) -> socket.socket:
         raise
 
 
-def main():
+def main(*, require_inventory: bool = True):
     # Refuse disabled/mutable/untrusted config before importing the DB app or
     # starting its lifespan. No TCP listener or administrative bearer secret.
-    load_inventory()
+    if require_inventory:
+        load_inventory()
     path = Path(settings.proxy_inventory_admin_socket)
     sock = management_socket(path)
     identity = path.lstat().st_ino

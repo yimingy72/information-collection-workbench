@@ -58,7 +58,11 @@
 
 `proxy_sources` 只保留 MaximilianFeix 高产聚合渠道与 Hunter。源任务仍使用 SKIP LOCKED、120 秒租约、25 秒心跳与 token fencing。端点并集独立统计新增、已存在、墓碑跳过与测活拒绝，拒绝候选不伪报新增；历史记录保留 30 天。
 
-来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要避免未变清单重复解析。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
+配置来源命令复用 inventory 的内核 UDS 身份门禁，创建同一个 `proxy_source_runs` 队列，免费源优先执行；不读取 inventory 文件。Hunter 适配器复用 `ingest_candidates` 与运行 fencing，查询 claim 原子检查启用与到期，减少两个入口重复付费。`HUNTER_SOURCE_DAILY_MAX_POINTS=0` 默认禁止来源自动收费；非零时在共享账本原子预留处同时比较全部 `spent + page_size`，不创建额外额度、不清历史账本。运行摘要区分 `reserved_points`、`confirmed_points`、`unknown_charge_requests`，协议阶段与安全错误类别位于 `per_source`。
+
+`proxy_sources.http_cache` 保存最多 4 MiB 的目录正文及 ETag / Last-Modified / SHA256；旧的仅验证器缓存先无条件拉取一次。304 或相同内容重新提供候选，已有健康节点复用，冷却未到期跳过，过期候选再验证。来源失败退避按间隔倍增、上限一天，Retry-After 更长时优先；修改间隔保留退避且重新计算 `next_due_at`，不改 enabled。迁移 055 按精确旧语句和标签替换为三个互斥 HTTP 端口分片，继承开关与分页，已有分片冲突不覆盖；自定义记录与预算不修改。
+
+来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要复用未变清单正文，健康状态和墓碑避免重复探测。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
 
 两级探测使用容量 2000 的有界队列、250 / 30 worker，单 IP 同时最多 2 个。S1 在 2 秒内校验真实代理协议；S2 验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。CN HTTP / HTTPS CONNECT 与 SOCKS5 自动再验证 ICP / 天眼查能力，SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查检测复用 `AnonymousTianyancha` 客户端头、`search_payload` 和 `parse_search_response`，以固定无实体匹配关键词、pageSize=1、5 秒超时发一次原 V4 POST，绕开业务重试 / 切换循环。合法空 companyList 可证明搜索契约可用，缺失该列表或仅有 token 不可通过；419 / bannedLocation 不准入。
 
@@ -72,7 +76,7 @@ Hunter helper 统一 URL-safe base64、is_web=3 和无时间范围请求，但�
 
 迁移 054 增加 `balance_debt`，保存有效余额减去检查点关联的保守占用后低于零的差额。旧实现只把结果截为零，退款会凭空补回已被快照否定的余额；现在结算先在 `remaining-balance_debt` 上扣实际与预留的差额，再截为非负可用余额并受剩余日限约束。快照、预留和结算仍是原子 SQL；新快照重新计算差额，允许正常充值校准，但不清未知消费或日限。升级对旧零余额且仍有在途的行保守预置差额，等待新有效快照恢复精确值，不修改历史消费。
 
-Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算操作符）。`HunterError` 携带业务码、已知消费数和退避时间；展示保留脱敏 message。代理池与子域名两入口的 HTTP / 业务 429 均写 `hunter:<SHA256(key)>` 的共享冷却，取 60 秒、Retry-After 与响应明确等待的较大值并结束当前调用；子域名保留来源冷却和 RATE_LIMITED 分类。正常业务的天眼查搜索使用原 V4 POST，405 抛不可重试的 `TianyanchaRequestError`，不触发重试、连接轮换或出口冷却；能力检测共用该契约并采用单次发送。默认 Hunter 查询不变。
+Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算操作符）。`HunterError` 携带业务码、已知消费数和退避时间；展示保留脱敏 message。代理池与子域名两入口的 HTTP / 业务 429 均写 `hunter:<SHA256(key)>` 的共享冷却，取 60 秒、Retry-After 与响应明确等待的较大值并结束当前调用；子域名保留来源冷却和 RATE_LIMITED 分类。正常业务的天眼查搜索使用原 V4 POST，405 抛不可重试的 `TianyanchaRequestError`，不触发重试、连接轮换或出口冷却；能力检测共用该契约并采用单次发送。默认 HTTP 常用口查询由迁移 055 按精确匹配拆成互斥分片。
 
 ## 企业与 ICP 数据流
 
@@ -186,3 +190,5 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 ### 天眼查运行期代理快照
 
 `Repository.get_proxy_runtime_config()` 复用原手动及持久池查询；`get_runtime_config()` 委托该接口并保留其它配置读取。worker 与同步查询把精简加载器传给 provider，刷新锁合并并发读取，成功或失败快照最多缓存一秒；能力写入不一定改变 updated_at，因此直接重算资格，保留原检测 CAS。刷新与投资预算选路共用分配锁；移除客户端进入退休队列，最后一个使用者负责关闭。共享额度和拒绝冷却独立于客户端生命周期。企业 frontier 与分页窗口滚动读取容量，缩容只停止补位，取消时回收全部子任务。没有新增迁移。
+
+ICP 消费器在输入、缓存恢复、主体队列、车道、路由、适配器请求和完整结果持久化边界记录单调时钟 span；YMICP 在共享页面预算进入 operation 的边界记录等待及 operation/释放耗时。不增加表或 SQL，不改变调度和租约释放路径。

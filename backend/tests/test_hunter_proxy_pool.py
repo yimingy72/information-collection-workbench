@@ -500,7 +500,7 @@ async def test_hunter_failed_probe_is_rejected_not_a_cooldown_skip_or_a_dead_poo
         yield object()
     async def search(*args, **kwargs):
         return {"total": 1, "arr": [{"ip": "1.1.1.1", "port": 1080, "protocol": "socks5"}]}
-    async def ingest(self, values, source_id, query_id="", *, on_result):
+    async def ingest(self, values, source_id, query_id="", *, on_result, run_id=None, token=None):
         await on_result(ProbeResult(Candidate("socks5", "1.1.1.1", 1080)))
         return []
     monkeypatch.setattr(service, "_hunter_client", client)

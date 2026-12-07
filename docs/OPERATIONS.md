@@ -361,9 +361,25 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 ### 精选来源与两级检测（迁移 049）
 
+Item73 配置来源补池（迁移 055）：先按原流程以 `Dockerfile.local` 重建 api / worker，应用迁移；保留数据库、Key、冷却和所有既有启停。迁移仅替换语法与标签都匹配旧默认 HTTP 常用口的记录，三个分片端口分别为 3128/8080/8081、8000/8888/80、443，全部至多 5 个 OR；继承分页和开关，自定义和已有分片不改。已知上游 40201 证据只确认 OR 上限，不能将本地校验当成新语句已线上验证。
+
+没有 inventory 文件时，可显式启动 `docker compose -p asset-workbench exec -d api python -m app.proxy_sources_admin`，它复用既有 UDS 的 0700 目录 / 0600 socket / Host / Origin 门禁。已有管理 socket 正常运行则复用，不重复启动或删除活跃 socket。持久部署应由同一服务管理器监管该进程。然后一行执行：
+
+```sh
+docker compose -p asset-workbench exec -T api python -m app.proxy_sources_cli
+```
+
+CLI 不接收来源 URL、节点、Key 或启停覆盖；只触发已配置且启用来源，免费先行，等待最多 600 秒并输出最终 run 摘要。可用 `--timeout 1200` 或 `--socket /absolute/path/admin.sock`。超时只报告 run_id，不取消任务也不重复提交。`added` 新增、`duplicate` 复用、`rejected` 候选淘汰、`retired` 本次结束时清理 dead 行、`cooldown_skipped` 墓碑跳过；每源 `protocols` 给 HTTP/SOCKS 各阶段与 `icp_verified`、`icp_latency_total_ms`（成功均值为总和除成功数），`failure_reasons` 仅安全类别，不含上游正文和凭证。`reserved_points` 是本次累计预留，`confirmed_points` 是明确实际消费，`unknown_charge_requests>0` 时实际总消费未知，不能写成零。
+
+正常免费刷新建议 1800 秒：通过既有 `PATCH /api/v1/proxy-sources/maximilianfeix` 只提交 `{"refresh_seconds":1800}`，保留原关闭状态；仅明确要求启用时另提交 `{"enabled":true}`。间隔支持 300–604800 秒，改动立即重算 next_due_at，保留失败退避；显式刷新也受至少 300 秒及已有 Retry-After / 失败退避限制。失败按间隔倍增至一天，上游更长 Retry-After 优先。304 复用正文不会反复探测健康节点，墓碑仍按 15 分钟 / 1 / 6 / 24 小时恢复，独立成功节点复检为 30 分钟。不要通过清缓存 / 墓碑、重复手动触发或增加出口绕过冷却。
+
+自动 Hunter 必须显式配置 `HUNTER_SOURCE_DAILY_MAX_POINTS`（默认 0，建议初期 20，上限 100），API / worker 配置一致，并逐项确认 hunter 来源、所需查询启用及单页大小。共享账本仍受 `HUNTER_DAILY_MAX_POINTS` 和余额约束；此上限比较当天全部保守占用，不是额外 20 点，历史占用已超过 20 时当天自动采集会停止。不要重置预算，也不要迁移时开启所有付费查询。
+
+首次上线小样：先运行免费源并读结果，再读已有 Hunter 余额与当前 UTC 日共享账本（不打印 Key），确认没有未知在途、余额明确且允许的最坏预留不超过剩余小样额度。只选 `HTTP CONNECT 精准 常用口 1/3`，确认 page_size=10、pages=1，单次通过正式服务执行；实际 / 未知消费按保守上限计，总上限 20 权益，效果差即停，不循环扩页。若当天既有占用已超过自动低预算，保持自动关闭，由协调者用正式 `fetch_query(query, daily_limit=当日现有spent+本次最多10点, background_probe=False)` 执行一次已授权人工小样（仍受共享总日限、余额、发送槽）；不临时改线上代码。未知余额 / 在途或预算不足则停止收费请求。只有上游余额差或明确消费字段是实际收费证据；记录 raw→候选→握手→TLS→通用→ICP 成功与 ICP 延迟。HTTP 失败或 ICP=0 就停止，不能把本地夹具产出当线上新增，不触发完整企业任务。
+
 `GET /api/v1/proxy-sources` 查看高产公开聚合与 Hunter 两个固定渠道的配置、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。超时 ProxyScrape 与低效备用渠道已移除，历史任务保留。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
 
-`POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时跳过解析；独立到期复检仍会进行。
+`POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时复用缓存正文中的候选，按健康 / 冷却状态去重和重新验证；独立到期复检仍会进行。
 
 测通公开节点自动准入，无须人工二次批准。可用 `GET /api/v1/proxy-pool?capability=global_ok&protocol=socks4&region=overseas&limit=50&offset=0` 按服务器分页检查；`PATCH /api/v1/proxy-pool/{id}` 仅用于操作人额外变更准入。`sources[]` 包含全部来源，`counts` 是兼容的全池统计，`filtered_counts` 是当前筛选口径。SOCKS4 不支持 ICP / YMICP，不应添加到手动 ICP 引导区；准入 API 也不会增加业务能力。
 
@@ -646,3 +662,16 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 ### 企业任务只使用启动时入口
 
 检查任务开始后是否有正常 tyc_ok 恢复及相应入口预算增长；节点总数不能证明实际参与。运行期资格按需最多每秒刷新一次，预算等待也会重新检查；数据库读取失败应暴露错误，不以旧资格继续派发。禁用撤销生效有最多一秒缓存延迟，在途请求仍安全收尾。不要通过清预算、重启或批测全部入口来修复吞吐。回归使用 `backend/tests/test_runtime_tyc_routes.py` 与隔离 PostgreSQL；本地同图谱调度对照为 `PYTHONPATH=backend:backend/tests python backend/tests/benchmark_runtime_routes.py`，不代表线上倍数。部署仍按 Dockerfile.local 重建 api/worker，由发布方统一安排，并复测多个健康入口实际参与和总耗时。
+# ICP 耗时归因（Item 74）
+
+统一实测时保留 worker 与 YMICP 的逐条结构化日志及时间戳，不只保留汇总计数：
+
+- `icp_phase`：`run_id`、`company`（主体阶段）、`phase`、`started_at`（Unix 秒）、`elapsed_seconds`（单调时钟）、`outcome`（正常返回或异常类）。阶段包括 input_wait、register、cache_restore、lane_wait、route_wait、adapter_request、persist_complete、company_attempt、cooldown_wait、retry_backoff。company_attempt 包含子阶段，不能相加；其 ok 仅表示正常返回，业务结果仍以主体终态为准。
+- `icp_input_batch`：批量输入数、命中数、实时数、现有 pending、force_live。`input_wait` 表示消费者等待输入，只有同期无积压/在途时才支持上游饥饿判断，且不包含上游入队前的计算时间。
+- `icp_queue_take`：主体每次入队到取出秒数、队列大小、是否第二轮。重入队会重置计时，等待车道和冷却另记；首轮/二轮重试边界结合既有 `icp_company_retry_round` 日志。
+- `adapter_request` 包含本地 HTTP、适配器预算等待、认证与业务请求，记录失败和取消，路由仅记录本轮索引/代数。YMICP `icp_budget_timing` 进一步区分调用 limiter 后到 operation 入口的 budget_wait_seconds，以及 operation_and_release_seconds（配置复核、认证、业务、本地处理、释放）。operation_entered=false 表示预算期间已失败/取消；初次配置查验在此计时外。
+- 既有 `icp_page_fetch` / `icp_page_result` 保留 cold/warm、auth_reason、timings_ms（auth/query）；认证和 query 内仍包含物理 HTTP 的共享预算等待，不能称为纯网络耗时。失败可能没有认证子阶段诊断；不要将缺失值补零。跨服务通过主体、页号与日志时间关联；并发任务同主体时不能唯一关联，需保留单任务采样条件。
+
+并发 span 总和不是墙钟；进度中的 inflight 是运行主体数，不等于有效页面租约数。稀疏租约采样峰值不是实际峰值。持久化 span 当前只单列完整结果路径，部分结果/失败状态写入包含于主体 span。未增加数据库计数、改变 24/6 小时缓存 TTL 或认证/限流合同。日志不新增代理凭据、Cookie 或认证 token。
+
+此变更含 YMICP 预算包装日志，后续授权部署需同时重建 worker/API（Dockerfile.local）和 YMICP 镜像；只更新 worker 会缺少预算分解。本地无 Docker 的验证环境可用隔离 PostgreSQL 与 MockTransport，不代表验证了真实镜像和网络吞吐。

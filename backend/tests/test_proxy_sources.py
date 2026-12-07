@@ -64,16 +64,17 @@ async def test_list_stream_parsing_and_conditional_cache():
         batch = await source.fetch(client, {})
         assert batch.raw == 3 and len(batch.candidates) == 1
         unchanged = await source.fetch(client, {"http_cache": batch.cache})
-        assert unchanged.not_modified and unchanged.candidates == []
+        assert unchanged.not_modified and unchanged.candidates == batch.candidates
 
 
 @pytest.mark.asyncio
-async def test_unchanged_hash_skips_parse_even_without_etag():
+async def test_unchanged_hash_reuses_candidates_even_without_etag():
     source = ListSource("test", "test", (("https://lists.test/all", "http"),))
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, text="1.1.1.1:80"))) as client:
         batch = await source.fetch(client, {})
         repeated = await source.fetch(client, {"http_cache": batch.cache})
         assert repeated.not_modified
+        assert repeated.candidates == batch.candidates
 
 
 @pytest.mark.asyncio

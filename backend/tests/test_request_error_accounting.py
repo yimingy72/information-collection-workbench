@@ -1,5 +1,6 @@
 """Independent request/error/accounting regressions: local samples and PostgreSQL only."""
 import json
+from pathlib import Path
 from contextlib import asynccontextmanager
 
 import httpx
@@ -176,4 +177,4 @@ async def test_migration_does_not_relabel_historical_reservations_as_real_charge
     assert all(after[key] == value for key, value in before.items())
     assert after["confirmed_spent"] == after["settlement_adjustment"] == 0
     await pg_repo.migrate()
-    assert await pool.fetchval("SELECT count(*) FROM schema_migrations") == 54
+    assert await pool.fetchval("SELECT count(*) FROM schema_migrations") == len(list((Path(__file__).parents[1] / "migrations").glob("*.sql")))
