@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1255,8 +1256,14 @@ async def test_manual_proxy(proxy_id: UUID) -> ManualProxyTestResponse:
     )
     if saved is None:
         raise HTTPException(409, "检测期间代理配置已变更，请重新检测")
-    from app.proxy_sources.prober import verify_tianyancha
-    tyc_ok = await verify_tianyancha(proxy)
+    from app.proxy_sources.prober import TianyanchaCapabilityError, verify_tianyancha
+    try:
+        tyc_ok = await verify_tianyancha(proxy)
+    except TianyanchaCapabilityError as exc:
+        await store.set_manual_proxy_tyc_result(
+            proxy_id, exc.available, saved["updated_at"], error=str(exc))
+        headers = {"Retry-After": str(math.ceil(exc.retry_after))} if exc.retry_after is not None else None
+        raise HTTPException(429 if exc.http_status == 429 else 502, str(exc), headers=headers) from exc
     await store.set_manual_proxy_tyc_result(proxy_id, tyc_ok, saved["updated_at"])
     return ManualProxyTestResponse(
         proxy_id=proxy_id, latency_ms=elapsed, target=ICP_PROBE_URL,

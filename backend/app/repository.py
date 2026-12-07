@@ -1611,9 +1611,22 @@ class Repository(ScanTelemetryRepository):
         await self.pool.execute(
             "UPDATE manual_proxy_nodes SET region_hint=$2,updated_at=now() WHERE id=$1", proxy_id, region_hint)
 
-    async def set_manual_proxy_tyc_result(self, proxy_id, success, revision) -> None:
+    async def set_manual_proxy_tyc_result(self, proxy_id, success: bool | None, revision, *, error: str = "") -> None:
+        # NULL means the check is inconclusive, not an observed business denial.
+        # Keep the routing flag fail-closed and the existing UI's pending marker.
         await self.pool.execute(
-            "UPDATE manual_proxy_nodes SET tyc_ok=$2,tyc_checked_at=now() WHERE id=$1 AND updated_at=$3", proxy_id, success, revision)
+            """UPDATE manual_proxy_nodes
+               SET tyc_ok=COALESCE($2::boolean,false),
+                   tyc_checked_at=CASE WHEN $2::boolean IS NULL THEN NULL ELSE now() END,
+                   last_error=CASE WHEN $4<>'' OR last_error LIKE '天眼查能力%' THEN $4 ELSE last_error END
+               WHERE id=$1 AND updated_at=$3""", proxy_id, success, revision, error)
+
+    async def set_proxy_pool_tyc_failure(self, proxy_id, *, error: str) -> None:
+        # An aborted recheck must not leave an old TYC success routable.
+        await self.pool.execute(
+            """UPDATE proxy_pool_nodes
+               SET capabilities=capabilities || '{"tyc_ok":false}'::jsonb, last_error=$2
+               WHERE id=$1""", proxy_id, error)
 
     async def migrate_legacy_subdomain_credentials(self, source_id: str):
         from app.subdomain_engine.catalog import get_spec

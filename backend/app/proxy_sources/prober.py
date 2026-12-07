@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ipaddress
+import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit, unquote
 import httpx
 from python_socks.async_.asyncio import Proxy
 
+from app.icp_budget import retry_after_seconds
 from app.proxy_pool import proxy_http_transport, proxy_tls_context
 from app.proxy_sources.base import Candidate
 from app.settings import settings
@@ -22,23 +24,65 @@ GENERIC_TARGETS = ("https://www.cloudflare.com/cdn-cgi/trace", "https://example.
 S1_TIMEOUT = 2.0
 S2_TIMEOUT = 5.0
 TYC_PROBE_URL = "https://capi.tianyancha.com/cloud-tempest/web/searchCompanyV4?key=workbench-egress-validation&pageNum=1&pageSize=1"
+log = logging.getLogger(__name__)
+
+
+class TianyanchaCapabilityError(RuntimeError):
+    """A failed check is not necessarily evidence of an unusable connection."""
+
+    def __init__(self, reason: str, *, available: bool | None = None,
+                 http_status: int | None = None, retry_after: float | None = None):
+        self.available = available
+        self.http_status = http_status
+        self.retry_after = retry_after
+        state = "未通过" if available is False else "未知"
+        super().__init__(f"天眼查能力{state}：{reason}；本次检查已停止")
 
 
 async def verify_tianyancha(route: str) -> bool:
-    """One bounded regional admission request, never a company tree crawl."""
+    """Observe the legacy contract once; never retry with a different method/exit.
+
+    This caller has no ownership/authorization provenance. In particular, a
+    405 must not trigger a successful business search against public candidates.
+    """
     try:
-        async with httpx.AsyncClient(transport=proxy_http_transport(route), timeout=5,
-                                     trust_env=False, follow_redirects=False) as client:
-            response = await client.get(TYC_PROBE_URL)
-        if response.status_code != 200:
-            return False
+        async with asyncio.timeout(5):
+            async with httpx.AsyncClient(transport=proxy_http_transport(route), timeout=5,
+                                         trust_env=False, follow_redirects=False) as client:
+                response = await client.get(TYC_PROBE_URL)
+        status = response.status_code
+        if status == 405:
+            raise TianyanchaCapabilityError(
+                "检查请求方法或端点配置错误（HTTP 405，GET searchCompanyV4）", http_status=status)
+        if status == 429:
+            delay = retry_after_seconds(response.headers.get("Retry-After", "60"))
+            raise TianyanchaCapabilityError(
+                f"上游限流（HTTP 429），retry_after={delay:g} 秒", http_status=status, retry_after=delay)
+        if status == 419 or "bannedlocation" in response.text.casefold():
+            raise TianyanchaCapabilityError("地域受限（HTTP 419 / bannedLocation）",
+                                           available=False, http_status=status)
+        if status == 418:
+            raise TianyanchaCapabilityError("WAF 拦截（HTTP 418）", available=False, http_status=status)
+        if status != 200:
+            raise TianyanchaCapabilityError(f"上游返回 HTTP {status}", http_status=status)
         data = response.json()
-        return (isinstance(data, dict) and data.get("state") == "ok"
+        if (isinstance(data, dict) and data.get("state") == "ok"
                 and data.get("errorCode") in (None, 0, "0", "")
-                and "bannedlocation" not in response.text.casefold()
-                and isinstance(data.get("data"), dict))
-    except (httpx.HTTPError, ValueError, OSError):
-        return False
+                and isinstance(data.get("data"), dict)):
+            return True
+        code = str(data.get("errorCode")) if isinstance(data, dict) else ""
+        if code in {"301000", "302004"}:
+            reason = "地域受限" if code == "301000" else "登录限制"
+            raise TianyanchaCapabilityError(f"{reason}（业务码 {code}）", available=False, http_status=status)
+        raise TianyanchaCapabilityError("响应缺少成功业务证据", http_status=status)
+    except (httpx.HTTPError, ValueError, OSError, TimeoutError) as exc:
+        # Fixed diagnostics only: upstream text/exception URLs can contain secrets.
+        error = TianyanchaCapabilityError(f"检查未完成（{type(exc).__name__}）")
+        log.warning("%s", error)
+        raise error from None
+    except TianyanchaCapabilityError as exc:
+        log.warning("%s", exc)
+        raise
 
 
 @dataclass
