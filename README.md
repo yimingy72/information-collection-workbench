@@ -152,9 +152,9 @@ ICP 正常 initial / ttl / uses 认证不再触发健康池收缩；route_change
 
 SSE 终态循环排空后才发 `done.final_watermark`；从运行态转终态时重放一次权威快照以覆盖低序号晚提交，客户端应按结果键幂等合并。来源异常的旧字符串警告无法证明覆盖完整，worker 保守标记 partial；结构化信息提示可显式声明 `complete=true`。
 
-离线回放：`python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`。使用真实核心调度代码、MockTransport、内存仓储与确定性时钟，分别报告核心管线、保留当前子域 HTTP 容量的整体模型、纯 ICP 冷缓存；不等同生产或全栈数据库性能验收。
+离线回放：`python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`。使用真实企业 / ICP 调度与旧 / 新子域引擎、MockTransport、内存仓储及确定性时钟，分别报告核心管线、实际子域来源 / DNS / 动态 HTTP / 刷写全部参与的端到端、纯 ICP 冷缓存；不等同生产或全栈数据库性能验收。
 
-固定输入、原始 JSON、完整测试输出与整体未达的容量下界见 [核心回放报告](docs/SPEED_10X_CORE_REPLAY_20261207.md)。
+三轨合流的 40 出口场景 S 端到端中位数达到 11.43x、四集合 hash 一致，隔离 PostgreSQL 测试 865 passed / 0 failed / 0 skipped。固定输入、原始 JSON、测试输出及边界见 [集成验收报告](docs/INTEGRATED_10X_BENCHMARK_20261207.md)；[核心回放报告](docs/SPEED_10X_CORE_REPLAY_20261207.md) 保留 PR #22 当时固定 20 槽模型的历史结果。
 
 ICP 单页大小为 26，按“域名 + 服务备案号”去重，无域名记录使用主体字段识别。只有唯一记录数严格等于工信部 `total` 才标记完整。缺少总数、数量不符、超时或限流时保留已获取结果及未完成状态，不按默认 50 页截断。
 
