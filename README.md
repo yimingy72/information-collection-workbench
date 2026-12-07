@@ -12,7 +12,8 @@
 | 主体查询状态 | 完整分页列出未查到的主体，区分待查询、待补查、明确无备案和历史状态待核验；逐条、跨页勾选或一键补查 |
 | 子域名查询 | 手动输入主域名或从 ICP 结果选择，被动来源、DNS 字典、智能变体、泛解析识别和可选 HTTP 探测 |
 | 历史查询 | 服务端分页与筛选，当前页打开详情，停止任务保留已有结果，支持 Excel 导出 |
-| 基础配置 | 自建代理的单条添加、TXT / JSON 批量导入、勾选批量删除、启停与检测；Hunter 语法驱动的代理自动拉取、检测与清理；可选 FOFA / Hunter 配置 |
+| 代理池 | 节点与近期更新结果；服务端只读授权清单新增 / 复查（仅本地管理通道）；来源、Hunter 规则与调度收进设置；保留手动入口管理 |
+| 基础配置 | 可选 FOFA / Hunter 配置与系统设置 |
 
 前端采用 React 19、TypeScript、Ant Design 6 和 Vite；后端采用 FastAPI、asyncio worker、PostgreSQL 16 和 YMICP。生产环境由 API 提供前端静态文件。YMICP 默认作为宿主机 systemd 进程运行，也可用 Compose 的 `container-icp` profile 回到容器方案。
 
@@ -89,7 +90,39 @@ http://[2001:db8::1]:8080
 
 普通业务 HTTP 复用每入口连接池；连接失败的入口短暂冷却 15 秒，只在已配置池内恢复。天眼查按出口各持一个客户端，投资预算票与 302004 / 419 / 418 冷却都以真实出包出口为键，已冷却出口会被后续请求跳过；不会出现“记在 A 出口、从 B 出口发包”的情况。投资接口的 302004 是单出口配额而不是登录墙：命中后冷却该出口并换未冷却出口重试，连续命中会加倍冷却；只有所有出口都在冷却时才报“所有出口投资配额均已用尽”。增加本地槽位或 worker 数量不会增加同一入口的 ICP 数据库额度。API、worker 和 YMICP 必须使用同一数据库及相同的内部控制令牌。
 
-### Hunter 驱动的自动代理池
+### 服务端授权清单更新：受保护的本地管理通道
+
+`#proxies` 默认显示节点和最近 10 次结果，兼容 `#proxy-settings`。来源 / Hunter 规则 / 调度收入设置；打开页面、刷新列表和状态不请求 Hunter。既有来源与预算、采集逻辑不变。
+
+本地夹具截图：[管理页面](docs/screenshots/proxy-inventory-admin.png) · [普通 HTTP 禁用态](docs/screenshots/proxy-inventory-public-disabled.png)。
+
+新同步入口默认关闭。授权来源只允许运维预先配置、只读挂载的 JSON 文件（`PROXY_INVENTORY_FILE`），进程校验绝对路径、普通文件、root / 管理进程所有权、只读挂载、大小与逐项格式，不接受客户端自填地址、reference、清单路径或探测目标。清单格式如下，示例地址必须由运维替换为明确获授权资产，文件不提交仓库：
+
+```json
+{"nodes":[{"proxy_url":"http://proxy.example:8080","sources":["team-inventory"],"authorization":{"basis":"owned","reference":"CMDB record / change ticket"}}]}
+```
+
+日常无需重复填写清单。按钮和 CLI 都只提交 `{"mode":"add"}` 或 `{"mode":"recheck"}`；add 仅新增服务端清单内缺失持久池节点，recheck 仅复查清单内已有节点。来源标签不授予权限，重复项去重并保留标签；不删除清单外节点、不清冷却 / 租约 / 预算，空清单连数据库和历史记录都不访问、不写入，且不发探测。
+
+普通 HTTP API（包括 loopback、代理头、Cookie 或自称管理员的 Authorization）不允许触发此写操作。管理服务仅用 `python -m app.proxy_inventory_admin` 启动：socket 所在目录必须是进程所有的 0700 目录，socket 创建即为 0600，没有 TCP 端口、Bearer 密钥或浏览器长期密钥；另校验 loopback Host、同源 Origin 与 Fetch-Site，防 CSRF 和 DNS rebinding。认证先于读清单、取库或检测。未配置 / 文件可写 / 非只读挂载时保持关闭。
+
+运维一次性部署见 `docs/OPERATIONS.md` 和可选 `docker-compose.proxy-inventory-admin.yml`。配置完成后，管理员在 socket 所在主机的仓库目录直接执行：
+
+```bash
+python3 scripts/sync_proxy_inventory.py --mode add
+```
+
+容器部署的一条命令为：
+
+```bash
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.proxy-inventory-admin.yml exec -T proxy-inventory-admin python -m app.proxy_inventory_cli --mode add
+```
+
+复查将 `--mode add` 改为 `--mode recheck`；自定义本地 socket 可用 `--socket`，不再支持 `--manifest` 或 `--api-base`。浏览器由已认证 SSH 管理员通过 `ssh -N -L 127.0.0.1:18873:/run/asset-workbench/proxy-inventory-admin.sock admin@server` 转发后，访问 `http://127.0.0.1:18873/#proxies`；SSH 账号须拥有 socket 访问权限。普通 HTTP 页面展示关闭状态，管理页面显示运维清单数量，按钮只需确认触发，没有节点输入表单。远程传输经 SSH 加密，不开放公网明文管理接口。
+
+完整成功退出 0，部分完成或清单 / 通道失败退出 1，命令参数错误退出 2。超时时先刷新列表再重试，已保存结果保留。该功能不搜索免费节点、不调用 Hunter、不新增或扩大公网探测目的地；只沿用既有方法验证清单内显式授权资产。
+
+### Hunter 既有自动代理池
 
 “基础配置 → 代理池配置”维护手动国内引导入口与自动测活持久池。迁移 051 清理旧 dead 展示行和失效渠道，保留冷却墓碑、历史证据及全部业务预算；只有通过两级测活的公开 / Hunter 候选才写入 `proxy_pool_nodes`，自动 `approved=true`。未通过者只记 `proxy_dead_tombstones`。批量导入可选“仅保留测通节点”，列表优先显示低延迟健康入口，并支持一键清理失败节点。
 
@@ -125,10 +158,12 @@ Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用
 
 | 方法与路由 | 用途 |
 | --- | --- |
+| `GET /api/v1/proxy-pool/inventory` | 安全管理通道状态；普通 HTTP 只返回关闭状态，不回清单或凭证 |
+| `POST /api/v1/proxy-pool/sync` | 仅受保护本地 Unix 管理通道，body 只含 mode=add / recheck；服务端只读清单限定范围，403 未授权、422 非法触发字段、503 配置不可用 |
 | `GET /api/v1/proxy-sources` | 来源配置状态、最近产出与下次刷新 |
 | `PATCH /api/v1/proxy-sources/{id}` | `enabled` / `refresh_seconds`（300–604800） |
 | `POST /api/v1/proxy-sources/{id}/refresh`、`POST /api/v1/proxy-sources/refresh-all` | 202 返回持久任务；worker 领取执行 |
-| `GET /api/v1/proxy-source-runs?limit=20`、`GET /api/v1/proxy-source-runs/{id}` | 阶段计数与各来源状态 |
+| `GET /api/v1/proxy-source-runs?limit=20`、`GET /api/v1/proxy-source-runs/{id}` | 阶段计数与各来源状态；也含 `phase=inventory_add / inventory_recheck` 的清单操作脱敏摘要 |
 | `GET /api/v1/proxy-pool` | 保留 limit / offset / status / source，增加 protocol / region / capability / keyword 与同口径 filtered_counts；来源为多对多 `sources[]` |
 | `PATCH /api/v1/proxy-pool/{id}` | 手动变更准入；测通节点默认已自动 approved，不会凭此授予 ICP / 天眼查能力 |
 

@@ -38,6 +38,18 @@
 
 子域名各来源按所选区域使用检测成功的手动代理，HTTP 探测使用同一手动池；客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
 
+## 服务端授权清单与本地管理通道
+
+`ProxySettingsPage` 默认展示节点与近期结果，来源、Hunter 规则和调度收进设置。页面通过 `GET /proxy-pool/inventory` 获取安全状态与数量；普通 HTTP 页面显示关闭，受保护管理页面启用按钮。不展示 / 上传节点清单，不读取或打包管理密钥，旧深链接继续可用。
+
+`app.proxy_inventory_admin` 是唯一 opt-in 启动入口：先校验 `PROXY_INVENTORY_FILE` 为运维预配置的 root / 进程所有、普通文件、只读挂载且 <=1 MB 的有效 JSON，再创建进程所有的 0700 目录 / 0600 Unix socket，最后启动原 API 应用。无 TCP listener。ASGI 包装器只给真实 Unix transport（server/client 均为 None）附加不可由 HTTP 参数设置的内部管理标记；误把包装器放到 TCP 也不能获取权限。socket 文件权限限定本地管理账号，SSH 管理员可将其转发到本机 loopback，Host / Origin / Fetch-Site 校验拒绝跨源、CSRF 和 DNS rebinding。
+
+`POST /proxy-pool/sync` 先校验管理通道身份，然后只接受 mode=add|recheck；客户端提交节点、reference、清单路径、探测目标等字段一律拒绝。之后从配置文件重新加载整个快照并校验格式、逐项权属 / 明确授权记录与来源标签，规范化 IP / SOCKS5 别名、去重，再调用已有持久池操作。权限拒绝、无配置、无效 / 可写挂载、非法参数均不取 repository 或发探测；空清单直接返回零计数及 run_id=null，不读库、不写历史。
+
+`AuthorizedInventory` 仅由服务端文件解析得到；add 只处理缺失项，recheck 只处理清单交集，继续复用原 `ProxySourceService` 检测 / 期限 / 租约 / 冷却 / 能力验证，不修改来源、预算或采集调度逻辑。CLI `app.proxy_inventory_cli` 与按钮使用相同 JSON 请求；CLI 只能连接本地 Unix socket，不支持远程 HTTP 地址或客户端清单，没有经公网明文发送密钥的问题。
+
+非空操作的脱敏计数仍复用 `proxy_source_runs` 终态行（phase=inventory_add|inventory_recheck），不进入 worker 来源队列，不存原始 URL、密码或 reference。顶层 errors 保持数字计数，summary.errors 保留安全说明。失败可部分落库并允许重试，不清预算，不删除清单外节点。无新增表、迁移或账号系统。
+
 ## Hunter 自动代理池
 
 `hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 统一通过 `repository.get_hunter_api_key()` 解密 `subdomain_source_settings`，旧表秘密列事务迁移后清空，不保留可独立更新的副本。

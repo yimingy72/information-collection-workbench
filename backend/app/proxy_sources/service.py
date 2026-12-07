@@ -35,7 +35,10 @@ def run_view(row: Any) -> dict:
     # Database fencing tokens are internal, not public execution identifiers.
     data.pop("worker_token", None)
     data.pop("lease_until", None)
-    return {**stats, **data, "summary": stats}
+    # Inventory summaries carry safe error messages; retain the legacy numeric
+    # top-level error counter for consumers of the shared run-history API.
+    errors = stats["errors"]
+    return {**stats, **data, "errors": len(errors) if isinstance(errors, list) else errors, "summary": stats}
 
 
 class ProxySourceService:

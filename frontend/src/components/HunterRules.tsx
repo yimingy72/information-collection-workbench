@@ -23,7 +23,6 @@ import {
   deleteHunterQuery,
   getHunterBalance,
   listHunterQueries,
-  runHunterQuery,
   updateHunterQuery,
 } from "../api";
 import { LoadError, Pill, errorText, number } from "./ui";
@@ -124,27 +123,6 @@ export function HunterRules() {
             onClick={() => setEditor(row)}
           />
           <Popconfirm
-            title="立即拉取此语法？"
-            description="会消耗 Hunter 查询额度，使用国内代理池。"
-            onConfirm={() =>
-              operate(row.id, async () => {
-                const result = await runHunterQuery(row.id);
-                message.success(
-                  result.message ||
-                    `新增 ${result.added}，探测中 ${result.probing}`,
-                );
-              })
-            }
-          >
-            <Button
-              size="small"
-              loading={busy === row.id || row.running}
-              disabled={!!busy}
-            >
-              立即拉取
-            </Button>
-          </Popconfirm>
-          <Popconfirm
             title="删除这条 Hunter 语法？"
             onConfirm={() => operate(row.id, () => deleteHunterQuery(row.id))}
           >
@@ -165,9 +143,9 @@ export function HunterRules() {
     <>
       <div className="table-toolbar">
         <div>
-          <h2 className="inline-heading">精准发现可用国内代理</h2>
+          <h2 className="inline-heading">Hunter 既有规则</h2>
           <p className="muted">
-            与子域名源中心共用同一 Hunter Key，拉取后必须通过探测。
+            与子域名源中心共用同一 Hunter Key；既有自动调度会消耗查询额度。授权清单更新不执行这些规则。
           </p>
         </div>
         <Space>

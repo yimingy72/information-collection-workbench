@@ -25,7 +25,6 @@ import {
   SearchOutlined,
 } from "@ant-design/icons";
 import {
-  addManualProxyPool,
   cleanupProxyPool,
   createManualProxy,
   deleteManualProxies,
@@ -36,8 +35,6 @@ import {
   getProxySources,
   importManualProxies,
   listProxyPool,
-  probeProxyPool,
-  probeProxyPoolNode,
   testManualProxy,
   toggleManualProxy,
   updateManualProxy,
@@ -46,7 +43,7 @@ import { CopyCell, LoadError, Pill, errorText, number } from "./ui";
 import { TableFrame } from "./TableFrame";
 import { formatDate } from "../formatters";
 import { useDebounce, useResource } from "../hooks/useResource";
-import type { ManualProxy, ProxyPoolNode } from "../types";
+import type { ManualProxy, ProxyInventoryMode, ProxyPoolNode } from "../types";
 
 type NodeRow =
   | { origin: "manual"; node: ManualProxy; id: string }
@@ -111,12 +108,10 @@ export function parseProxyImport(content: string) {
 
 function ProxyEditor({
   node,
-  origin,
   onClose,
   onSaved,
 }: {
   node?: ManualProxy;
-  origin: "manual" | "pool";
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -134,9 +129,7 @@ function ProxyEditor({
           values.proxy_url.trim(),
           values.enabled,
         );
-      else if (origin === "manual")
-        await createManualProxy(values.proxy_url.trim(), values.enabled);
-      else await addManualProxyPool(values.proxy_url.trim(), true);
+      else await createManualProxy(values.proxy_url.trim(), values.enabled);
       message.success(
         node ? "入口已更新，请重新检测" : "入口已添加，检测通过后可用于查询",
       );
@@ -160,9 +153,7 @@ function ProxyEditor({
         <p>
           {node
             ? "保存后需重新检测；已保存密码不回显。"
-            : origin === "pool"
-              ? "加入持久代理池，后台执行合规探测。"
-              : "手动入口与持久池分别管理，查询时合并准入。"}
+            : "手动入口与持久池分别管理，查询时合并准入。"}
         </p>
       </div>
       {node && (
@@ -203,15 +194,9 @@ function ProxyEditor({
             placeholder="http://host:8080"
           />
         </Form.Item>
-        {origin === "manual" && (
-          <Form.Item
-            name="enabled"
-            valuePropName="checked"
-            label="用户启用意图"
-          >
-            <Switch />
-          </Form.Item>
-        )}
+        <Form.Item name="enabled" valuePropName="checked" label="用户启用意图">
+          <Switch />
+        </Form.Item>
         {error && (
           <div role="alert" className="field-error">
             {error}
@@ -229,11 +214,9 @@ function ProxyEditor({
 }
 
 function ProxyImport({
-  origin,
   onClose,
   onSaved,
 }: {
-  origin: "manual" | "pool";
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -245,10 +228,7 @@ function ProxyImport({
   const submit = async () => {
     setBusy(true);
     try {
-      const result =
-        origin === "manual"
-          ? await importManualProxies(content, onlyHealthy)
-          : await addManualProxyPool(content, true, onlyHealthy);
+      const result = await importManualProxies(content, onlyHealthy);
       setFeedback(
         `已添加 ${result.added}，已存在 ${result.duplicates}，无效 ${result.invalid}${"failed" in result ? `，测活未通过 ${result.failed ?? 0}` : ""}。${result.errors
           .map((item) => `第 ${item.line} 行：${item.detail}`)
@@ -264,7 +244,7 @@ function ProxyImport({
     }
   };
   return (
-    <Drawer title="批量导入代理" open size={560} onClose={onClose}>
+    <Drawer title="批量导入手动引导入口" open size={560} onClose={onClose}>
       <div className="drawer-intro">
         <h2>TXT 或 JSON，一次整理入池</h2>
         <p>每批最多 1,000 条。重复入口不会覆盖已有凭证。</p>
@@ -316,7 +296,10 @@ function ProxyImport({
       <p className="field-help">
         预览只检查格式；测活通过后自动准入，失败候选进入冷却记录。凭证不写入浏览器存储。
       </p>
-      <Space><Switch checked={onlyHealthy} onChange={setOnlyHealthy} />仅保留测通节点</Space>
+      <Space>
+        <Switch checked={onlyHealthy} onChange={setOnlyHealthy} />
+        仅保留测通节点
+      </Space>
       <div className="drawer-sticky-actions">
         <Button onClick={onClose}>关闭</Button>
         <Button
@@ -328,14 +311,24 @@ function ProxyImport({
           }
           onClick={() => void submit()}
         >
-          导入到{origin === "manual" ? "手动入口" : "持久代理池"}
+          导入到手动入口
         </Button>
       </div>
     </Drawer>
   );
 }
 
-export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
+export function ProxyNodes({
+  onHealthChange,
+  onInventory,
+  refreshKey,
+  inventoryEnabled,
+}: {
+  onHealthChange: () => void;
+  onInventory: (mode: ProxyInventoryMode) => void;
+  refreshKey: number;
+  inventoryEnabled: boolean;
+}) {
   const { message } = App.useApp();
   const [origin, setOrigin] = useState<"pool" | "manual">("pool");
   const [page, setPage] = useState(1);
@@ -363,20 +356,26 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
             offset: (page - 1) * size,
           })
         : Promise.resolve(null),
-    [origin, page, size, filters, term],
+    [origin, page, size, filters, term, refreshKey],
   );
-  const manual = useResource(getSettings);
+  const manual = useResource(getSettings, [refreshKey]);
   const sourceCatalog = useResource(getProxySources);
   const manualRows = (manual.data?.manual_proxies ?? [])
-    .filter((node) =>
-      (!filters.protocol || node.scheme === filters.protocol) &&
-      (!filters.status || node.status === filters.status) &&
-      `${node.host}:${node.port}`.includes(term))
-    .sort((a, b) =>
-      Number(!["ok", "ready"].includes(a.status)) - Number(!["ok", "ready"].includes(b.status)) ||
-      (a.latency_ms ?? Infinity) - (b.latency_ms ?? Infinity));
+    .filter(
+      (node) =>
+        (!filters.protocol || node.scheme === filters.protocol) &&
+        (!filters.status || node.status === filters.status) &&
+        `${node.host}:${node.port}`.includes(term),
+    )
+    .sort(
+      (a, b) =>
+        Number(!["ok", "ready"].includes(a.status)) -
+          Number(!["ok", "ready"].includes(b.status)) ||
+        (a.latency_ms ?? Infinity) - (b.latency_ms ?? Infinity),
+    );
   const failedManualIds = (manual.data?.manual_proxies ?? [])
-    .filter((node) => ["dead", "error"].includes(node.status)).map((node) => node.id);
+    .filter((node) => ["dead", "error"].includes(node.status))
+    .map((node) => node.id);
   const rows: NodeRow[] =
     origin === "pool"
       ? (pool.data?.items ?? []).map((node) => ({
@@ -412,24 +411,17 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
   const probe = async (ids: string[]) => {
     setBusy("probe");
     try {
-      if (origin === "pool") {
-        const result = await probeProxyPool(ids, true);
-        message.info(
-          `检测所选 ${ids.length} 条：通过 ${result.ok}，失败 ${result.failed}，跳过 ${result.skipped}${result.limited ? " · 受共享预算限制" : ""}`,
-        );
-      } else {
-        let ok = 0;
-        let failed = 0;
-        for (const id of ids) {
-          try {
-            await testManualProxy(id);
-            ok++;
-          } catch {
-            failed++;
-          }
+      let ok = 0;
+      let failed = 0;
+      for (const id of ids) {
+        try {
+          await testManualProxy(id);
+          ok++;
+        } catch {
+          failed++;
         }
-        message.info(`检测所选 ${ids.length} 条：通过 ${ok}，未通过 ${failed}`);
       }
+      message.info(`检测所选 ${ids.length} 条：通过 ${ok}，未通过 ${failed}`);
       refresh();
     } catch (error) {
       message.error(errorText(error));
@@ -524,9 +516,15 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
           </div>
         ) : (
           <div className="source-labels proxy-capabilities">
-            {["ok", "ready"].includes(row.node.status) && <span className="soft-label">ICP</span>}
-            {row.node.tyc_ok ? <span className="soft-label">天眼查</span> : (
-              <span className="muted">{row.node.tyc_checked_at ? "天眼查未通过" : "天眼查待验证"}</span>
+            {["ok", "ready"].includes(row.node.status) && (
+              <span className="soft-label">ICP</span>
+            )}
+            {row.node.tyc_ok ? (
+              <span className="soft-label">天眼查</span>
+            ) : (
+              <span className="muted">
+                {row.node.tyc_checked_at ? "天眼查未通过" : "天眼查待验证"}
+              </span>
             )}
           </div>
         ),
@@ -609,7 +607,7 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
     },
     {
       title: "操作",
-      width: origin === "manual" ? 180 : 105,
+      width: origin === "manual" ? 180 : 65,
       fixed: "right",
       render: (_, row) => (
         <Space size={2}>
@@ -637,24 +635,19 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
               />
             </>
           )}
-          <Button
-            type="text"
-            size="small"
-            loading={busy === row.id}
-            disabled={!!busy}
-            onClick={() =>
-              void operate(
-                row.id,
-                () =>
-                  row.origin === "pool"
-                    ? probeProxyPoolNode(row.id)
-                    : testManualProxy(row.id),
-                "检测通过",
-              )
-            }
-          >
-            检测
-          </Button>
+          {row.origin === "manual" && (
+            <Button
+              type="text"
+              size="small"
+              loading={busy === row.id}
+              disabled={!!busy}
+              onClick={() =>
+                void operate(row.id, () => testManualProxy(row.id), "检测通过")
+              }
+            >
+              检测
+            </Button>
+          )}
           <Popconfirm
             title="删除此代理入口？"
             onConfirm={() =>
@@ -703,17 +696,44 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
             });
           }}
         />
-        <Space>
-          <Button icon={<ImportOutlined />} onClick={() => setImporting(true)}>
-            批量导入
-          </Button>
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            onClick={() => setEditing("new")}
-          >
-            新增入口
-          </Button>
+        <Space wrap>
+          {origin === "manual" ? (
+            <>
+              <Button
+                icon={<ImportOutlined />}
+                onClick={() => setImporting(true)}
+              >
+                批量导入
+              </Button>
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                onClick={() => setEditing("new")}
+              >
+                新增入口
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                aria-label="复查服务端清单已有节点"
+                disabled={!inventoryEnabled}
+                icon={<ExperimentOutlined />}
+                onClick={() => onInventory("recheck")}
+              >
+                复查服务端清单已有节点
+              </Button>
+              <Button
+                aria-label="新增服务端清单节点"
+                disabled={!inventoryEnabled}
+                type="primary"
+                icon={<PlusOutlined />}
+                onClick={() => onInventory("add")}
+              >
+                新增服务端清单节点
+              </Button>
+            </>
+          )}
         </Space>
       </div>
       <div className="node-filters">
@@ -824,24 +844,28 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
           <Button
             icon={<ReloadOutlined />}
             onClick={refresh}
-            aria-label="刷新代理"
-          />
-          <Button
-            icon={<ExperimentOutlined />}
-            disabled={!!busy || !rows.length}
-            loading={busy === "probe"}
-            onClick={() =>
-              void probe(
-                selected.length
-                  ? selected.map(String)
-                  : rows.map((row) => row.id),
-              )
-            }
+            aria-label="刷新列表"
           >
-            {selected.length
-              ? `检测所选 ${selected.length} 条`
-              : `检测当前页 ${rows.length} 条`}
+            刷新列表
           </Button>
+          {origin === "manual" && (
+            <Button
+              icon={<ExperimentOutlined />}
+              disabled={!!busy || !rows.length}
+              loading={busy === "probe"}
+              onClick={() =>
+                void probe(
+                  selected.length
+                    ? selected.map(String)
+                    : rows.map((row) => row.id),
+                )
+              }
+            >
+              {selected.length
+                ? `检测所选 ${selected.length} 条`
+                : `检测当前页 ${rows.length} 条`}
+            </Button>
+          )}
           {!!selected.length && (
             <Popconfirm
               title={`删除所选 ${selected.length} 个入口？`}
@@ -866,11 +890,7 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
               title="清理全部失败节点？"
               description="保留健康入口及共享预算记录。"
               onConfirm={() =>
-                operate(
-                  "cleanup",
-                  () => cleanupProxyPool(0),
-                  "失败节点已清理",
-                )
+                operate("cleanup", () => cleanupProxyPool(0), "失败节点已清理")
               }
             >
               <Button disabled={!!busy}>一键清理失败节点</Button>
@@ -879,7 +899,13 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
           {origin === "manual" && (
             <Popconfirm
               title="清理全部失败手动入口？"
-              onConfirm={() => operate("cleanup", () => deleteManualProxies(failedManualIds), "失败入口已清理")}
+              onConfirm={() =>
+                operate(
+                  "cleanup",
+                  () => deleteManualProxies(failedManualIds),
+                  "失败入口已清理",
+                )
+              }
             >
               <Button disabled={!!busy || !failedManualIds.length}>
                 一键清理失败节点
@@ -939,23 +965,19 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
         />
       </TableFrame>
       <p className="table-inline-note">
-        检测仅访问备案官网，不探测出口
-        IP。共享冷却不等于节点失效；持久池没有用户启用开关。
+        {origin === "pool"
+          ? "新增 / 复查仅处理运维预配置的服务端授权范围。客户端不能提交地址或改变探测目的地；冷却、租约与预算继续生效。"
+          : "手动引导入口检测不做出口 IP 回显，ICP 检测使用共享预算；启停意图与检测健康分开。"}
       </p>
       {editing && (
         <ProxyEditor
           node={editing === "new" ? undefined : editing}
-          origin={origin}
           onClose={() => setEditing(undefined)}
           onSaved={refresh}
         />
       )}
       {importing && (
-        <ProxyImport
-          origin={origin}
-          onClose={() => setImporting(false)}
-          onSaved={refresh}
-        />
+        <ProxyImport onClose={() => setImporting(false)} onSaved={refresh} />
       )}
     </>
   );

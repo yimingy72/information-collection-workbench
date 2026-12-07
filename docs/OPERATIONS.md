@@ -34,6 +34,50 @@ curl http://127.0.0.1:8000/api/health
 
 YMICP 会应用 `ymicp_jsl.py`、`ymicp_patched.py`、`query_routes_patched.py`、`batch_routes_patched.py`；依赖统一在 `requirements-ymicp.txt`（上游 requirements + quickjs / aiohttp-socks / asyncpg），裸进程和镜像构建共用。安装脚本和镜像构建都会把 `config.yml` 的 `retry_times` 从 10 调到 3。API、worker 和 YMICP 必须使用同一 `DATABASE_URL`，控制令牌 `ICP_PROXY_CONTROL_TOKEN` 也须一致。裸进程更新用安装脚本；容器回滚才需要重建 YMICP 镜像。
 
+## 服务端授权清单：一次性运维配置与日常操作
+
+原客户端提交 nodes / reference 的触发方式已删除。普通 API 的新同步写入口始终关闭；只允许受 Unix socket 文件权限保护的本地管理通道，未配置时默认关闭。运维先核验资产授权，将清单文件安装为管理进程 / root 所有，仅绑定明确获授权节点；JSON 格式见 README，来源标签不能代替授权记录。
+
+一次性准备（由管理员执行，不是日常同步命令）：
+
+- 为管理进程创建专用 0700 socket 目录，目录 owner 必须与管理进程 UID 相同；不要使用共享的 0755 或可写目录。
+- 将授权 JSON 安装为私密文件（建议 0400），通过只读 bind mount 映射到进程。运行时强制检查 OS 的 ST_RDONLY 标志；只 chmod 文件而未只读挂载也不能启用同步。客户端无法替换文件路径、增加地址或改变固定探测目的地。
+- 裸进程设置 `PROXY_INVENTORY_FILE` 与 `PROXY_INVENTORY_ADMIN_SOCKET` 后运行 `PYTHONPATH=backend python3 -m app.proxy_inventory_admin`；它只监听 Unix socket，不提供 TCP 模式。
+- Compose 可叠加 `docker-compose.proxy-inventory-admin.yml` 并显式启用 profile。配置 `PROXY_INVENTORY_HOST_FILE`、`PROXY_INVENTORY_RUN_DIR` 与需要的管理 UID/GID；文件 / 目录必须预先存在，运行目录 0700 并由该 UID 所有，输入文件只读挂载。该服务没有 ports，不改变普通 api / worker 配置及来源、预算、采集逻辑。
+- Compose 默认 UID/GID 为 root。若通过非 root SSH 账号访问 socket，运维须将管理 UID/GID 和目录 owner 配成该账号；不通过放宽 socket / 目录权限解决。进程退出会移除自己创建的 socket，异常中止后的旧 socket 仅在确认进程已停后由运维清理，不自动 unlink 活跃文件。
+
+部署启用命令（在文件 / 目录准备好后）：
+
+```bash
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.proxy-inventory-admin.yml --profile proxy-inventory-admin up -d proxy-inventory-admin
+```
+
+日常可直接复制的一条命令，仅新增运维清单内缺失的持久池节点：
+
+```bash
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.proxy-inventory-admin.yml exec -T proxy-inventory-admin python -m app.proxy_inventory_cli --mode add
+```
+
+宿主机 / 仓库运行时的一条命令为 `python3 scripts/sync_proxy_inventory.py --mode add`。仅复查已有交集时改成 `--mode recheck`，自定义本地 socket 使用 `--socket /absolute/path/admin.sock`；不接受客户端清单或远程 API URL。命令完整成功退出 0，部分完成 / 服务或配置错误退出 1，参数错误退出 2。
+
+浏览器管理：`ssh -N -L 127.0.0.1:18873:/run/asset-workbench/proxy-inventory-admin.sock admin@server` 后访问 `http://127.0.0.1:18873/#proxies`，SSH 账号必须有 socket 文件权限。浏览器不持有任何长期管理密钥，公网不开放明文管理端口；请求的 Host 必须为 literal loopback，Origin 必须与 Host 相同，跨站请求拒绝。不要把 SSH 本地转发绑定到 0.0.0.0。
+
+按钮无需再填逐节点表单，仅触发服务端清单范围的新增 / 复查。空清单不出站、不读写数据库、也不写运行记录；清单外不增删，已有凭证与全部来源标签、冷却、租约和额度保持原样。403 表示未通过管理通道；503 表示清单未配置、非只读挂载或不可用。失败可能保留部分已保存结果，先刷新列表再重试，不清额度。
+
+本地验证只用内存夹具、文档保留地址和本机 Chromium，不触及生产，不消耗 Hunter。fixture 在测试进程中模拟只读 mount 的 OS 标志；生产没有 bypass 环境变量或 API 字段。真实 Unix socket / 0700 目录 / 0600 socket 权限、TCP 伪造身份拒绝、清单外字段 / 目标拒绝、CSRF、空清单零数据库访问 / 零出站，以及按钮和 CLI 一致性均有测试：
+
+```bash
+PYTHONPATH=backend python3 -m pytest backend/tests/test_proxy_inventory.py -q
+cd frontend && npm run build && npm test
+cd ..
+# 测试虚拟环境需有 playwright 包，使用本机 Chromium
+python3 scripts/serve_proxy_inventory_fixture.py
+# 另一个终端：18871 为 UDS 转发夹具，18872 为未授权普通 HTTP 夹具
+python3 scripts/check_proxy_inventory_render.py --chromium /opt/google/chrome/chrome --output /tmp/proxy-inventory-secure-render
+```
+
+本次仅完成代码和本地夹具验收，不执行上述运维启用或任何生产部署。后端镜像仍按 Dockerfile.local 构建，无新数据库迁移。
+
 ## 裸进程部署 ymicp
 
 YMICP 是 `/query/web`、`/internal/warmup` 的无状态 HTTP 适配器。代理不写在 YMICP 配置里：API / worker 每次请求通过 `X-Workbench-Proxy-Url` 传入代理，用 `X-Workbench-Proxy-Token` 校验共享令牌。改成裸进程不改变这条链路，也不会绕过 PostgreSQL 共享预算。
@@ -291,7 +335,7 @@ FROM hunter_proxy_queries ORDER BY created_at;
 SELECT * FROM proxy_pool_settings WHERE id=1;
 ```
 
-- 手动“立即拉取”占用该语法租约，失败原因写回语法行的 `last_error`；自动来源任务每分钟检查到期来源，Hunter 默认每天刷新。不要同时运行旧版独立补池进程。
+- 既有 API 触发单语法拉取时占用该语法租约，失败原因写回语法行的 `last_error`；当前页面已移除“立即拉取”按钮。自动来源任务每分钟检查到期来源，Hunter 默认每天刷新。不要同时运行旧版独立补池进程。
 - `40204` 表示本次搜索权益积分不足；每日免费 500 不是 API 免费调用保证，也没有自动免费回退。2026-12-07 经指定国内出口做两次受控对照：049 SOCKS5 常用口与 043 电信，page_size=10 / is_web=3 / 无时间范围，均 code=200、各返回 10 条，consume_quota 均为“消耗权益积分：10”，权益余量依次 2990 / 2980；由此确认错误根因是账号 API 计费桶而非 049 的 OR 语法，未继续搜索诊断。
 - 免费与权益余额可校准本地错误零值；在途预留和当日累计账本均保留。`HUNTER_DAILY_MAX_POINTS` 默认 500，可降低为 100 控制已充值账号花费；默认每语法仍 1 页 × 10 条。未知余额 / 预算不足停止，40204 不再写入假免费余额 0。
 - 单条语法第一页 `total` 超过 5000 会被拒绝并写“语法过宽，疑似未过滤代理特征”，不会入库。HTTP 代理必须用 `protocol.banner="HTTP/1.1 200 Connection established"` 过滤；`protocol=="http"` 单独使用会匹配普通网站。

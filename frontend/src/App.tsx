@@ -18,7 +18,8 @@ const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 function parseHash() {
   const path = location.hash.replace(/^#\/?/, "") || "overview";
   if (["dashboard", "history"].includes(path)) return "tasks";
-  if (path === "proxy-settings") return "proxies";
+  if (path === "proxy-settings" || path.startsWith("proxy-settings?"))
+    return path.replace(/^proxy-settings/, "proxies");
   if (path.startsWith("results/")) return `tasks/collection/${path.slice(8)}`;
   if (path.startsWith("collection/"))
     return `tasks/collection/${path.slice(11)}`;
@@ -74,7 +75,7 @@ function Workbench({
       : page === "subdomain-sources"
         ? "子域名源与密钥"
         : page === "proxies"
-          ? "代理池与采集"
+          ? "代理池"
           : page === "settings"
             ? "系统设置"
             : "扫描任务";
@@ -101,6 +102,7 @@ function Workbench({
   else if (page === "proxies")
     content = (
       <ProxiesPage
+        route={route}
         health={overview.data?.proxies}
         onHealthChange={() => void overview.reload()}
       />

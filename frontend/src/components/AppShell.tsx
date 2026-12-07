@@ -61,7 +61,7 @@ export function AppShell({
           icon: <ApiOutlined />,
           label: "子域名源与密钥",
         },
-        { key: "proxies", icon: <DatabaseOutlined />, label: "代理池与采集" },
+        { key: "proxies", icon: <DatabaseOutlined />, label: "代理池" },
         { key: "settings", icon: <SettingOutlined />, label: "系统设置" },
       ],
     },

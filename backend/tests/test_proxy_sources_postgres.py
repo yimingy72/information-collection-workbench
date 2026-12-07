@@ -146,6 +146,36 @@ async def test_source_runs_are_idempotent_claimed_once_and_recoverable(pg_repo):
 
 
 @pytest.mark.asyncio
+async def test_authorized_inventory_preserves_boundaries_and_history_in_postgres(pg_repo, monkeypatch):
+    from app.proxy_inventory import parse_inventory, sync_inventory
+    from app.proxy_sources import service
+    from proxy_inventory_fixture import InventoryRepo, inventory_node
+
+    fixture = InventoryRepo()
+    monkeypatch.setattr(service, "probe_candidates", fixture.probe_candidates)
+    outside = (await pg_repo.upsert_source_proxy_nodes([value(ip="192.0.2.99")], "legacy-import"))[0]
+    original = dict(await pg_repo.get_proxy_pool_node(outside["id"]))
+    node = inventory_node("socks5h://operator:fixture-password@192.0.2.11:1080", ["one"])
+    alias = {**node, "proxy_url": node["proxy_url"].replace("socks5h:", "socks5:"), "sources": ["two"]}
+    first = await sync_inventory(pg_repo, "add", parse_inventory({"nodes": [node, alias]}))
+    assert (first["added"], first["duplicate"], first["checked"]) == (1, 1, 1)
+    repeat = await sync_inventory(pg_repo, "add", parse_inventory({"nodes": [node]}))
+    assert (repeat["existing"], repeat["added"], repeat["checked"]) == (1, 0, 0)
+    current, total, _ = await pg_repo.list_proxy_pool_nodes(source="two")
+    assert total == 1 and current[0]["sources"] == ["manual", "one", "two"]
+    result = await sync_inventory(pg_repo, "recheck", parse_inventory({"nodes": [node]}))
+    assert result["skipped"] == 1 and result["checked"] == 0
+    await pg_repo.pool.execute("UPDATE proxy_pool_nodes SET next_probe_at=now()-interval '1 second' WHERE id=$1", current[0]["id"])
+    result = await sync_inventory(pg_repo, "recheck", parse_inventory({"nodes": [node]}))
+    assert result["checked"] == 1 and result["ok"] == 1
+    assert dict(await pg_repo.get_proxy_pool_node(outside["id"])) == original
+    history = await pg_repo.list_proxy_source_runs(10)
+    assert len(history) == 4 and all(row["phase"].startswith("inventory_") for row in history)
+    assert all("fixture-password" not in str(dict(row)) for row in history)
+    assert await pg_repo.claim_proxy_source_run(uuid4()) is None
+
+
+@pytest.mark.asyncio
 async def test_hunter_budget_and_slots_shared_across_callers_and_persisted(pg_repo):
     repo = pg_repo
     scope = "hunter:testscope"  # test scope, no credential

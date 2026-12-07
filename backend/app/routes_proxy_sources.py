@@ -7,6 +7,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 
+from app.proxy_inventory import InvalidInventory, load_inventory, sync_inventory
+from app.proxy_inventory_access import is_inventory_admin
 from app.proxy_sources.service import ProxySourceService, run_view
 from app.repository import ProxySourceBusy
 
@@ -43,6 +45,54 @@ def failure(status: int, code: str, message: str, field: str | None = None):
 async def list_sources():
     items = await ProxySourceService(current_repo()).sources()
     return {"items": items, "total": len(items)}
+
+
+@router.get("/proxy-pool/inventory")
+async def inventory_status(request: Request):
+    if not is_inventory_admin(request):
+        return {"enabled": False, "count": None,
+                "message": "清单同步仅开放给受文件权限保护的本地管理通道；请通过 SSH 本地转发访问管理页面"}
+    try:
+        inventory = load_inventory()
+    except InvalidInventory as exc:
+        return {"enabled": False, "count": None, "message": str(exc)}
+    return {"enabled": True, "count": len(inventory.nodes),
+            "message": "运维预配置的服务端只读授权清单；日常操作无需填写节点或凭证"}
+
+
+@router.post("/proxy-pool/sync")
+async def sync_authorized_inventory(request: Request):
+    # Authentication precedes request-body parsing, file reads, repository
+    # acquisition and all network activity. Public TCP never gains this gate.
+    if not is_inventory_admin(request):
+        return failure(403, "ADMIN_CHANNEL_REQUIRED", "仅允许受保护的本地管理通道触发清单同步")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        return failure(415, "JSON_REQUIRED", "请求必须使用 application/json")
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > 512:
+            return failure(413, "INVALID_TRIGGER", "触发请求只允许 mode 字段")
+    try:
+        import json
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return failure(422, "INVALID_TRIGGER", "触发请求须为有效 JSON")
+    if not isinstance(data, dict) or set(data) != {"mode"} or data["mode"] not in ("add", "recheck"):
+        return failure(422, "INVALID_TRIGGER", "仅允许 mode=add 或 recheck，客户端不能提交节点或探测目标")
+    try:
+        inventory = load_inventory()
+    except InvalidInventory as exc:
+        return failure(503, "INVENTORY_DISABLED", str(exc))
+    try:
+        result = await sync_inventory(current_repo() if inventory.nodes else None, data["mode"], inventory)
+    except InvalidInventory as exc:
+        return failure(422, "INVALID_INVENTORY", str(exc))
+    except Exception:
+        return failure(503, "INVENTORY_UNAVAILABLE", "更新服务或记录保存不可用；请刷新列表后重试同一清单")
+    if result["status"] == "failed":
+        return JSONResponse(status_code=503, content={**result, "detail": result["errors"][0]})
+    return result
 
 
 @router.patch("/proxy-sources/{source_id}")
