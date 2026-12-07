@@ -39,8 +39,9 @@ def build_progress(run, kind, work, counts, pool, now=None):
         started = values.pop("started_at", None)
         updated = values.pop("updated_at", None)
         values.pop("stage", None)
-        duration = elapsed_ms(started, updated if terminal and updated else end) if started else elapsed
-        state = ("incomplete" if values.get("failed") else "complete") if terminal else (
+        # No fabricated whole-run duration for an uninstrumented stage.
+        duration = elapsed_ms(started, updated if terminal and updated else end) if started else 0
+        state = ("incomplete" if values.get("failed") or values.get("queued") or values.get("inflight") else "complete") if terminal else (
             "running" if values.get("discovered") else "pending"
         )
         if not terminal and pool.get("global_cooldown_until") and stage_id == "icp":
@@ -59,11 +60,13 @@ def build_progress(run, kind, work, counts, pool, now=None):
         total_providers = len(run.get("providers") or [run.get("provider", "tianyancha")])
         stage("discovery", discovery, total=total_providers, known=True)
         investment = observed.get("investment", {})
-        known = sealed and not investment.get("failed") and not discovery.get("failed") and not observed.get("_coverage", {}).get("failed")
+        known = bool(investment) and sealed and not investment.get("failed") and not discovery.get("failed") and not observed.get("_coverage", {}).get("failed")
         stage("investment", investment, total=investment.get("discovered", 0) if known else None, known=known)
         total = counts.get("total", 0)
         complete = counts.get("complete", 0) + counts.get("zero", 0)
         stage("icp", dict(discovered=total, completed=complete + counts.get("failed", 0),
+                          started_at=observed.get("_icp_span", {}).get("started_at"),
+                          updated_at=observed.get("_icp_span", {}).get("updated_at"),
                           succeeded=counts.get("complete", 0), zero=counts.get("zero", 0),
                           failed=counts.get("failed", 0), queued=counts.get("queued", counts.get("pending", 0)),
                           inflight=counts.get("inflight", 0), rate_per_sec=counts.get("recent_completed", 0) / 30),
@@ -78,9 +81,10 @@ def build_progress(run, kind, work, counts, pool, now=None):
         stage("dns", dict(discovered=persisted, completed=persisted, succeeded=persisted),
               total=persisted if known else None, known=known)
         if (run.get("options") or {}).get("http_probe", True):
+            http_known = known and counts.get("http_completed", 0) == persisted
             stage("http", dict(discovered=persisted, completed=counts.get("http_completed", 0),
                                succeeded=counts.get("http_succeeded", 0)),
-                  total=persisted if known else None, known=known)
+                  total=persisted if http_known else None, known=http_known)
     stage("persist", dict(discovered=persisted, completed=persisted, succeeded=persisted),
           total=persisted if terminal else None, known=terminal)
     pending = sum(item.queued + item.inflight for item in stages)

@@ -142,6 +142,8 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 每次投资请求先取得物理请求并发许可，再非阻塞尝试入口预算，领取后立即发送；全部无票则释放许可再等最早 not_before，避免提前付费的请求在连接队列中跨越预算窗口。ICP 自适应控制只将非正常认证的冷页当作可避免压力；原始 page_kind 窗口独立记录，日志 cold_ratio 不改口径。gate 缩小后，scheduler 优先最近成功的热会话集合；热集合无合法额度时可回退池内合法备用，不扩大预算。
 
+`_icp_span` 每个 ICP 收集器只写入开始/结束两次，记录其真实阶段跨度。未记录阶段起点的 DNS / HTTP / persist `elapsed_ms=0` 表示无可用阶段计时，不能替换为整个 run 耗时。旧任务缺少投资工作账本时总量仍为 null；旧 HTTP 结果无法证明失败尝试数时不推算最终 total。
+
 迁移 041 保存 `rate_limit_strikes`，默认冷却改为线性 8 秒递增，保留上游指定的较长等待；迁移 042 新增主体状态表和 `collection_runs.icp_retry_of / icp_retry_names`。补查 API 在同一事务内锁定父任务、去重进行中补查、复制投资与未选主体快照，校验名称属于父任务。worker 对补查仅执行 ICP 并跳过缓存读取与企业来源；父任务与原耗时不修改。主体接口服务端分页，不截断公司名；只有上游报告总数完整匹配（含 0）才进入 complete。
 
 `GET /api/v1/collection-runs/{id}/icp-companies` 按 missing / pending / empty / all 分类返回服务端分页和分类总数；`POST /api/v1/collection-runs/{id}/retry-icp` 校验原任务主体并创建补查快照。历史中缺少成功证据的主体保留 unknown，明确 total=0 才进入无备案分类。

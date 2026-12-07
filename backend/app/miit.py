@@ -23,6 +23,7 @@ from app.icp_budget import (
     icp_http_request,
 )
 from app.repository import Repository
+from app.scan_telemetry import record_work
 from app.proxy_pool import (
     ICP_PROBE_URL,
     PROXY_STATUS_DEAD,
@@ -2628,4 +2629,8 @@ async def collect_icp_from_queue(
     *, force_live: bool = False,
 ) -> list[str]:
     """Collect rolling tasks; YMICP applies authoritative shared PostgreSQL budgets."""
-    return await _collect_icp_from_queue(repo, run_id, incoming, force_live=force_live)
+    await record_work(repo, run_id, "_icp_span", "companies", "running")
+    try:
+        return await _collect_icp_from_queue(repo, run_id, incoming, force_live=force_live)
+    finally:
+        await record_work(repo, run_id, "_icp_span", "companies", "succeeded")

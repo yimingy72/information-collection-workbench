@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -96,9 +96,13 @@ def test_structured_completeness_never_depends_on_chinese_warning_text():
     assert incomplete_warnings([{"complete": True, "reason": "skipped_not_configured"}]) == 0
     assert incomplete_warnings(["source quota exhausted", "[结果不完整] missing DNS"]) == 2
     row = run(status="succeeded")
+    row['started_at'] = NOW - timedelta(seconds=60)
     progress = build_progress(row, "collection", [], dict(total=2, pending=1, failed=1), POOL)
     assert not progress.completeness.complete
     assert progress.completeness.pending_items == 1 and progress.completeness.incomplete_items == 1
+    assert all(stage.elapsed_ms == 0 for stage in progress.stages)
+    assert next(stage for stage in progress.stages if stage.id == 'investment').total is None
+    assert next(stage for stage in progress.stages if stage.id == 'icp').status == 'incomplete'
 
 
 @pytest.mark.asyncio
@@ -112,7 +116,7 @@ async def test_worker_checks_persistent_incompleteness_even_without_error_text()
 
 
 def test_048_migration_is_additive_and_parses():
-    from pglast import parse_sql
+    parse_sql = pytest.importorskip('pglast').parse_sql
     source = (Path(__file__).parents[1] / "migrations/048_scan_telemetry.sql").read_text()
     assert len(parse_sql(source)) == 7
     assert "DROP TABLE" not in source
