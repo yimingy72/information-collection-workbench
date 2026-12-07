@@ -658,3 +658,7 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 
 
 升级本次热修需应用 051 / 052，重建 `Dockerfile.local` 的 api / worker 及 `Dockerfile.ymicp` 的 YMICP，前端重新构建。同步设置所有进程 `ICP_GLOBAL_MAX_INFLIGHT`、`ICP_PAGE_TIMEOUT_SECONDS`；旧 88/60 秒 YMICP 硬超时会被新页面上限钳制。已验证健康池自动准入，旧手动入口由后台每 30 分钟补做天眼查地域验证，未通过不参与企业查询；ICP 继续按独立能力选路。无须重建数据库或清预算。
+
+### 企业任务只使用启动时入口
+
+检查任务开始后是否有正常 tyc_ok 恢复及相应入口预算增长；节点总数不能证明实际参与。运行期资格按需最多每秒刷新一次，预算等待也会重新检查；数据库读取失败应暴露错误，不以旧资格继续派发。禁用撤销生效有最多一秒缓存延迟，在途请求仍安全收尾。不要通过清预算、重启或批测全部入口来修复吞吐。回归使用 `backend/tests/test_runtime_tyc_routes.py` 与隔离 PostgreSQL；本地同图谱调度对照为 `PYTHONPATH=backend:backend/tests python backend/tests/benchmark_runtime_routes.py`，不代表线上倍数。部署仍按 Dockerfile.local 重建 api/worker，由发布方统一安排，并复测多个健康入口实际参与和总耗时。

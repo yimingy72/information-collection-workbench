@@ -69,10 +69,12 @@ def reported_total(payload: dict, *keys: str) -> int | None:
 async def all_pages(
     fetch: Callable[[int], Awaitable[tuple[list[Any], int | None]]],
     *, label: str, page_size: int, max_pages: int | None = None,
-    concurrency: int | None = None,
+    concurrency: int | Callable[[], int] | None = None,
 ) -> list[Any]:
     page_size = max(1, page_size)
-    width = max(1, concurrency or settings.provider_page_concurrency)
+    def width() -> int:
+        return max(1, (concurrency() if callable(concurrency) else concurrency)
+                   or settings.provider_page_concurrency)
     rows: dict[tuple, Any] = {}
     positions: dict[tuple, tuple[int, int]] = {}
     pages: dict[int, list[Any]] = {}
@@ -118,7 +120,7 @@ async def all_pages(
         tasks: set[asyncio.Task] = set()
 
         def fill() -> None:
-            while len(tasks) < width and not (rate_limited or blocked):
+            while len(tasks) < width() and not (rate_limited or blocked):
                 number = next(iterator, None)
                 if number is None:
                     break
@@ -145,7 +147,7 @@ async def all_pages(
         fill()
         try:
             while tasks:
-                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                done, tasks = await asyncio.wait(tasks, timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
                 for result in await asyncio.gather(*done):
                     accept(result)
                 fill()
@@ -184,10 +186,7 @@ async def all_pages(
             fail("；".join(f"第 {p} 页：{error}" for p, error in errors.items()))
         if len(rows) < expected:
             # One bounded recovery pass merges overlapping page snapshots.
-            for start in range(1, page, width):
-                await read(list(range(start, min(page, start + width))))
-                if rate_limited or blocked:
-                    break
+            await read(range(1, page))
             if inconsistent or errors or len(rows) != expected:
                 fail("分页重叠、缺页或总数变化，补全后仍未对齐")
         if len(rows) != expected:

@@ -186,3 +186,7 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 迁移 041 保存 `rate_limit_strikes`，默认冷却改为线性 8 秒递增，保留上游指定的较长等待；迁移 042 新增主体状态表和 `collection_runs.icp_retry_of / icp_retry_names`。补查 API 在同一事务内锁定父任务、去重进行中补查、复制投资与未选主体快照，校验名称属于父任务。worker 对补查仅执行 ICP 并跳过缓存读取与企业来源；父任务与原耗时不修改。主体接口服务端分页，不截断公司名；只有上游报告总数完整匹配（含 0）才进入 complete。
 
 `GET /api/v1/collection-runs/{id}/icp-companies` 按 missing / pending / empty / all 分类返回服务端分页和分类总数；`POST /api/v1/collection-runs/{id}/retry-icp` 校验原任务主体并创建补查快照。历史中缺少成功证据的主体保留 unknown，明确 total=0 才进入无备案分类。
+
+### 天眼查运行期代理快照
+
+`Repository.get_proxy_runtime_config()` 复用原手动及持久池查询；`get_runtime_config()` 委托该接口并保留其它配置读取。worker 与同步查询把精简加载器传给 provider，刷新锁合并并发读取，成功或失败快照最多缓存一秒；能力写入不一定改变 updated_at，因此直接重算资格，保留原检测 CAS。刷新与投资预算选路共用分配锁；移除客户端进入退休队列，最后一个使用者负责关闭。共享额度和拒绝冷却独立于客户端生命周期。企业 frontier 与分页窗口滚动读取容量，缩容只停止补位，取消时回收全部子任务。没有新增迁移。

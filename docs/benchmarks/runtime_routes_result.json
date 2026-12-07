@@ -1,0 +1,186 @@
+{
+  "scope": "local scheduler benchmark, not production or full-stack PG",
+  "clock_scale": 100,
+  "investment_budget": "50 per route per 60 scaled seconds",
+  "fixture_sha256": "9c9a046335529ed3c4b645d491f032350ee563b4643d4dd61ed87ccdd964780d",
+  "medians": {
+    "startup_snapshot": 679.15,
+    "runtime_refresh": 93.0214
+  },
+  "runs": [
+    {
+      "startup_snapshot": {
+        "scaled_seconds": 674.7261,
+        "entities": 1290,
+        "relationships": 1289,
+        "pages": 591,
+        "entity_hash": "fa97ce44908c31cb1a7d87dae4863b8dab0fb395210d06ec93e5ae1ba77d5755",
+        "relationship_hash": "ccf8250220e67dfe5c8836fed9b9d592f663eb0963f9e6d27a5fe9d5feee3b08",
+        "page_hash": "1b3d6c2eba772689c14cbcbc11355be27baff29d870b5be6762b1948f9e695d0",
+        "routes_used": 1,
+        "route_page_counts": [
+          591
+        ],
+        "snapshot_reads": 0,
+        "remaining_local_window_tickets": 50
+      },
+      "runtime_refresh": {
+        "scaled_seconds": 72.6403,
+        "entities": 1290,
+        "relationships": 1289,
+        "pages": 591,
+        "entity_hash": "fa97ce44908c31cb1a7d87dae4863b8dab0fb395210d06ec93e5ae1ba77d5755",
+        "relationship_hash": "ccf8250220e67dfe5c8836fed9b9d592f663eb0963f9e6d27a5fe9d5feee3b08",
+        "page_hash": "1b3d6c2eba772689c14cbcbc11355be27baff29d870b5be6762b1948f9e695d0",
+        "routes_used": 27,
+        "route_page_counts": [
+          20,
+          20,
+          20,
+          20,
+          20,
+          20,
+          20,
+          20,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          22,
+          23,
+          23,
+          23,
+          23,
+          23,
+          23,
+          40
+        ],
+        "snapshot_reads": 36,
+        "remaining_local_window_tickets": 558
+      }
+    },
+    {
+      "startup_snapshot": {
+        "scaled_seconds": 682.9713,
+        "entities": 1290,
+        "relationships": 1289,
+        "pages": 591,
+        "entity_hash": "fa97ce44908c31cb1a7d87dae4863b8dab0fb395210d06ec93e5ae1ba77d5755",
+        "relationship_hash": "ccf8250220e67dfe5c8836fed9b9d592f663eb0963f9e6d27a5fe9d5feee3b08",
+        "page_hash": "1b3d6c2eba772689c14cbcbc11355be27baff29d870b5be6762b1948f9e695d0",
+        "routes_used": 1,
+        "route_page_counts": [
+          591
+        ],
+        "snapshot_reads": 0,
+        "remaining_local_window_tickets": 49
+      },
+      "runtime_refresh": {
+        "scaled_seconds": 198.4282,
+        "entities": 1290,
+        "relationships": 1289,
+        "pages": 591,
+        "entity_hash": "fa97ce44908c31cb1a7d87dae4863b8dab0fb395210d06ec93e5ae1ba77d5755",
+        "relationship_hash": "ccf8250220e67dfe5c8836fed9b9d592f663eb0963f9e6d27a5fe9d5feee3b08",
+        "page_hash": "1b3d6c2eba772689c14cbcbc11355be27baff29d870b5be6762b1948f9e695d0",
+        "routes_used": 27,
+        "route_page_counts": [
+          20,
+          20,
+          20,
+          20,
+          20,
+          20,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          21,
+          22,
+          22,
+          22,
+          22,
+          22,
+          22,
+          22,
+          22,
+          22,
+          22,
+          22,
+          22,
+          39
+        ],
+        "snapshot_reads": 71,
+        "remaining_local_window_tickets": 216
+      }
+    },
+    {
+      "startup_snapshot": {
+        "scaled_seconds": 679.15,
+        "entities": 1290,
+        "relationships": 1289,
+        "pages": 591,
+        "entity_hash": "fa97ce44908c31cb1a7d87dae4863b8dab0fb395210d06ec93e5ae1ba77d5755",
+        "relationship_hash": "ccf8250220e67dfe5c8836fed9b9d592f663eb0963f9e6d27a5fe9d5feee3b08",
+        "page_hash": "1b3d6c2eba772689c14cbcbc11355be27baff29d870b5be6762b1948f9e695d0",
+        "routes_used": 1,
+        "route_page_counts": [
+          591
+        ],
+        "snapshot_reads": 0,
+        "remaining_local_window_tickets": 46
+      },
+      "runtime_refresh": {
+        "scaled_seconds": 93.0214,
+        "entities": 1290,
+        "relationships": 1289,
+        "pages": 591,
+        "entity_hash": "fa97ce44908c31cb1a7d87dae4863b8dab0fb395210d06ec93e5ae1ba77d5755",
+        "relationship_hash": "ccf8250220e67dfe5c8836fed9b9d592f663eb0963f9e6d27a5fe9d5feee3b08",
+        "page_hash": "1b3d6c2eba772689c14cbcbc11355be27baff29d870b5be6762b1948f9e695d0",
+        "routes_used": 27,
+        "route_page_counts": [
+          18,
+          18,
+          18,
+          18,
+          18,
+          19,
+          19,
+          19,
+          19,
+          19,
+          19,
+          19,
+          20,
+          20,
+          20,
+          21,
+          22,
+          22,
+          22,
+          22,
+          22,
+          24,
+          24,
+          24,
+          24,
+          32,
+          49
+        ],
+        "snapshot_reads": 41,
+        "remaining_local_window_tickets": 351
+      }
+    }
+  ]
+}
