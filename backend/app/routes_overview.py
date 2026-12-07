@@ -30,7 +30,12 @@ def build_progress(run, kind, work, counts, pool, now=None):
     terminal = run["status"] in TERMINAL
     end = run.get("finished_at") or now
     elapsed = elapsed_ms(run.get("started_at"), end)
-    sealed = terminal or any(row["stage"] == "_producer" and row["succeeded"] for row in work)
+    observed = {row["stage"]: row for row in work}
+    unrecorded_history = not work and (run.get("progress", 0) > 0 or counts.get("persisted", 0) > 0)
+    retry = kind == "collection" and bool(run.get("icp_retry_of"))
+    producer = observed.get("_producer", {})
+    sealed = (terminal if kind == "subdomain" else
+              retry or bool(producer.get("succeeded")) or run["status"] == "succeeded" and not producer)
     stages = []
     details = []
 
@@ -39,7 +44,7 @@ def build_progress(run, kind, work, counts, pool, now=None):
             details.append(dict(id=identifier, label=label, unit=unit,
                                 pending_items=pending, incomplete_items=incomplete))
 
-    def stage(stage_id, values, *, total=None, known=False, has_gaps=False, status=None):
+    def stage(stage_id, values, *, total=None, known=False, has_gaps=False, done=False, begun=False, status=None):
         label, unit = LABELS[stage_id]
         values = dict(values)
         started = values.pop("started_at", None)
@@ -47,13 +52,29 @@ def build_progress(run, kind, work, counts, pool, now=None):
         values.pop("stage", None)
         # No fabricated whole-run duration for an uninstrumented stage.
         duration = elapsed_ms(started, updated if terminal and updated else end) if started else 0
-        if terminal:
-            unfinished = has_gaps or any(values.get(key) for key in ("failed", "queued", "inflight"))
-            state = "incomplete" if unfinished else "complete"
+        executed = begun or any(values.get(key) for key in ("completed", "succeeded", "zero", "failed", "inflight"))
+        waiting = values.get("queued", 0) + values.get("inflight", 0)
+        failures = values.get("failed", 0)
+        unfinished = (has_gaps or failures or waiting
+                      or values.get("completed", 0) < values.get("discovered", 0)
+                      or known and values.get("completed", 0) < (total or 0))
+        if done and not unfinished:
+            state = "complete"
+        elif terminal:
+            if not executed and not has_gaps:
+                # Missing historical telemetry cannot prove a successful stage.
+                state = "unknown" if run["status"] == "succeeded" or unrecorded_history else "not_started"
+            elif failures and failures == values.get("completed") and not waiting and not has_gaps:
+                state = "failed"
+            elif run["status"] == "cancelled" and not failures and not has_gaps:
+                state = "cancelled"
+            else:
+                state = "incomplete"
         else:
-            state = "running" if values.get("discovered") else "pending"
+            state = "running" if executed and run["status"] != "queued" else "pending"
         state = status or state
-        if not terminal and pool.get("global_cooldown_until") and stage_id == "icp":
+        if (stage_id == "icp" and state in {"pending", "running"} and run["status"] == "running"
+                and waiting and pool.get("global_cooldown_until")):
             state = "cooling"
         stages.append(PipelineStage(
             id=stage_id, label=label, unit=unit, status=state, total=total,
@@ -63,19 +84,22 @@ def build_progress(run, kind, work, counts, pool, now=None):
             **values,
         ))
 
-    observed = {row["stage"]: row for row in work}
     if kind == "collection":
         discovery = observed.get("discovery", {})
         total_providers = len(run.get("providers") or [run.get("provider", "tianyancha")])
-        stage("discovery", discovery, total=total_providers, known=True)
+        discovery_done = discovery.get("completed", 0) >= total_providers and not discovery.get("failed")
+        stage("discovery", discovery, total=total_providers, known=True, done=discovery_done,
+              status="skipped" if retry else None)
         detail("discovery", "企业发现", "source", pending=discovery.get("queued", 0) + discovery.get("inflight", 0),
                incomplete=discovery.get("failed", 0))
         investment = observed.get("investment", {})
         coverage_gaps = observed.get("_coverage", {}).get("failed", 0)
-        known = (bool(investment) and sealed and not coverage_gaps and not discovery.get("failed")
+        investment_applicable = not retry and "invest" in (run.get("fields") or ["invest"])
+        known = (bool(investment) and sealed and discovery_done and not coverage_gaps
                  and not any(investment.get(key) for key in ("failed", "queued", "inflight")))
         stage("investment", investment, total=investment.get("discovered", 0) if known else None, known=known,
-              has_gaps=bool(coverage_gaps))
+              has_gaps=bool(coverage_gaps), done=known,
+              status="skipped" if not investment_applicable else None)
         detail("investment", "投资分页", "page", pending=investment.get("queued", 0) + investment.get("inflight", 0),
                incomplete=investment.get("failed", 0))
         detail("investment_coverage", "投资总量核验（不含已计失败页）", "company", incomplete=coverage_gaps)
@@ -87,7 +111,9 @@ def build_progress(run, kind, work, counts, pool, now=None):
                           succeeded=counts.get("complete", 0), zero=counts.get("zero", 0),
                           failed=counts.get("failed", 0), queued=counts.get("queued", counts.get("pending", 0)),
                           inflight=counts.get("inflight", 0), rate_per_sec=counts.get("recent_completed", 0) / 30),
-              total=total if sealed else None, known=sealed, has_gaps=bool(counts.get("unknown")))
+              total=total if sealed else None, known=sealed, has_gaps=bool(counts.get("unknown")),
+              begun=bool(observed.get("_icp_span")),
+              done=sealed and (total > 0 or run["status"] == "succeeded"))
         icp = stages[-1]
         detail("icp", "ICP备案", "company", pending=icp.queued + icp.inflight, incomplete=icp.failed)
         detail("icp_unknown", "ICP 历史待核验", "company", incomplete=counts.get("unknown", 0))
@@ -106,8 +132,11 @@ def build_progress(run, kind, work, counts, pool, now=None):
         stage("subdomain_sources", dict(discovered=roots, completed=run.get("progress", 0),
                                         succeeded=verified_roots,
                                         failed=incomplete_roots, queued=remaining, source_counts=source_counts),
-              total=roots, known=True, has_gaps=bool(source_incomplete or source_pending),
-              status="unknown" if terminal and source_unverified and not remaining else None)
+              total=roots, known=True,
+              has_gaps=bool(source_incomplete or source_pending or run["status"] == "succeeded" and remaining),
+              done=terminal and not remaining,
+              status="unknown" if terminal and source_unverified and not remaining else
+                     "incomplete" if terminal and (source_incomplete or source_pending) else None)
         detail("subdomain_roots", "根域处理", "root", pending=remaining)
         detail("subdomain_sources", "来源执行", "source_execution", pending=source_pending, incomplete=source_incomplete)
         if terminal and source_unverified:
@@ -119,14 +148,15 @@ def build_progress(run, kind, work, counts, pool, now=None):
         persisted = counts.get("persisted", 0)
         known = terminal and run["status"] == "succeeded"
         stage("dns", dict(discovered=persisted, completed=persisted, succeeded=persisted),
-              total=persisted if known else None, known=known)
+              total=persisted if known else None, known=known, done=terminal and (persisted > 0 or known))
         if (run.get("options") or {}).get("http_probe", True):
             http_known = known and counts.get("http_completed", 0) == persisted
             stage("http", dict(discovered=persisted, completed=counts.get("http_completed", 0),
                                succeeded=counts.get("http_succeeded", 0)),
-                  total=persisted if http_known else None, known=http_known)
+                  total=persisted if http_known else None, known=http_known, done=terminal and (persisted > 0 or known))
+    persist_done = terminal and (persisted > 0 or run["status"] == "succeeded" and sealed)
     stage("persist", dict(discovered=persisted, completed=persisted, succeeded=persisted),
-          total=persisted if terminal else None, known=terminal)
+          total=persisted if persist_done else None, known=persist_done, done=persist_done)
     pending = sum(item.queued + item.inflight for item in stages)
     incomplete = sum(item.failed for item in stages)
     incomplete += observed.get("_coverage", {}).get("failed", 0)
@@ -143,7 +173,8 @@ def build_progress(run, kind, work, counts, pool, now=None):
     return PipelineProgress(
         run_id=run["id"], run_kind=kind, status=run["status"], observed_at=now,
         elapsed_ms=elapsed, producer_sealed=sealed, stages=stages,
-        completeness=dict(complete=terminal and run["status"] == "succeeded" and not pending and not incomplete,
+        completeness=dict(complete=terminal and run["status"] == "succeeded" and not pending and not incomplete
+                          and all(item.status in {"complete", "skipped"} for item in stages),
                           pending_items=pending, incomplete_items=incomplete, details=details),
         pool=dict(routable=pool["routable"], healthy=pool["ready"], cooling=pool["cooling"],
                   dead=pool["dead"], active_lanes=pool["active_lanes"]),
