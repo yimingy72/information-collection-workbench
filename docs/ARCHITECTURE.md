@@ -36,11 +36,11 @@
 
 企业数据源按出口隔离客户端：天眼查的 `_clients[route]` 为每条出口持有一个 `AsyncClient`，请求前先选出口、再用该出口的 client 发送，投资预算票、302004 恢复窗口与 419/418 封禁冷却都以这同一条出口为键；多出口轮换只移动游标，单出口轮换重建该出口连接，处于冷却的出口会被新请求跳过。投资页收到 302004 时只冷却该出口，并在同一逻辑请求内换未冷却出口重试（上限 `TIANYANCHA_INVEST_QUOTA_RETRIES`）；同一出口连续 302004 会按 51 / 102 / 204 … 秒加倍冷却，成功清零，只有所有出口都冷却才抛配额用尽。`state=mustlogin` 仍是真登录墙，不重试、不换出口。不能把整份路由列表交给 `ProxyPoolTransport`：它在内部轮询所有出口，记账出口与实际出包出口会不一致。
 
-子域名被动来源和 HTTP 探测分别持有使用相同路由列表的客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
+子域名各来源按所选区域使用检测成功的手动代理，HTTP 探测使用同一手动池；客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
 
 ## Hunter 自动代理池
 
-`hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 复用 `subdomain_api_settings.hunter_key`，不新增明文副本。
+`hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 统一通过 `repository.get_hunter_api_key()` 解密 `subdomain_source_settings`，旧表秘密列事务迁移后清空，不保留可独立更新的副本。
 
 迁移 044 删除 043 早期草稿中的三条过宽 HTTP 语法，并在已升级库中补写 CONNECT 过滤语法。`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 `enabled` 且 `status <> 'dead'` 的手动节点（按健康排序），再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。自动池节点同样只在连续失败达到其 `failure_threshold` 后才标 `dead`，单次探测失败不隔离。
 
@@ -104,13 +104,14 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 ## 子域名与实时结果
 
-- 主域名最多 200 个，进程共享根域名 / DNS / HTTP 并发 5 / 64 / 20，HTTP 队列容量 40。DNS 专用线程池 64，暂时失败重试一次，持续失败报告缺口。
-- `process_root_safely` 仅将域名级 `DNSLookupError` 转为带根域名的 `[结果不完整]` 提示，避免泛解析预检异常取消整批任务；该根域名暂停，其他根域名继续。取消、租约失效、持久化错误仍向上传播；仅正常结束或明确记录域名级失败后增加已处理数，不在 finally 中计数。
-- 来源缓存默认 6 小时，旧完整性算法缓存不复用。FOFA / Hunter 仅配置 Key 后参与；达到请求额度但仍有未读页时保留候选并标记不完整。
-- DNS 先批量 upsert，HTTP 随后更新；逐跳校验公共 IP，正文只提取同主域名引用，不保存正文。
-- 关系、ICP、子域名结果与状态变更触发 PostgreSQL `NOTIFY`；API 用一条共享监听连接唤醒 SSE，15 秒保底核对，监听失败回退短轮询。
-- 企业先读快照再增量，完成校准。子域名打开先读一页，运行中按结果 ID 合并 SSE 更新；完成后服务端分页 / 筛选 / 分类总数，导出再拉全量。
-- 历史列表 / 详情互斥显示。结果表虚拟滚动，表格和导出代码延迟加载。
+- 新模块 `subdomain_engine/base.py, catalog.py, registry.py, collectors.py` 固定注册来源，AsyncIterator 逐页产出；`subdomains.py` 保留旧对外符号。目录标注支持 / 实验 / 退役，退役源不能派发，缺必填 Key 不出网。
+- `pipeline.py` 根并发 5；整根生命周期共用 4096 容量 DNS 队列、128 异步 DNS 并发，DNS 有效结果即时合批写库；数据库结果充当独立 HTTP 队列（容量 128 / 并发 20）的持久待办。来源只等待 DNS 队列反压，不等待 HTTP；完成屏障等待所有来源、DNS、正在刷写的批次与 HTTP enrichment。
+- `dns.py` 使用 dnspython 原生异步系统 resolver，读取系统配置，A / AAAA 并行、CNAME / TTL 缓存、短负缓存、singleflight、临时错误重试一次；无 getaddrinfo 线程或 Alidns HTTP。根级与实际嵌套父级按三个随机探针检测泛解析；CDN 采用版本化 CNAME 后缀证据。
+- HTTP 只走检测成功的手动代理。Hunter 严格 cn_pool；每来源 / 每页 / 测试通过 PostgreSQL `subdomain_source_state` 共享最小间隔与 429 冷却（包括 LeakIX x-limited-for），不轮换硬绕过。Hunter 复用共享 helper；与代理轨合入后还共用 helper 的账户预算。
+- HTTP 存活 / 元数据逐跳限制授权域与 80/443，先解析公共 IP，再通过代理访问该固定 IP 并保留 Host / TLS SNI，防止代理端二次 DNS 重绑定；正文有限读取，只提取范围内名字，不保存正文。
+- 来源缓存按版本与 auth_scope 区分，匿名 Netlas 不复用 Key 权限缓存；只有分页读完且无截断才缓存。来源统计在 `subdomain_run_sources` 记录结构化状态与安全错误；worker 由结构化完整性决定 partial，不依赖中文警告内容。
+- `subdomain_sources.py` Fernet 加密源级秘密，envelope 绑定 source_id；公开字段独立保存。PATCH / DELETE 原子 revision CAS，If-Match 过期 412；临时凭证测试不保存，过时测试不能覆盖新配置。旧设置与 Hunter 池统一读加密入口。
+- 关系、ICP、子域名结果与状态变更触发 PostgreSQL NOTIFY；SSE 按 stream_seq 合并 DNS / HTTP 更新。页面首开只读一页，完成后分页，导出再拉全量；保持列表与详情互斥。
 
 ## 主要表
 
@@ -125,9 +126,12 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 | `proxy_pool_settings` | 拉取 / 复检间隔、探测并发、失败阈值、清理天数与最近任务状态 |
 | `icp_company_queries` | 按任务与企业保存待查 / 运行 / 完整 / 不完整状态、数量、尝试与原因 |
 | `icp_egress_budgets` | 各入口请求历史、入口 / 全局冷却、在途租约 |
-| `subdomain_api_settings` | FOFA / Hunter 凭证 |
+| `subdomain_api_settings` | 旧接口兼容表；050 应用事务迁移后秘密列清空，不再作为配置真相 |
+| `subdomain_source_settings` | enabled、proxy_mode、公开字段、Fernet 密文、配置与凭证 revision、安全 last_test |
+| `subdomain_source_state` | 跨任务 / 进程每来源请求间隔与共享冷却；换 Key / 重启不清零 |
+| `subdomain_run_sources` | 每根 / 来源页数、请求、候选、缓存、覆盖、完整性与安全错误，写入校验任务租约 |
 | `icp_company_cache` | 经数量证明的完整企业 ICP 快照 |
-| `subdomain_results` / `subdomain_source_cache` | DNS / HTTP 结果与来源缓存 |
+| `subdomain_results` / `subdomain_source_cache` | DNS / HTTP 结果、sources 并集、stream_seq、CDN / 泛解析证据与按 auth_scope 隔离的完整来源缓存 |
 | `serverless_proxy_settings` | 保留历史云数据，不参与当前查询路由 |
 
 停止任务释放租约并收拢采集协程，保留已保存结果。API 不提供账号体系或租户隔离，只应部署在本机或受控私网。

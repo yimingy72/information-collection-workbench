@@ -267,7 +267,7 @@ ORDER BY created_at;
 
 ## Hunter 自动代理池
 
-“基础配置 → 代理池配置”中的 Hunter 区使用 `subdomain_api_settings.hunter_key`（与子域名数据源共用），页面只显示 `****` 加后四位。拉取需要至少一个检测通过的国内出口代理；没有代理时会明确报错，不会直连 Hunter。
+“基础配置 → 代理池配置”中的 Hunter 区通过 `repository.get_hunter_api_key()` 读取与子域名数据源共用的加密凭证，API 只回传已配置布尔值，不显示密钥片段。拉取需要至少一个检测通过的国内出口代理；没有代理时会明确报错，不会直连 Hunter。
 
 只读检查：
 
@@ -385,9 +385,9 @@ FROM subdomain_source_cache ORDER BY refreshed_at DESC LIMIT 30;
 
 ICP 非零完整缓存默认 24 小时，明确成功的零结果为 6 小时。数量或版本不匹配强制实时查询，不从旧历史任务回填。被动来源缓存默认 6 小时；429 只冷却来源，不通过轮换代理重试。FOFA / Hunter 未配置 Key 时完全跳过。
 
-子域名普通可选来源失败只记提示；确认分页缺口或 DNS 持续暂时失败时标记部分成功。HTTP 探测与 DNS 发现分队列，慢网站不应阻塞已解析结果入库。
+子域名所选来源失败、分页缺口或 DNS 持续暂时失败通过结构化状态标记部分成功；未配置 / 未启用来源记 skipped。HTTP 探测与 DNS 发现分队列，慢网站不应阻塞已解析结果入库。
 
-若错误包含 `DNS 超时或暂时失败` / `Temporary failure in name resolution`，先检查 worker 的系统解析器与 Docker DNS 转发。泛解析检测中的随机 `of-...` 名称用于识别泛解析，其暂时失败不等于目标没有子域名。该异常只暂停对应根域名并记为 `[结果不完整]`，不会取消其余根域名；已取消、未完成的根域名不计入已处理数。旧版本已中断的历史任务保留原结果，修复不会把它改成查询成功，需按授权范围重新发起查询。
+若错误包含 `DNS 超时或暂时失败` / `Temporary failure in name resolution`，先检查 worker 的系统解析器与 Docker DNS 转发。泛解析检测中的随机 `of-...` 名称用于识别泛解析，其暂时失败不等于目标没有子域名。该异常只标记受影响候选的解析缺口与任务不完整，不作为 NXDOMAIN；仍继续其他候选和根域名。取消 / 失租会终止在途工作，未完成根域名不计入已处理数。旧版本已中断的历史任务保留原结果，修复不会把它改成查询成功，需按授权范围重新发起查询。
 
 ## SSE 与前端
 
@@ -518,3 +518,29 @@ curl -fsS http://127.0.0.1:8000/api/health
 ```
 
 检查服务健康、静态资源、只读结果接口、端口绑定和迁移数量即可，不需要为了部署验证再发起完整第三方查询。`.env` 和备份保持 600 权限；不要把后台没有账号保护的接口直接暴露到公网。
+
+## 子域名凭证迁移 050 与恢复
+
+升级前结束查询、停止所有旧 API / worker，备份数据库，并为新 API 与 worker 注入同一个 `SUBDOMAIN_CREDENTIALS_KEY` 或挂载同一 `SUBDOMAIN_CREDENTIALS_KEY_FILE`。可用 `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` 在受控终端生成密钥，再放入部署环境的 secret 配置；不要把输出贴到工单、日志或 Git。现有 compose 需通过部署环境覆盖文件为两个容器传入该环境项，或挂载同一个 0600 secret 文件；容器内各自生成开发密钥不可用于生产。
+
+050 只建表，旧 FOFA / Hunter 明文由应用首次读取时在同一事务中加密迁入、清空旧列。新表存在后，旧表不再参与密钥读写；DELETE 不会复活旧密钥。迁移失败回滚整个事务，不把明文复制到新表。不允许仍运行旧应用向旧列继续写入。
+
+生产默认不自动生成密钥。开发 / 单机测试须明确 `SUBDOMAIN_CREDENTIALS_ENV=development` 或 `test`，稳定密钥写入 0600 本地文件；路径可用 `SUBDOMAIN_CREDENTIALS_DEV_KEY_FILE` 指定。API / worker 共用文件；文件丢失、主密钥不同或密文损坏返回 503 `CREDENTIALS_CORRUPTED` / `CREDENTIALS_KEY_UNAVAILABLE`，停止写入并恢复匹配的备份密钥。不能靠重启生成新密钥解开旧密文。密钥必须随数据库备份单独保管。
+
+后端改动本地重建：
+
+```bash
+docker build -f Dockerfile.local -t asset-workbench-api:latest .
+docker compose -p asset-workbench up -d --no-build api worker
+```
+
+确保本地前端构建目录已按原流程准备，且两个服务使用新镜像与相同 secret 配置。只读检查目录与旧设置的 configured 状态；不要打印内部 runtime_config，也不要为验收而实弹调用收费来源。没有可用自建代理时新任务被阻止；Hunter 需要显式 cn 区域标记，unknown 不自动归为国内，且不探测出口 IP。
+
+验证与离线基准：
+
+```bash
+/tmp/workbench-test-venv/bin/python -m pytest backend/tests -q
+PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdomain_stream.py --repeats 3 --output /tmp/subdomain-stream-benchmark.json
+```
+
+基准从 git 对象 34f8585 加载旧实现，输入 13 来源、20% 跨源重复与 50 ms HTTP 夹具，核对结果和 sources 并集零丢失；分别报告首条持久化、90% DNS 与全流程耗时。大批量 HTTP 占主导时总体吞吐仍受 20 并发约束，不承诺所有负载都达到 10 倍。DNS 记录 / SRV 回放单独核验旧 26 HTTP / 根、新 0 HTTP / 根。测试全部使用离线夹具；隔离数据库测试仍需 WORKBENCH_TEST_DATABASE_URL。

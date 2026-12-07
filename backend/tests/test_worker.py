@@ -11,11 +11,11 @@ from app.collector import RunSpec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warnings, expected", [
-    (["source timeout"], "succeeded"),
-    (["[结果不完整] more pages remain"], "partial"),
+@pytest.mark.parametrize("warnings, incomplete, expected", [
+    (["source timeout"], False, "succeeded"),
+    (["more pages remain"], True, "partial"),
 ])
-async def test_worker_distinguishes_optional_source_failure_from_confirmed_gaps(monkeypatch, warnings, expected):
+async def test_worker_distinguishes_optional_source_failure_from_confirmed_gaps(monkeypatch, warnings, incomplete, expected):
     class Repo:
         claimed = False
         finished = []
@@ -33,7 +33,11 @@ async def test_worker_distinguishes_optional_source_failure_from_confirmed_gaps(
             self.finished.append(status)
 
     async def collect(*args, **kwargs):
-        return warnings
+        from app.subdomain_engine.pipeline import CollectionWarnings
+        result = CollectionWarnings()
+        result.extend(warnings)
+        result.incomplete = incomplete
+        return result
 
     monkeypatch.setattr(worker, "collect_subdomains", collect)
     repo = Repo()

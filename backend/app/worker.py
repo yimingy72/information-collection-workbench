@@ -261,10 +261,10 @@ async def _handle_subdomain_run(repo: Repository, run: asyncpg.Record, leases: L
             lease_id=lease_id,
         )
         discovered = await repo.subdomain_result_count(run_id)
-        # Optional public sources failing (429/timeout/network) is expected.
-        # Keep those notes on the run, but only mark partial when nothing
-        # resolvable was found after every discovery method finished.
-        incomplete = any("[结果不完整]" in warning for warning in warnings)
+        # Completeness is structural, never inferred from translated strings.
+        incomplete = bool(getattr(warnings, "incomplete", False))
+        if hasattr(repo, "subdomain_run_incomplete"):
+            incomplete = incomplete or await repo.subdomain_run_incomplete(run_id)
         status = "succeeded" if not incomplete and (discovered or not warnings) else "partial"
         await repo.finish_subdomain_run(
             run_id, status, warnings, None,
