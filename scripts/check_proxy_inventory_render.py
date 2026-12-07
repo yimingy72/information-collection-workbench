@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -23,7 +23,7 @@ NODE = {"proxy_url": "http://192.0.2.11:8080", "sources": ["fixture-ui"],
 def api(path, data=None):
     request = Request(BASE + path, data=json.dumps(data).encode() if data is not None else None,
                       headers={"Content-Type": "application/json"})
-    with urlopen(request) as response:
+    with build_opener(ProxyHandler({})).open(request, timeout=30) as response:
         return json.load(response)
 
 
@@ -32,11 +32,13 @@ def main():
     parser.add_argument("--chromium", default="/opt/google/chrome/chrome")
     parser.add_argument("--output", type=Path, default=Path("/tmp/proxy-inventory-render"))
     args = parser.parse_args()
+    expect.set_options(timeout=30000)
     args.output.mkdir(parents=True, exist_ok=True)
     api("/fixture/reset", {"seed": True})
     with sync_playwright() as playwright, TemporaryDirectory() as temp:
         browser = playwright.chromium.launch(executable_path=args.chromium, headless=True, args=["--no-sandbox"])
         context = browser.new_context(viewport={"width": 1440, "height": 1100})
+        context.set_default_timeout(60000)
         page = context.new_page()
         errors, external, mutations, requests = [], [], [], []
         page.on("pageerror", lambda error: errors.append(str(error)))

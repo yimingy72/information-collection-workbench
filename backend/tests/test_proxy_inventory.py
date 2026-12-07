@@ -99,7 +99,7 @@ async def test_entire_inventory_is_validated_before_any_probe_or_write(repo):
 
 @pytest.mark.asyncio
 async def test_api_validation_and_unavailable_response_do_not_reflect_credentials(repo):
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://fixture") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://fixture", trust_env=False) as client:
         invalid = inventory_node("http://username:secret@fixture.test:broken")
         response = await client.post("/api/v1/proxy-pool/sync", json=payload([invalid]))
         assert response.status_code == 422
@@ -141,7 +141,7 @@ async def test_cli_and_button_api_have_identical_results_with_local_fixture(repo
             repo.nodes.clear()
             repo.cooling.clear()
             repo.broken = failed_repo
-            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
                 button = (await client.post("/api/v1/proxy-pool/sync", json=payload(nodes, mode))).json()
             repo.nodes.clear()
             repo.cooling.clear()

@@ -38,7 +38,7 @@ python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json 
 python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json --mode recheck --api-base http://127.0.0.1:8000
 ```
 
-空清单不操作任何节点；复查的缺失项不新增，清单外不删除，不依据历史导入 / 来源标签视为获授权。完整成功退出 0，部分完成或失败退出 1。`skipped` 表示未到期、冷却、已有租约等未发检测项；`missing` 表示复查清单中的缺失节点。503 / 超时时可能已有部分结果，先刷新列表再重试同一清单；不要清预算或冷却来重试。近期结果在既有 `proxy_source_runs` 中，`phase` 为 `inventory_add / inventory_recheck`，不保存原清单、凭证或授权记录原文。
+空清单不操作任何节点；复查的缺失项不新增，清单外不删除，不依据历史导入 / 来源标签视为获授权。完整成功退出 0，部分完成或清单 / 服务失败退出 1，命令参数错误退出 2。`skipped` 表示未到期、冷却、已有租约等未发检测项；`missing` 表示复查清单中的缺失节点。503 / 超时时可能已有部分结果，先刷新列表再重试同一清单；不要清预算或冷却来重试。近期结果在既有 `proxy_source_runs` 中，`phase` 为 `inventory_add / inventory_recheck`，不保存原清单、凭证或授权记录原文。
 
 来源设置中的开关仍控制既有后台调度，Hunter 已启用且配置 Key 后会按原计划消耗额度；页面不再提供全渠道采集或立即拉取按钮。打开来源 / 规则 / 调度设置和刷新状态不查询余额。本次无需新迁移或环境变量；交付只在本机 fixtures 验证，没有部署生产。
 
