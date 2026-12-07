@@ -380,3 +380,5 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)；
 ### 运行中的天眼查入口恢复
 
 企业查询按需刷新代理资格快照，同一 provider 最多每秒读取一次精简代理配置。原配置入口通过正常 tyc_ok 检测后可以参与尚未完成的任务；未验证入口不获准加入。企业及分页并发随当前可用容量补位，仍受既有全源上限约束，投资每入口 50/min 预算与冷却不重置。
+
+ICP 运行日志新增 `icp_phase`、`icp_queue_take`、`icp_input_batch` 和 YMICP `icp_budget_timing`，用于区分输入等待、排队、路由等待、页面服务与落库；不改变缓存 TTL、认证、限流或结果完整性规则。详见运维文档的 ICP 耗时归因。

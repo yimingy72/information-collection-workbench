@@ -2,12 +2,50 @@ from __future__ import annotations
 
 from uuid import uuid4
 import asyncio
+import json
+import logging
 
 import httpx
 import pytest
 
 from app import miit
 from proxy_helpers import proxy_config
+
+
+@pytest.mark.asyncio
+async def test_phase_telemetry_preserves_cancellation_and_error(caplog):
+    run_id = uuid4()
+    caplog.set_level(logging.INFO, logger="app.miit")
+    for error in (asyncio.CancelledError(), miit.IcpPageError("private diagnostic")):
+        with pytest.raises(type(error)):
+            with miit._icp_phase(run_id, "adapter_request", company="fixture"):
+                raise error
+    events = [json.loads(record.message.split("=", 1)[1]) for record in caplog.records]
+    assert [event["outcome"] for event in events] == ["CancelledError", "IcpPageError"]
+    assert all(event["run_id"] == str(run_id) and event["elapsed_seconds"] >= 0
+               and event["started_at"] > 0 for event in events)
+    assert "private diagnostic" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_collection_telemetry_covers_zero_and_queue_without_changing_result(monkeypatch, caplog):
+    async def fetch(*args, **kwargs):
+        return {"rows": [], "pages": 1, "total": 0}
+
+    caplog.set_level(logging.INFO, logger="app.miit")
+    monkeypatch.setattr(miit, "_fetch_page", fetch)
+    repo = CacheRepo()
+    assert await miit._collect_icp(repo, uuid4(), ["fixture"]) == []
+    events = [json.loads(record.message.split("=", 1)[1]) for record in caplog.records
+              if record.message.startswith("icp_phase=")]
+    assert {event["phase"] for event in events} >= {
+        "input_wait", "cache_restore", "lane_wait", "route_wait",
+        "adapter_request", "persist_complete", "company_attempt",
+    }
+    assert len(repo.cache_writes) == 1 and repo.cache_writes[0][2] == 0
+    queue = [json.loads(record.message.split("=", 1)[1]) for record in caplog.records
+             if record.message.startswith("icp_queue_take=")]
+    assert len(queue) == 1 and queue[0]["queue_seconds"] >= 0
 
 
 @pytest.mark.asyncio

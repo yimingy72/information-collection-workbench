@@ -662,3 +662,16 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 ### 企业任务只使用启动时入口
 
 检查任务开始后是否有正常 tyc_ok 恢复及相应入口预算增长；节点总数不能证明实际参与。运行期资格按需最多每秒刷新一次，预算等待也会重新检查；数据库读取失败应暴露错误，不以旧资格继续派发。禁用撤销生效有最多一秒缓存延迟，在途请求仍安全收尾。不要通过清预算、重启或批测全部入口来修复吞吐。回归使用 `backend/tests/test_runtime_tyc_routes.py` 与隔离 PostgreSQL；本地同图谱调度对照为 `PYTHONPATH=backend:backend/tests python backend/tests/benchmark_runtime_routes.py`，不代表线上倍数。部署仍按 Dockerfile.local 重建 api/worker，由发布方统一安排，并复测多个健康入口实际参与和总耗时。
+# ICP 耗时归因（Item 74）
+
+统一实测时保留 worker 与 YMICP 的逐条结构化日志及时间戳，不只保留汇总计数：
+
+- `icp_phase`：`run_id`、`company`（主体阶段）、`phase`、`started_at`（Unix 秒）、`elapsed_seconds`（单调时钟）、`outcome`（正常返回或异常类）。阶段包括 input_wait、register、cache_restore、lane_wait、route_wait、adapter_request、persist_complete、company_attempt、cooldown_wait、retry_backoff。company_attempt 包含子阶段，不能相加；其 ok 仅表示正常返回，业务结果仍以主体终态为准。
+- `icp_input_batch`：批量输入数、命中数、实时数、现有 pending、force_live。`input_wait` 表示消费者等待输入，只有同期无积压/在途时才支持上游饥饿判断，且不包含上游入队前的计算时间。
+- `icp_queue_take`：主体每次入队到取出秒数、队列大小、是否第二轮。重入队会重置计时，等待车道和冷却另记；首轮/二轮重试边界结合既有 `icp_company_retry_round` 日志。
+- `adapter_request` 包含本地 HTTP、适配器预算等待、认证与业务请求，记录失败和取消，路由仅记录本轮索引/代数。YMICP `icp_budget_timing` 进一步区分调用 limiter 后到 operation 入口的 budget_wait_seconds，以及 operation_and_release_seconds（配置复核、认证、业务、本地处理、释放）。operation_entered=false 表示预算期间已失败/取消；初次配置查验在此计时外。
+- 既有 `icp_page_fetch` / `icp_page_result` 保留 cold/warm、auth_reason、timings_ms（auth/query）；认证和 query 内仍包含物理 HTTP 的共享预算等待，不能称为纯网络耗时。失败可能没有认证子阶段诊断；不要将缺失值补零。跨服务通过主体、页号与日志时间关联；并发任务同主体时不能唯一关联，需保留单任务采样条件。
+
+并发 span 总和不是墙钟；进度中的 inflight 是运行主体数，不等于有效页面租约数。稀疏租约采样峰值不是实际峰值。持久化 span 当前只单列完整结果路径，部分结果/失败状态写入包含于主体 span。未增加数据库计数、改变 24/6 小时缓存 TTL 或认证/限流合同。日志不新增代理凭据、Cookie 或认证 token。
+
+此变更含 YMICP 预算包装日志，后续授权部署需同时重建 worker/API（Dockerfile.local）和 YMICP 镜像；只更新 worker 会缺少预算分解。本地无 Docker 的验证环境可用隔离 PostgreSQL 与 MockTransport，不代表验证了真实镜像和网络吞吐。
