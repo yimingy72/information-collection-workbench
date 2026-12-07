@@ -1,6 +1,7 @@
 """Connection-check attribution on a loopback HTTP service; no upstream traffic."""
 import json
 import socket
+import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from ipaddress import ip_address
@@ -103,6 +104,18 @@ async def test_legacy_success_still_requires_existing_business_evidence(monkeypa
     async with local_http(200, {"state": "ok", "data": {"companyList": []}}) as (route, seen):
         assert await prober.verify_tianyancha(route) is True
     assert len(seen) == 1 and seen[0][0] == "GET"
+
+
+@pytest.mark.asyncio
+async def test_configuration_exception_stays_unknown_and_cannot_leak_into_traceback(monkeypatch, caplog):
+    def invalid_config(route):
+        raise ValueError("private-proxy-password")
+
+    monkeypatch.setattr(prober, "proxy_http_transport", invalid_config)
+    with pytest.raises(prober.TianyanchaCapabilityError) as caught:
+        await prober.verify_tianyancha("http://configured.invalid:8080")
+    assert caught.value.available is None and "ValueError" in str(caught.value)
+    assert "private-proxy-password" not in "".join(traceback.format_exception(caught.value)) + caplog.text
 
 
 class ManualRepo:

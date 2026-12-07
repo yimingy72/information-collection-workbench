@@ -79,7 +79,7 @@ async def verify_tianyancha(route: str) -> bool:
         # Fixed diagnostics only: upstream text/exception URLs can contain secrets.
         error = TianyanchaCapabilityError(f"检查未完成（{type(exc).__name__}）")
         log.warning("%s", error)
-        raise error from exc
+        raise error from None
     except TianyanchaCapabilityError as exc:
         log.warning("%s", exc)
         raise
