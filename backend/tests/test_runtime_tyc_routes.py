@@ -127,9 +127,10 @@ async def test_revoke_drains_inflight_and_rejects_new_work(pg_repo, monkeypatch,
             await asyncio.wait_for(entered.wait(), 2)
             client = source._clients[route]
             if revoke == "disable":
-                await pg_repo.pool.execute("UPDATE manual_proxy_nodes SET enabled=false,updated_at=clock_timestamp() WHERE id=$1", row["id"])
+                await pg_repo.pool.execute("UPDATE manual_proxy_nodes SET enabled=false,tyc_ok=false,updated_at=clock_timestamp() WHERE id=$1", row["id"])
                 # An old capability completion cannot overwrite a new revision.
                 await pg_repo.set_manual_proxy_tyc_result(row["id"], True, row["updated_at"])
+                assert not (await pg_repo.get_manual_proxy(row["id"]))["tyc_ok"]
             elif revoke == "delete":
                 await pg_repo.pool.execute("DELETE FROM manual_proxy_nodes WHERE id=$1", row["id"])
             else:
