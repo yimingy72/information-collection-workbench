@@ -1630,12 +1630,12 @@ class Repository(ScanTelemetryRepository):
             "UPDATE manual_proxy_nodes SET region_hint=$2,updated_at=now() WHERE id=$1", proxy_id, region_hint)
 
     async def set_manual_proxy_tyc_result(self, proxy_id, success: bool | None, revision, *, error: str = "") -> None:
-        # NULL means the check is inconclusive, not an observed business denial.
-        # Keep the routing flag fail-closed and the existing UI's pending marker.
+        # NULL is inconclusive and never grants access. Record every attempt so
+        # an unknown result has a bounded per-entry recheck interval, too.
         await self.pool.execute(
             """UPDATE manual_proxy_nodes
                SET tyc_ok=COALESCE($2::boolean,false),
-                   tyc_checked_at=CASE WHEN $2::boolean IS NULL THEN NULL ELSE now() END,
+                   tyc_checked_at=clock_timestamp(),
                    last_error=CASE WHEN $4<>'' OR last_error LIKE '天眼查能力%' THEN $4 ELSE last_error END
                WHERE id=$1 AND updated_at=$3""", proxy_id, success, revision, error)
 

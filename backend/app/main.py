@@ -1165,6 +1165,11 @@ async def test_manual_proxy(proxy_id: UUID) -> ManualProxyTestResponse:
     proxy = manual_proxy_url(values)
     if not proxy:
         raise HTTPException(400, "代理配置不完整")
+    from app.proxy_sources.prober import tianyancha_retry_after
+    remaining = tianyancha_retry_after(values)
+    if remaining:
+        raise HTTPException(429, "天眼查入口仍在上游冷却中，请等待 Retry-After 后重新检测",
+                            headers={"Retry-After": str(math.ceil(remaining))})
     limiter = SharedIcpLimiter(store.pool)
     try:
         await limiter.check_global()

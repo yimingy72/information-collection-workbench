@@ -9,12 +9,14 @@ import httpx
 import pytest
 
 import app.providers.tianyancha as tianyancha
-from app.providers.pagination import IncompletePagination, ProviderError
+from app.providers.pagination import IncompletePagination, ProviderError, ProviderRateLimited
 from app.providers.tianyancha import (
     AnonymousTianyancha,
     EgressBanned,
     TianyanchaInvestQuotaExhausted,
     TianyanchaLoginRequired,
+    TianyanchaAccessUnconfirmed,
+    TianyanchaAccessDenied,
     WafBlocked,
 )
 from app.settings import settings
@@ -90,7 +92,7 @@ async def test_mustlogin_state_raises_and_is_not_retried(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_302004_rotates_to_another_exit_and_succeeds():
+async def test_302004_with_explicit_login_does_not_try_a_healthy_alternative():
     routes = ["http://quota.test:8080", "http://clean.test:8080"]
     sent: list[str] = []
 
@@ -116,22 +118,19 @@ async def test_302004_rotates_to_another_exit_and_succeeds():
         "https://example.test", proxy=routes, transport_factory=factory
     )
     try:
-        rows, total = await provider.investments("1")
-        # The per-exit quota must not turn a healthy alternative into a failed
-        # company: the request succeeds on the clean exit.
-        assert [(row.external_id, row.name) for row in rows] == [("child-1", "子公司")]
-        assert total == 1
-        assert sent == ["http://quota.test:8080", "http://clean.test:8080"]
-        assert tianyancha.investment_cooldown_remaining("http://quota.test:8080") > 0
+        with pytest.raises(TianyanchaLoginRequired, match="明确要求登录"):
+            await provider.investments("1")
+        assert sent == ["http://quota.test:8080"]
+        assert tianyancha.investment_cooldown_remaining("http://quota.test:8080") == 0
         assert tianyancha.investment_cooldown_remaining("http://clean.test:8080") == 0
-        assert tianyancha.investment_quota_strikes("http://quota.test:8080") == 1
+        assert tianyancha.investment_quota_strikes("http://quota.test:8080") == 0
         assert tianyancha.investment_quota_strikes("http://clean.test:8080") == 0
     finally:
         await provider.close()
 
 
 @pytest.mark.asyncio
-async def test_all_exits_302004_reports_quota_exhaustion_not_login():
+async def test_bare_302004_does_not_claim_all_exits_exhausted():
     routes = ["http://a.test:8080", "http://b.test:8080", "http://c.test:8080"]
     sent: list[str] = []
 
@@ -141,7 +140,7 @@ async def test_all_exits_302004_reports_quota_exhaustion_not_login():
             return httpx.Response(200, json={
                 "state": "error",
                 "errorCode": 302004,
-                "message": "请登录以使用完整功能",
+                "message": "未取得数据",
             })
         return httpx.MockTransport(handler)
 
@@ -149,21 +148,20 @@ async def test_all_exits_302004_reports_quota_exhaustion_not_login():
         "https://example.test", proxy=routes, transport_factory=factory
     )
     try:
-        with pytest.raises(TianyanchaInvestQuotaExhausted) as error:
+        with pytest.raises(TianyanchaAccessUnconfirmed) as error:
             await provider.investments("1")
         message = str(error.value)
-        assert "所有出口投资配额均已用尽" in message
-        assert "秒后重试" in message
-        assert "请登录" not in message
+        assert "具体原因未确认" in message
+        assert "配额" not in message and "登录" not in message
         assert error.value.error_code == "302004"
-        assert sent == routes
-        assert all(tianyancha.investment_cooldown_remaining(route) > 0 for route in routes)
+        assert sent == routes[:1]
+        assert all(tianyancha.investment_cooldown_remaining(route) == 0 for route in routes)
     finally:
         await provider.close()
 
 
 @pytest.mark.asyncio
-async def test_302004_retries_stop_at_the_configured_limit(monkeypatch):
+async def test_bare_302004_stops_before_any_configured_quota_retry(monkeypatch):
     monkeypatch.setattr(settings, "tianyancha_invest_quota_retries", 2)
     routes = [f"http://quota-{index}.test:8080" for index in range(5)]
     sent: list[str] = []
@@ -174,7 +172,7 @@ async def test_302004_retries_stop_at_the_configured_limit(monkeypatch):
             return httpx.Response(200, json={
                 "state": "error",
                 "errorCode": 302004,
-                "message": "请登录以使用完整功能",
+                "message": "未取得数据",
             })
         return httpx.MockTransport(handler)
 
@@ -182,11 +180,10 @@ async def test_302004_retries_stop_at_the_configured_limit(monkeypatch):
         "https://example.test", proxy=routes, transport_factory=factory
     )
     try:
-        with pytest.raises(TianyanchaInvestQuotaExhausted) as error:
+        with pytest.raises(TianyanchaAccessUnconfirmed) as error:
             await provider.investments("1")
-        # One initial send plus at most two retries, even with five exits.
-        assert len(sent) == 3
-        assert "重试已达上限" in str(error.value)
+        assert len(sent) == 1
+        assert "具体原因未确认" in str(error.value)
     finally:
         await provider.close()
 
@@ -215,10 +212,72 @@ async def test_investment_mustlogin_is_not_retried_or_rotated(monkeypatch):
     try:
         with pytest.raises(TianyanchaLoginRequired, match="登录"):
             await provider.investments("1")
-        # state=mustlogin is a real login wall, unlike the per-exit 302004.
+        # Explicit login evidence is terminal on this endpoint, too.
         assert sent == ["http://wall.test:8080"]
         assert rotations == []
         assert tianyancha.investment_cooldown_remaining("http://wall.test:8080") == 0
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["search", "investments"])
+@pytest.mark.parametrize("status,payload,exception", [
+    (200, {"state": "error", "errorCode": 302004, "data": {"token": "private"}}, TianyanchaAccessUnconfirmed),
+    (200, {"state": "mustlogin", "errorCode": 302004}, TianyanchaLoginRequired),
+    (403, {}, TianyanchaAccessDenied),
+    (429, {}, ProviderRateLimited),
+])
+async def test_access_failure_stops_once_with_multiple_routes(monkeypatch, operation, status, payload, exception):
+    sent = []
+    def factory(route):
+        def respond(request):
+            sent.append((route, request))
+            return httpx.Response(status, json=payload, headers={"Retry-After": "3600"})
+        return httpx.MockTransport(respond)
+    provider = AnonymousTianyancha("https://fixture.test", retries=4,
+        proxy=["http://a.test:8080", "http://b.test:8080"], transport_factory=factory)
+    async def forbidden():
+        pytest.fail("A terminal access response must not rotate or reset the route")
+    monkeypatch.setattr(provider, "_rotate_proxy", forbidden)
+    try:
+        with pytest.raises(exception) as caught:
+            await getattr(provider, operation)("fixture")
+        assert len(sent) == 1 and not caught.value.retryable
+        if status == 429:
+            assert caught.value.delay == 3600
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_first_investment_page_stops_pagination():
+    calls = []
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json={"state": "error", "errorCode": 302004})
+    provider = await build_provider(respond, proxy=["http://a.test:8080", "http://b.test:8080"])
+    try:
+        with pytest.raises(IncompletePagination, match="具体原因未确认"):
+            await provider.all_pages(lambda page: provider.investments("fixture", page))
+        assert len(calls) == 1
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after,minimum", [("invalid", 60), ("3600", 3600), ("8", 8),
+    ("Sat, 01 Jan 2050 00:00:00 GMT", 3600)])
+async def test_429_preserves_fallback_and_long_retry_after(retry_after, minimum):
+    calls = []
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(429, headers={"Retry-After": retry_after})
+    provider = await build_provider(respond)
+    try:
+        with pytest.raises(ProviderRateLimited) as caught:
+            await provider.search("fixture")
+        assert len(calls) == 1 and caught.value.delay >= minimum
     finally:
         await provider.close()
 
@@ -539,10 +598,11 @@ async def test_cooled_down_exit_is_not_selected_for_the_next_investment_page(mon
         return 0.0
 
     monkeypatch.setattr(tianyancha, "reserve_investment_slot", record_ticket)
+    tianyancha.cool_down_investment_quota(routes[0], 60)
     try:
         rows, total = await provider.investments("1")
         assert rows == [] and total is None
-        assert sent == ["http://wall.test:8080", "http://clean.test:8080"]
+        assert sent == ["http://clean.test:8080"]
         assert tianyancha.investment_cooldown_remaining("http://wall.test:8080") > 0
 
         # The exit that hit the quota must not be picked again while a healthy
@@ -550,7 +610,7 @@ async def test_cooled_down_exit_is_not_selected_for_the_next_investment_page(mon
         for _ in range(3):
             rows, total = await provider.investments("1")
             assert rows == [] and total is None
-        assert sent == ["http://wall.test:8080", *(["http://clean.test:8080"] * 4)]
+        assert sent == ["http://clean.test:8080"] * 4
         assert bought == sent
     finally:
         await provider.close()
@@ -606,7 +666,7 @@ async def test_61st_investment_request_waits_instead_of_being_sent(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_repeated_302004_on_the_same_exit_escalates_the_cooldown(monkeypatch):
+async def test_explicit_recheck_of_bare_302004_does_not_invent_quota_strikes(monkeypatch):
     clock, sleeps = install_fake_invest_clock(monkeypatch, start=2000.0)
     seen = []
 
@@ -615,27 +675,27 @@ async def test_repeated_302004_on_the_same_exit_escalates_the_cooldown(monkeypat
         return httpx.Response(200, json={
             "state": "error",
             "errorCode": 302004,
-            "message": "请登录以使用完整功能",
+            "message": "未取得数据",
         })
 
     provider = await build_provider(handler)
     try:
-        with pytest.raises(TianyanchaInvestQuotaExhausted):
+        with pytest.raises(TianyanchaAccessUnconfirmed):
             await provider.investments("1")
         assert len(seen) == 1
         assert sleeps == []
-        assert tianyancha.investment_cooldown_remaining("") >= 51.0
-        assert tianyancha.investment_quota_strikes("") == 1
+        assert tianyancha.investment_cooldown_remaining("") == 0
+        assert tianyancha.investment_quota_strikes("") == 0
 
-        # After the measured recovery window the same exit answers 302004
-        # again: it is a repeat offender, so its next cooldown is longer.
+        # An independently requested later check still must stop after one
+        # packet; time alone does not prove this response is a quota signal.
         clock.now += tianyancha.INVEST_QUOTA_RECOVERY_SECONDS
         assert tianyancha.investment_cooldown_remaining("") == 0
-        with pytest.raises(TianyanchaInvestQuotaExhausted):
+        with pytest.raises(TianyanchaAccessUnconfirmed):
             await provider.investments("1")
         assert len(seen) == 2
-        assert tianyancha.investment_quota_strikes("") == 2
-        assert tianyancha.investment_cooldown_remaining("") >= 102.0
+        assert tianyancha.investment_quota_strikes("") == 0
+        assert tianyancha.investment_cooldown_remaining("") == 0
     finally:
         await provider.close()
 

@@ -216,11 +216,11 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 80 / 12 | 企业数据源请求 / 分页并发，不是 ICP 预算 |
 | `TIANYANCHA_MAX_PAGES` | 50（1～500） | 单次投资穿透的绝对分页上限；到顶按“结果不完整”报错，不静默截断 |
 | `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；按 50 次预留余量，超预算主动等待 |
-| `TIANYANCHA_INVEST_QUOTA_RETRIES` | 3（1～10） | 单出口 302004 后，每个投资页额外换出口重试的次数；被冷却的出口不会复用，只有全部出口冷却才报“所有出口投资配额均已用尽，N 秒后重试” |
+| `TIANYANCHA_INVEST_QUOTA_RETRIES` | 3（1～10） | 保留既有显式配额 / 地域失败分支的有界尝试上限；裸302004、明确登录、访问拒绝及429均不会进入该重试分支 |
 | 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 `enabled` 且 `status <> 'dead'` 的行数；每个独立出口增加容量 |
 | `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败达到该值才置 `dead` 并退出选路；1～4 次失败只置 `error`，仍参与选路但排到队尾。探测不修改 `enabled` |
 
-投资接口的 `302004` 是出口级配额，不是账号登录失效：程序会冷却命中出口，并立刻换一个未被冷却的出口重试当前页，默认最多额外重试 3 次（`TIANYANCHA_INVEST_QUOTA_RETRIES`）。同一出口在恢复窗口后再次 `302004` 会按 51 / 102 / 204 … 秒加倍冷却，收到正常响应即清零连击；`state=mustlogin` 才是真正的登录墙，不重试也不换出口。只有所有出口同时处于冷却时才报“所有出口投资配额均已用尽，N 秒后重试”，此时任务会保留其余结果并标记 partial，待冷却结束后补查即可。
+裸 `302004` 在搜索和投资中都表示“未取得业务数据，具体原因未确认”，不能单凭业务码或接口名断言配额、登录或官方API权限。明确 `state/special=mustlogin` 或登录原文才称登录；这些响应均结束本次调用，不进入自动重试、分页或换出口。原50/min规划、数据库预算和已存在冷却保持；429完整遵守Retry-After。历史Item23只证明当时investListV2存在出口差异，不能作为当前恢复轮换或扩大验证的依据。
 
 `ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 是 API / worker 进程内的 lane 节流，不是数据库预算。把间隔或冷却调得比默认更小会更快发请求，但 PostgreSQL 仍按每入口 5 页 / 8 秒和完成后 0.4 秒放行，所以通常不会真正提速，反而更快撞协议层 429 / 创宇盾；调大则更保守。共享预算本身（`backend/app/icp_budget.py` + 迁移 034～041）不是环境变量：每入口 5 页 / 8 秒、完成后至少 0.4 秒、单入口一个页面租约、全局在途默认随健康入口数扩容（最高 256，可配置更小上限）、租约 120 秒且每 20 秒续租，429 按 8 / 16 / 24 秒递增冷却。改这些会同时影响 API、worker、YMICP 和所有副本，属于业务/迁移变更，需单独评审。
 
@@ -349,11 +349,11 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 跨午夜请求按预留返回的 UTC 日结算，不能用完成时日期；“原日预留账本不存在或在途不足”表示结算未完成，需核查原日行，不得冲抵次日记录。余额检查点带原日，跨日返回丢弃；下一次正常余额查询再校准新日。子域名与代理池的 HTTP / 业务 429 都写同 Key 共享冷却，子域名同时记录来源冷却并保留 RATE_LIMITED 原因，当前调用不再分页或重试。
 
-天眼查企业搜索和连接能力检测共用 V3 POST、`Version: TYC-Web`、payload 和搜索 schema 解析。检测为固定无实体匹配关键词、pageSize=1、5 秒超时的单请求，不重试、跳转或切换连接。HTTP 405 记录方法 / 端点错误；网络和错误 JSON / schema 是能力未知，不能归因为地域限制或计入连接失败。合法 `data.companyList` 才能通过，HTTP 200 / `data.token` 不算成功。419 / bannedLocation、登录 / 访问拒绝和 429 都停止后续能力检查，429 原样返回解析后的 Retry-After；不得换入口绕过。
+天眼查企业搜索恢复原 V4 POST，与连接能力检测共用 `Version: TYC-Web`、原headers、payload和搜索schema解析；投资investListV2契约不变，没有新增付费API或账号接入。检测为固定无实体匹配关键词、pageSize=1、5秒超时的单请求，不重试、跳转或切换连接。HTTP405记录方法 / 端点错误；网络、错误JSON / schema和裸302004为能力未知，不计连接失败。合法 `data.companyList` 才能通过，HTTP200 / `data.token` 不算成功。419 / bannedLocation、明确登录 / 访问拒绝和429结束本次检查；429返回解析后的完整Retry-After，不得换入口绕过。
 
-若历史错误为 `GET searchCompanyV4` 405，后台允许用当前 POST 契约复检，成功后自行清旧错误并授予能力；无需改 tyc_ok 或重建数据库。其他能力未知只暂停对应入口的自动复检，可在基础配置重新检测；真实限制仍暂停后续能力刷新，先按上游要求处理限制、遵守 Retry-After，再显式重新检测。成功复检更新 checked_at / tyc_ok 并清能力诊断，未通过继续阻止新查询。本次无迁移和环境变量变化；部署时用 `Dockerfile.local` 重建 api / worker，不改默认 Hunter 搜索或第三方限流策略。
+历史GET V4 405、V3错误或旧登录标签不再作为无限期全池锁。`tyc_checked_at` 现在记录每次尝试（包括未知），`tyc_ok` 仍只有真实成功才为true；后台每轮至多一个既有入口，失败结束本次检查，通常每入口30分钟后正常复检。429还须等待该入口更长Retry-After，API显式复检也不能提前发送；其它入口的独立正常状态不被该错误清除。成功复检自行清旧错误并恢复能力，不手改tyc_ok。本次无迁移和环境变量值变化；部署由获授权的独立发布步骤用 `Dockerfile.local` 重建api / worker。
 
-2026-12-07 Item 72 现场证据（旧服务 cf6781c，修复尚未部署）：失败任务 `6d733712-7c43-4e1b-9a31-a94618d5b4a0` 为“中国烟草总公司” / tianyancha / depth=3 / 51% / 不含分支 / invest，启动后 32ms 在 `build_providers → require_proxy_urls(tyc_ok)` 失败，业务搜索未发出。33 个启用手动入口全部 tyc_ok=false，其中一条旧 GET V4 405 的 last_error 让旧 tick 提前返回。11:02:55Z 经既有健康手动入口做**单主体搜索探针**：仅一次 V3 POST，无认证头、无重试，20 秒超时配置下 398ms 返回 HTTP 200 / state=error / errorCode=302004；data 只有 token 字段，没有 companyList，正式 provider 抛 TianyanchaLoginRequired。未输出 token 值或代理凭证，随即停止，未更换入口、未改生产能力标记、未创建完整三层新任务；此证据不能宣称查询成功。旧失败任务保留，正式复跑须等限制解决后新建任务 ID 并保持原参数。
+2026-12-07 Item72：旧cf6781c任务 `6d733712-7c43-4e1b-9a31-a94618d5b4a0`（中国烟草总公司、depth3、51%、不含分支、invest）在32ms启动防线失败，未发业务搜索；当时33个启用手动入口tyc_ok=false，旧GET405导致tick提前返回。11:02:55Z的单次V3主体探针为HTTP200/state=error/302004，只有token无companyList；当时代码叫“登录”，该名称并非上游原因证据。本轮12:20:55Z在同一既有入口独立执行**一次原POST V4主体搜索**：原pageSize20/body/headers，无重试或跳转，682ms返回HTTP200/state=ok/errorCode空，companyList实际22条，精确匹配中国烟草总公司ID17267669。只读获取配置，未改线上代码、数据库、能力标记或任务；仅能证明该次主体搜索成功。完整三层任务仍须审核部署后以原参数新建任务ID，旧失败任务和已有结果保留。
 
 余额退款上限修复（迁移 054）：`balance_debt` 是低余额快照尚未覆盖的预留差额，不是实际收费。退款先抵消差额；按 `observe(20) → reserve(10) → checkpoint → observe(0/3/20) → settle(0)` 回放，可用余额应分别为 0 / 3 / 20，前两例不可再预留 10。其他在途、未知账单、原 UTC 日与日限继续保留；正常充值用新的有效余额快照校准，不手动清额度。旧版本丢失的精确负差额无法追溯，054 对旧零余额在途行先保守挂起退款额度，待新有效快照恢复；已结束的历史错误退款也需新快照校准，不推测历史余额。
 
