@@ -2352,7 +2352,10 @@ class Repository(ScanTelemetryRepository):
                  remaining=LEAST(GREATEST(0,$5-hunter_daily_budgets.spent), GREATEST(0,$2 - CASE WHEN $3::int IS NULL
                    THEN hunter_daily_budgets.in_flight
                    ELSE $4 + GREATEST(0,hunter_daily_budgets.reserved-$3)
-                     + hunter_daily_budgets.settlement_adjustment-$6 END)) RETURNING TRUE""",
+                     + hunter_daily_budgets.settlement_adjustment-$6 END)),
+                 balance_debt=GREATEST(0,CASE WHEN $3::int IS NULL THEN hunter_daily_budgets.in_flight
+                   ELSE $4 + GREATEST(0,hunter_daily_budgets.reserved-$3)
+                     + hunter_daily_budgets.settlement_adjustment-$6 END-$2) RETURNING TRUE""",
             scope, max(0, remaining), checkpoint.reserved if checkpoint else None, checkpoint.in_flight if checkpoint else 0,
             settings.hunter_daily_max_points, checkpoint.settlement_adjustment if checkpoint else 0, day))
 
@@ -2371,15 +2374,21 @@ class Repository(ScanTelemetryRepository):
 
     async def settle_hunter_budget(self, scope: str, points: int,
                                   *, budget_day: date, consumed_points: int | None = None) -> None:
+        from app.settings import settings
         if consumed_points is not None and (type(consumed_points) is not int or consumed_points < 0):
             raise ValueError("Hunter 实际消耗必须是非负整数或未知")
+        # Preserve the deficit hidden by remaining>=0. Refunds first cover
+        # unfunded reservations, rather than recreating credits a snapshot denied.
         settled = await self.pool.fetchval(
             """UPDATE hunter_daily_budgets SET in_flight=GREATEST(0,in_flight-$2),
                  confirmed_spent=confirmed_spent+COALESCE($3::int,0),
                  settlement_adjustment=settlement_adjustment+COALESCE($3::int-$2,0),
                  spent=GREATEST(0,spent+COALESCE($3::int-$2,0)),
-                 remaining=GREATEST(0,remaining-COALESCE($3::int-$2,0))
-               WHERE scope=$1 AND budget_day=$4 AND in_flight>=$2 RETURNING TRUE""", scope, points, consumed_points, budget_day)
+                 remaining=LEAST(GREATEST(0,$5-GREATEST(0,spent+COALESCE($3::int-$2,0))),
+                                 GREATEST(0,remaining-balance_debt-COALESCE($3::int-$2,0))),
+                 balance_debt=GREATEST(0,balance_debt+COALESCE($3::int-$2,0)-remaining)
+               WHERE scope=$1 AND budget_day=$4 AND in_flight>=$2 RETURNING TRUE""",
+            scope, points, consumed_points, budget_day, settings.hunter_daily_max_points)
         if not settled:
             raise RuntimeError("Hunter 原日预留账本不存在或在途不足，结算未完成")
 

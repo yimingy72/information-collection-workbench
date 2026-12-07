@@ -299,7 +299,9 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 正常授权业务的天眼查企业搜索使用 V3 POST 与 `Version: TYC-Web`。HTTP 405 直接抛方法 / 端点错误并记录诊断，本地回放只发送一次；不会重试、切换连接或按连接故障处理。此次不修改公开候选代理的地域 / 登录能力批测，也不改默认 Hunter 搜索。
 
-升级前结束旧版本在途请求，再用 `Dockerfile.local` 重建 api / worker 并应用 053；compose bake 失败时直接 `docker build -f Dockerfile.local`。只新增账本字段，不清额度、历史或冷却；无前端变更。验收使用临时 `*_test` PostgreSQL 和 HTTP 样本，不访问生产接口或花费积分。
+余额退款上限修复（迁移 054）：`balance_debt` 是低余额快照尚未覆盖的预留差额，不是实际收费。退款先抵消差额；按 `observe(20) → reserve(10) → checkpoint → observe(0/3/20) → settle(0)` 回放，可用余额应分别为 0 / 3 / 20，前两例不可再预留 10。其他在途、未知账单、原 UTC 日与日限继续保留；正常充值用新的有效余额快照校准，不手动清额度。旧版本丢失的精确负差额无法追溯，054 对旧零余额在途行先保守挂起退款额度，待新有效快照恢复；已结束的历史错误退款也需新快照校准，不推测历史余额。
+
+升级前结束旧版本在途请求，再用 `Dockerfile.local` 重建 api / worker 并应用 053 / 054；compose bake 失败时直接 `docker build -f Dockerfile.local`。只新增账本字段，不清额度、历史或冷却；无前端变更。验收使用临时 `*_test` PostgreSQL 和 HTTP 样本，不访问生产接口或花费积分。
 
 ### 精选来源与两级检测（迁移 049）
 

@@ -176,4 +176,4 @@ async def test_migration_does_not_relabel_historical_reservations_as_real_charge
     assert all(after[key] == value for key, value in before.items())
     assert after["confirmed_spent"] == after["settlement_adjustment"] == 0
     await pg_repo.migrate()
-    assert await pool.fetchval("SELECT count(*) FROM schema_migrations") == 53
+    assert await pool.fetchval("SELECT count(*) FROM schema_migrations") == 54
