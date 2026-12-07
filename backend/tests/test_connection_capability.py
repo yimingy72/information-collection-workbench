@@ -16,6 +16,7 @@ from app import main
 from app.providers.tianyancha import AnonymousTianyancha, SEARCH_URL
 from app.proxy_pool import ProxyPoolError, require_proxy_urls
 from app.proxy_sources import prober, service
+from app.proxy_sources.base import Candidate
 from test_proxy_sources_postgres import pg_repo
 
 
@@ -211,6 +212,40 @@ async def test_background_validation_stops_and_does_not_restart_or_try_other_ent
 
 
 @pytest.mark.asyncio
+async def test_failed_pool_connection_recheck_revokes_old_tyc_proof_and_stops(monkeypatch):
+    monkeypatch.setattr(prober, "TYC_PROBE_URL", "http://capability.invalid/cloud-tempest/web/searchCompanyV4")
+    node_id, failures = uuid4(), []
+
+    class Repo:
+        pool = object()
+
+        async def proxy_candidate_id(self, endpoint):
+            return node_id
+
+        async def set_proxy_pool_tyc_failure(self, proxy_id, *, error):
+            failures.append((proxy_id, error))
+
+    class IcpStub:
+        def __init__(self, pool):
+            pass
+
+        async def run(self, scope, operation):
+            return 12  # No ICP operation or traffic in this regression.
+
+    monkeypatch.setattr(service, "SharedIcpLimiter", IcpStub)
+    async with local_http(405, {}) as (route, seen):
+        parts = urlsplit(route)
+        candidate = Candidate("http", parts.hostname, parts.port, route)
+        result = prober.ProbeResult(candidate, global_ok=True, region="cn",
+                                    capabilities={"global_ok": True, "icp_ok": False, "tyc_ok": True})
+        with pytest.raises(prober.TianyanchaCapabilityError):
+            await service.ProxySourceService(Repo()).admit_business(result)
+    assert len(seen) == 1 and len(failures) == 1 and failures[0][0] == node_id
+    assert "能力未知" in failures[0][1] and "405" in failures[0][1]
+    assert result.global_ok and result.capabilities == {"global_ok": True, "icp_ok": True, "tyc_ok": False}
+
+
+@pytest.mark.asyncio
 async def test_unknown_persistence_and_revision_guard_on_isolated_database(pg_repo):
     row = await pg_repo.create_manual_proxy(scheme="http", host="fixture.invalid", port=8080,
                                            username="", password="", enabled=True)
@@ -224,3 +259,12 @@ async def test_unknown_persistence_and_revision_guard_on_isolated_database(pg_re
     await pg_repo.set_manual_proxy_tyc_result(row["id"], True, row["updated_at"])
     saved = await pg_repo.get_manual_proxy(row["id"])
     assert not saved["tyc_ok"] and saved["updated_at"] == updated["updated_at"]
+    node_id = uuid4()
+    await pg_repo.pool.execute("""INSERT INTO proxy_pool_nodes(id,url,scheme,endpoint_key,source,status,approved,capabilities)
+        VALUES($1,'http://127.0.0.1:8080','http','http://127.0.0.1:8080','manual','active',true,
+               '{"global_ok":true,"icp_ok":true,"tyc_ok":true}')""", node_id)
+    await pg_repo.set_proxy_pool_tyc_failure(node_id, error="天眼查能力未知：HTTP 405")
+    node = await pg_repo.get_proxy_pool_node(node_id)
+    assert node["capabilities"] == {"global_ok": True, "icp_ok": True, "tyc_ok": False}
+    assert node["status"] == "active" and node["approved"] and node["fail_count"] == 0
+    assert "能力未知" in node["last_error"]

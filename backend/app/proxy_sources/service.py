@@ -61,7 +61,12 @@ class ProxySourceService:
                 await limiter.cooldown(None, exc.delay)
         except Exception:
             pass
-        result.capabilities["tyc_ok"] = await verify_tianyancha(result.candidate.url)
+        try:
+            result.capabilities["tyc_ok"] = await verify_tianyancha(result.candidate.url)
+        except TianyanchaCapabilityError as exc:
+            result.capabilities["tyc_ok"] = False
+            await self.repo.set_proxy_pool_tyc_failure(node_id, error=str(exc))
+            raise
 
     async def ingest_candidates(self, values: list[dict], source_id: str, query_id: str = "",
                                 *, on_result=None, run_id=None, token=None) -> list[dict]:

@@ -1621,6 +1621,13 @@ class Repository(ScanTelemetryRepository):
                    last_error=CASE WHEN $4<>'' OR last_error LIKE '天眼查能力%' THEN $4 ELSE last_error END
                WHERE id=$1 AND updated_at=$3""", proxy_id, success, revision, error)
 
+    async def set_proxy_pool_tyc_failure(self, proxy_id, *, error: str) -> None:
+        # An aborted recheck must not leave an old TYC success routable.
+        await self.pool.execute(
+            """UPDATE proxy_pool_nodes
+               SET capabilities=capabilities || '{"tyc_ok":false}'::jsonb, last_error=$2
+               WHERE id=$1""", proxy_id, error)
+
     async def migrate_legacy_subdomain_credentials(self, source_id: str):
         from app.subdomain_engine.catalog import get_spec
         from app.subdomain_sources import default_settings, encrypt_credentials
