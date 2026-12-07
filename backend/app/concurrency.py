@@ -68,8 +68,34 @@ async def supervise(producer: Awaitable[None], workers: list[Awaitable[None]]) -
 
 
 async def drain_queue(
-    queue: asyncio.Queue[T], process: Callable[[T], Awaitable[None]], concurrency: int,
+    queue: asyncio.Queue[T], process: Callable[[T], Awaitable[None]], concurrency: int | Callable[[], int],
 ) -> None:
+    if callable(concurrency):
+        # A frontier is sealed before draining. Refill with current capacity;
+        # shrinking stops admissions without cancelling in-flight companies.
+        tasks: set[asyncio.Task] = set()
+
+        async def run(item):
+            try:
+                await process(item)
+            finally:
+                queue.task_done()
+
+        try:
+            while not queue.empty() or tasks:
+                while not queue.empty() and len(tasks) < max(1, concurrency()):
+                    tasks.add(asyncio.create_task(run(queue.get_nowait())))
+                done, tasks = await asyncio.wait(tasks, timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
+                results = await asyncio.gather(*done, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return
+
     async def worker() -> None:
         while True:
             item = await queue.get()

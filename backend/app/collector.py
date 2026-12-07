@@ -410,8 +410,9 @@ async def _collect_one(
         queue: asyncio.Queue[tuple[Company, UUID]] = asyncio.Queue()
         for item in frontier:
             queue.put_nowait(item)
-        workers = max(1, int(getattr(provider, "investment_concurrency", settings.provider_request_concurrency)))
-        await drain_queue(queue, visit, min(workers, len(frontier)))
+        await drain_queue(queue, visit, lambda: min(len(frontier), max(1, int(
+            getattr(provider, "investment_concurrency", settings.provider_request_concurrency)
+        ))))
         frontier = next_frontier
 
     await repo.heartbeat(spec.id, processed, processed, lease_id=spec.lease_id)
@@ -419,5 +420,7 @@ async def _collect_one(
 
 
 def _url(provider, path: str) -> str:
-    base = getattr(getattr(provider, "client", None), "base_url", "")
+    base = getattr(provider, "_base_url", None)
+    if base is None:
+        base = getattr(getattr(provider, "client", None), "base_url", "")
     return str(base).rstrip("/") + path

@@ -204,7 +204,7 @@ async def _handle_run(repo: Repository, run: asyncpg.Record, leases: LeaseRegist
             await _check_collection_complete(repo, spec.id, errors)
             await repo.finish(spec.id,'partial' if errors else 'succeeded','；'.join(errors) or None,lease_id=spec.lease_id)
             return
-        providers = build_providers(provider_ids, config)
+        providers = build_providers(provider_ids, config, getattr(repo, "get_proxy_runtime_config", None))
         errors: list[str] = []
         errors.extend(await _collect_run_with_heartbeat(repo, spec, providers))
         await _check_collection_complete(repo, spec.id, errors)

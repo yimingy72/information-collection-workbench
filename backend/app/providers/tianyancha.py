@@ -16,8 +16,18 @@ import httpx
 from app.providers.pagination import ProviderError, ProviderRateLimited, all_pages, bounded_request, reported_total
 from app.icp_budget import retry_after_seconds
 from app.settings import settings
+from app.proxy_pool import ProxyPoolError, require_proxy_urls
 
 logger = logging.getLogger(__name__)
+
+
+def verified_tyc_routes(config: dict[str, Any]) -> list[str]:
+    # Legacy pool defaults are not proof of a successful TYC capability check.
+    config = {**config, "proxy_pool_nodes": [
+        row for row in config.get("proxy_pool_nodes") or []
+        if (row.get("capabilities") or {}).get("tyc_ok") is True
+    ]}
+    return require_proxy_urls(config, capability="tyc_ok")
 
 SEARCH_URL = "/cloud-tempest/web/searchCompanyV4"
 INVEST_URL = "/cloud-company-background/company/investListV2"
@@ -469,12 +479,18 @@ class AnonymousTianyancha:
         retries: int = 4,
         proxy: str | list[str] = "",
         transport_factory: Callable[[str], httpx.AsyncBaseTransport | None] | None = None,
+        config_loader: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         if isinstance(proxy, str):
             self._proxy_routes = [proxy] if proxy else []
         else:
             self._proxy_routes = list(dict.fromkeys(route for route in proxy if route))
         self._proxy_index = 0
+        self._config_loader = config_loader
+        self._refresh_lock = asyncio.Lock()
+        self._refresh_after = 0.0
+        self._refresh_error: Exception | None = None
+        self._closed = False
         # One client per exit. The exit that pays for a slot is therefore the
         # exit that carries the request: sharing one client with a round-robin
         # transport made the budget and cooldown keys point at an exit that
@@ -502,6 +518,48 @@ class AnonymousTianyancha:
         # After one query has exhausted its immediate attempts, the collector
         # retries only that failed company once at the end of the queue.
         self.failed_company_retries = 1
+
+    async def refresh_routes(self) -> None:
+        """Share one bounded-age capability snapshot across pages and companies.
+
+        Capability writes intentionally do not change the configuration revision;
+        compare the eligible routes themselves, never just updated_at. Budgets
+        and cooldowns belong to routes and survive removal and restoration.
+        """
+        if self._closed:
+            raise ProviderError("天眼查客户端已关闭")
+        if self._config_loader is None:
+            return
+        async with self._refresh_lock:
+            if time.monotonic() >= self._refresh_after:
+                try:
+                    config = await self._config_loader()
+                    try:
+                        routes = verified_tyc_routes(config)
+                    except ProxyPoolError:
+                        routes = []
+                    async with self._allocation_lock:
+                        self._proxy_routes = routes
+                        self._proxy_index %= max(1, len(routes))
+                        for route in list(self._clients):
+                            if route not in routes:
+                                self._retired_clients.append(self._clients.pop(route))
+                    self._refresh_error = None
+                except Exception as exc:
+                    # A failed refresh cannot authorize stale/revoked routes.
+                    self._refresh_error = exc
+                self._refresh_after = time.monotonic() + 1.0
+                for client in list(self._retired_clients):
+                    if not self._client_users.get(client):
+                        await client.aclose()
+                        if client in self._retired_clients:
+                            self._retired_clients.remove(client)
+            if self._closed:
+                raise ProviderError("天眼查客户端已关闭")
+            if self._refresh_error is not None:
+                raise ProviderError("无法刷新天眼查代理配置") from self._refresh_error
+            if not self._proxy_routes:
+                raise ProviderError("没有通过天眼查验证的可用代理")
 
     @property
     def current_proxy(self) -> str:
@@ -546,6 +604,8 @@ class AnonymousTianyancha:
         budget ticket from the client that carries the request, so a rotation
         in another task cannot swap the exit underneath it.
         """
+        if self._closed or (self._config_loader and route not in self._proxy_routes):
+            raise ProviderError("天眼查客户端已关闭或代理已撤销")
         client = self._clients.get(route)
         if client is None:
             client = self._make_client(route)
@@ -608,7 +668,7 @@ class AnonymousTianyancha:
 
     def _usable_invest_routes(self) -> list[str]:
         if not self._proxy_routes:
-            return [""]
+            return [] if self._config_loader else [""]
         return [
             route for index, route in enumerate(self._proxy_routes)
             if self._route_is_usable(index, investment=True)
@@ -626,6 +686,7 @@ class AnonymousTianyancha:
 
     async def _reserve_invest_route(self, *, wait: bool = True) -> str:
         while True:
+            await self.refresh_routes()
             waits: list[float] = []
             cooling: list[float] = []
             async with self._allocation_lock:
@@ -651,7 +712,7 @@ class AnonymousTianyancha:
             delay = min([*waits, *cooling])
             if not wait:
                 raise InvestmentBudgetDeferred(delay)
-            await _invest_sleep(delay)
+            await _invest_sleep(min(delay, 1.0) if self._config_loader else delay)
 
     def _investment_wait_seconds(self) -> float:
         routes = self._proxy_routes or [""]
@@ -677,7 +738,7 @@ class AnonymousTianyancha:
         return TianyanchaInvestQuotaExhausted(message, retry_after=wait)
 
     async def _rotate_proxy(self) -> None:
-        if not self._proxy_routes:
+        if self._closed or not self._proxy_routes:
             return
         # Every exit already owns a client, so with several routes switching
         # the cursor is enough. With one route there is nothing to switch to:
@@ -698,19 +759,24 @@ class AnonymousTianyancha:
             await previous.aclose()
 
     async def close(self) -> None:
+        self._closed = True
         async with self._client_lock:
             clients = list(self._clients.values())
             self._clients = {}
             clients.extend(self._retired_clients)
             self._retired_clients = []
         for client in clients:
-            await client.aclose()
+            if self._client_users.get(client):
+                self._retired_clients.append(client)
+            else:
+                await client.aclose()
 
     async def reset_after_failure(self) -> None:
         """Open a fresh proxy tunnel before retrying only the failed company."""
         await self._rotate_proxy()
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        await self.refresh_routes()
         if path == INVEST_URL:
             return await self._request_investment(method, path, **kwargs)
         attempts = min(max(1, len(self._proxy_routes)), settings.tianyancha_invest_quota_retries + 1)
@@ -770,10 +836,9 @@ class AnonymousTianyancha:
                             # The decorated packet call has released its HTTP
                             # semaphore before this wait. No early-paid ticket
                             # can sit in a connection queue past its window.
-                            await _invest_sleep(exc.delay)
+                            await _invest_sleep(min(exc.delay, 1.0) if self._config_loader else exc.delay)
                 else:
-                    route = self.current_proxy if explicit_route is None else explicit_route
-                    response = await self._physical_request(self._client_for(route), method, path, **kwargs)
+                    response, route = await self._physical_request(explicit_route, method, path, **kwargs)
                 if response.status_code == 405:
                     detail = f"天眼查请求方法或端点错误（HTTP 405，{method} {path}），本次请求已停止"
                     logger.warning("%s", detail)
@@ -834,8 +899,12 @@ class AnonymousTianyancha:
         raise ProviderError(f"Tianyancha request failed after {attempts} attempts: {detail}") from last_error
 
     @bounded_request
-    async def _physical_request(self, client, method, path, **kwargs):
-        return await self._raw_request(client, method, path, **kwargs)
+    async def _physical_request(self, route, method, path, **kwargs):
+        await self.refresh_routes()
+        route = self.current_proxy if route is None else route
+        if self._config_loader and route not in self._proxy_routes:
+            raise ProviderError("天眼查代理已撤销")
+        return await self._raw_request(self._client_for(route), method, path, **kwargs), route
 
     @bounded_request
     async def _investment_packet(self, method, path, **kwargs):
@@ -962,7 +1031,7 @@ class AnonymousTianyancha:
         # result, not as an endless or silently truncated run.
         limit = settings.tianyancha_max_pages if max_pages is None else max_pages
         return await all_pages(fetch, label=self.label, page_size=page_size, max_pages=limit,
-                               concurrency=self.page_concurrency)
+                               concurrency=lambda: self.page_concurrency)
 
 
 
