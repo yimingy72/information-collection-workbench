@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import ipaddress
-import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -14,8 +13,7 @@ from urllib.parse import urlsplit, unquote
 import httpx
 from python_socks.async_.asyncio import Proxy
 
-from app.proxy_pool import proxy_http_transport, proxy_tls_context, redact_proxy_url
-from app.providers.tianyancha import SEARCH_URL
+from app.proxy_pool import proxy_http_transport, proxy_tls_context
 from app.proxy_sources.base import Candidate
 from app.settings import settings
 
@@ -23,42 +21,24 @@ S1_TARGET = ("1.1.1.1", 443)  # numeric IPv4, including for SOCKS4 (not SOCKS4a)
 GENERIC_TARGETS = ("https://www.cloudflare.com/cdn-cgi/trace", "https://example.com/")
 S1_TIMEOUT = 2.0
 S2_TIMEOUT = 5.0
-TYC_PROBE_URL = "https://capi.tianyancha.com" + SEARCH_URL
-log = logging.getLogger(__name__)
+TYC_PROBE_URL = "https://capi.tianyancha.com/cloud-tempest/web/searchCompanyV4?key=workbench-egress-validation&pageNum=1&pageSize=1"
 
 
 async def verify_tianyancha(route: str) -> bool:
     """One bounded regional admission request, never a company tree crawl."""
-    if route.startswith("socks4:"):
-        return False
-    reason = "响应不是 state=ok 的成功 JSON"
     try:
-        async with asyncio.timeout(5), httpx.AsyncClient(
-            transport=proxy_http_transport(route), timeout=5,
-            trust_env=False, follow_redirects=False,
-        ) as client:
-            response = await client.post(TYC_PROBE_URL,
-                headers={"Content-Type": "application/json", "Version": "TYC-Web", "User-Agent": "Mozilla/5.0"},
-                json={"word": "小米", "key": "小米", "pageNum": "1", "pageSize": "1", "referer": "search", "sortType": "0"})
-        if response.status_code == 419 or "bannedlocation" in response.text.casefold():
-            reason = "地域受限（HTTP 419 / bannedLocation）"
-        elif response.status_code != 200:
-            reason = f"HTTP {response.status_code}"
-        else:
-            data = response.json()
-            if isinstance(data, dict):
-                code = str(data.get("errorCode") or "")
-                if code == "301000":
-                    reason = "地域受限（errorCode=301000）"
-                elif code == "302004":
-                    reason = "登录墙（errorCode=302004）"
-                elif data.get("state") == "ok" and code in ("", "0"):
-                    return True
-    except (httpx.HTTPError, ValueError, OSError) as exc:
-        reason = type(exc).__name__
-    # Log only fixed diagnostics: upstream text may reflect credentials.
-    log.warning("天眼查能力探测失败（%s）：%s", redact_proxy_url(route), reason)
-    return False
+        async with httpx.AsyncClient(transport=proxy_http_transport(route), timeout=5,
+                                     trust_env=False, follow_redirects=False) as client:
+            response = await client.get(TYC_PROBE_URL)
+        if response.status_code != 200:
+            return False
+        data = response.json()
+        return (isinstance(data, dict) and data.get("state") == "ok"
+                and data.get("errorCode") in (None, 0, "0", "")
+                and "bannedlocation" not in response.text.casefold()
+                and isinstance(data.get("data"), dict))
+    except (httpx.HTTPError, ValueError, OSError):
+        return False
 
 
 @dataclass

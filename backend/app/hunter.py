@@ -18,6 +18,7 @@ from urllib.parse import quote
 import httpx
 
 from app.proxy_pool import redact_proxy_error
+from app.icp_budget import retry_after_seconds
 
 HUNTER_SEARCH_URL = "https://hunter.qianxin.com/openApi/search"
 HUNTER_USER_INFO_URL = "https://hunter.qianxin.com/openApi/userInfo"
@@ -100,7 +101,7 @@ def mask_hunter_key(key: str) -> str:
     return f"****{key[-4:]}" if len(key) > 4 else "****"
 
 
-def _check_code(payload: dict[str, Any], *, api_key: str = "") -> None:
+def _check_code(payload: dict[str, Any], *, api_key: str = "", retry_after: str = "60") -> None:
     try:
         code = int(payload.get("code"))
     except (TypeError, ValueError):
@@ -128,7 +129,8 @@ def _check_code(payload: dict[str, Any], *, api_key: str = "") -> None:
         )
     if code == 429:
         raise HunterError("Hunter 接口限流（429）；请保持 8 秒以上请求间隔" + detail,
-                          retry_after=60, **billing)
+                          retry_after=max(60, retry_after_seconds(retry_after),
+                                          retry_after_seconds(payload.get("retry_after") or "60")), **billing)
     raise HunterError(f"Hunter 查询失败（{code}）{detail}", **billing)
 
 
@@ -167,7 +169,6 @@ async def hunter_search(
     if response.status_code == 403:
         raise HunterError("Hunter 拒绝访问（HTTP 403）：请检查出口 IP 是否在国内")
     if response.status_code == 429:
-        from app.icp_budget import retry_after_seconds
         raise HunterError("Hunter 接口限流（HTTP 429），请稍后再试", code=429,
                           retry_after=retry_after_seconds(response.headers.get("Retry-After", "60")))
     if response.status_code >= 400:
@@ -178,7 +179,7 @@ async def hunter_search(
         raise HunterError("Hunter 返回格式异常") from exc
     if not isinstance(payload, dict):
         raise HunterError("Hunter 返回格式异常")
-    _check_code(payload, api_key=key)
+    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"))
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     records = data.get("arr") if isinstance(data, dict) else None
     if not isinstance(records, list):
@@ -200,6 +201,9 @@ async def hunter_balance(client: httpx.AsyncClient, api_key: str = "", *, key: s
     )
     if response.status_code == 403:
         raise HunterError("Hunter 拒绝访问（HTTP 403）：请检查出口 IP 是否在国内")
+    if response.status_code == 429:
+        raise HunterError("Hunter 接口限流（HTTP 429），请稍后再试", code=429,
+                          retry_after=retry_after_seconds(response.headers.get("Retry-After", "60")))
     if response.status_code >= 400:
         raise HunterError(f"Hunter 接口返回 HTTP {response.status_code}")
     try:
@@ -208,7 +212,7 @@ async def hunter_balance(client: httpx.AsyncClient, api_key: str = "", *, key: s
         raise HunterError("Hunter 返回格式异常") from exc
     if not isinstance(payload, dict):
         raise HunterError("Hunter 返回格式异常")
-    _check_code(payload, api_key=key)
+    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"))
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
 
     def points(name: str) -> int | None:

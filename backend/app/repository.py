@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID, uuid5, NAMESPACE_URL
 
 import asyncpg
@@ -35,6 +36,13 @@ class ProxySourceBusy(RuntimeError):
     def __init__(self, run_id: UUID) -> None:
         super().__init__("部分来源已有采集任务，请等待后重试")
         self.run_id = run_id
+
+
+class HunterBudgetCheckpoint(NamedTuple):
+    budget_day: date
+    reserved: int
+    in_flight: int
+    settlement_adjustment: int
 
 
 def _json_encode(value: Any) -> str:
@@ -2317,51 +2325,63 @@ class Repository(ScanTelemetryRepository):
                RETURNING GREATEST(0,EXTRACT(EPOCH FROM next_at-clock_timestamp())-$2)""", scope, interval)
         return float(delay or 0)
 
-    async def hunter_budget_checkpoint(self, scope: str) -> tuple[int, int, int]:
+    async def _hunter_budget_day(self) -> date:
+        return await self.pool.fetchval("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
+
+    async def hunter_budget_checkpoint(self, scope: str) -> HunterBudgetCheckpoint:
+        day = await self._hunter_budget_day()
         row = await self.pool.fetchrow(
             """SELECT reserved,in_flight,settlement_adjustment FROM hunter_daily_budgets
-               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope)
-        return (row["reserved"], row["in_flight"], row["settlement_adjustment"]) if row else (0, 0, 0)
+               WHERE scope=$1 AND budget_day=$2""", scope, day)
+        if row is None:
+            return HunterBudgetCheckpoint(day, 0, 0, 0)
+        return HunterBudgetCheckpoint(day, row["reserved"], row["in_flight"], row["settlement_adjustment"])
 
     async def hunter_budget_observe(self, scope: str, remaining: int,
-                                    *, checkpoint: tuple[int, int, int] | None = None) -> None:
+                                    *, checkpoint: HunterBudgetCheckpoint | None = None) -> bool:
         from app.settings import settings
+        day = await self._hunter_budget_day()
+        if checkpoint is not None and checkpoint.budget_day != day:
+            return False  # A response spanning UTC midnight cannot calibrate the new day.
         # The remote snapshot is authoritative, including recovery from an
         # old false zero. Deduct requests that were outstanding when it began
         # and all reservations made since; balance refresh cannot double spend.
-        await self.pool.execute(
-            """INSERT INTO hunter_daily_budgets(scope,remaining) VALUES($1,LEAST($2::int,$5::int))
+        return bool(await self.pool.fetchval(
+            """INSERT INTO hunter_daily_budgets(scope,budget_day,remaining) VALUES($1,$7,LEAST($2::int,$5::int))
                ON CONFLICT(scope,budget_day) DO UPDATE SET
                  remaining=LEAST(GREATEST(0,$5-hunter_daily_budgets.spent), GREATEST(0,$2 - CASE WHEN $3::int IS NULL
                    THEN hunter_daily_budgets.in_flight
                    ELSE $4 + GREATEST(0,hunter_daily_budgets.reserved-$3)
-                     + hunter_daily_budgets.settlement_adjustment-$6 END))""",
-            scope, max(0, remaining), checkpoint[0] if checkpoint else None, checkpoint[1] if checkpoint else 0,
-            settings.hunter_daily_max_points, checkpoint[2] if checkpoint else 0)
+                     + hunter_daily_budgets.settlement_adjustment-$6 END)) RETURNING TRUE""",
+            scope, max(0, remaining), checkpoint.reserved if checkpoint else None, checkpoint.in_flight if checkpoint else 0,
+            settings.hunter_daily_max_points, checkpoint.settlement_adjustment if checkpoint else 0, day))
 
     async def hunter_budget_remaining(self, scope: str) -> int | None:
+        day = await self._hunter_budget_day()
         return await self.pool.fetchval(
             """SELECT remaining FROM hunter_daily_budgets
-               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope)
+               WHERE scope=$1 AND budget_day=$2""", scope, day)
 
-    async def reserve_hunter_budget(self, scope: str, points: int) -> bool:
-        result = await self.pool.fetchval(
+    async def reserve_hunter_budget(self, scope: str, points: int) -> date | None:
+        day = await self._hunter_budget_day()
+        return await self.pool.fetchval(
             """UPDATE hunter_daily_budgets SET remaining=remaining-$2,reserved=reserved+$2,spent=spent+$2,in_flight=in_flight+$2
-               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date AND remaining>=$2
-               RETURNING TRUE""", scope, points)
-        return bool(result)
+               WHERE scope=$1 AND budget_day=$3 AND remaining>=$2
+               RETURNING budget_day""", scope, points, day)
 
     async def settle_hunter_budget(self, scope: str, points: int,
-                                  *, consumed_points: int | None = None) -> None:
+                                  *, budget_day: date, consumed_points: int | None = None) -> None:
         if consumed_points is not None and (type(consumed_points) is not int or consumed_points < 0):
             raise ValueError("Hunter 实际消耗必须是非负整数或未知")
-        await self.pool.execute(
+        settled = await self.pool.fetchval(
             """UPDATE hunter_daily_budgets SET in_flight=GREATEST(0,in_flight-$2),
                  confirmed_spent=confirmed_spent+COALESCE($3::int,0),
                  settlement_adjustment=settlement_adjustment+COALESCE($3::int-$2,0),
                  spent=GREATEST(0,spent+COALESCE($3::int-$2,0)),
                  remaining=GREATEST(0,remaining-COALESCE($3::int-$2,0))
-               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope, points, consumed_points)
+               WHERE scope=$1 AND budget_day=$4 AND in_flight>=$2 RETURNING TRUE""", scope, points, consumed_points, budget_day)
+        if not settled:
+            raise RuntimeError("Hunter 原日预留账本不存在或在途不足，结算未完成")
 
     async def cooldown_hunter(self, scope: str, seconds: float) -> None:
         await self.pool.execute(

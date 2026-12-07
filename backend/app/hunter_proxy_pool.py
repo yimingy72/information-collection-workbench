@@ -62,6 +62,10 @@ class HunterProxyPoolQuotaError(HunterProxyPoolError):
     """Hunter refused the request because no billable points are available."""
 
 
+class HunterProxyPoolRateLimited(HunterProxyPoolError):
+    """A shared key cooldown must stop the current batch, too."""
+
+
 class HunterProxyPoolTooBroad(HunterProxyPoolError):
     """The syntax matched too many ordinary hosts to be a proxy source."""
 
@@ -139,6 +143,9 @@ class HunterProxyPoolService:
                 if (available := available_hunter_points(points)) is not None:
                     await self.repo.hunter_budget_observe(hunter_key_scope(key), available, checkpoint=checkpoint)
         except HunterError as exc:
+            if exc.code == 429:
+                await self.repo.cooldown_hunter(hunter_key_scope(key), max(60, exc.retry_after))
+                raise HunterProxyPoolRateLimited(str(exc)) from exc
             raise HunterProxyPoolError(str(exc)) from exc
         except (httpx.HTTPError, OSError) as exc:
             raise HunterProxyPoolError(_safe_error(exc)) from None
@@ -194,7 +201,8 @@ class HunterProxyPoolService:
                     await self.repo.hunter_budget_observe(scope, available, checkpoint=checkpoint)
                 for page in range(1, pages + 1):
                     await acquire_hunter_slot(self.repo, scope)
-                    if not await self.repo.reserve_hunter_budget(scope, page_size):
+                    budget_day = await self.repo.reserve_hunter_budget(scope, page_size)
+                    if not budget_day:
                         raise HunterQuotaError("Hunter 当日共享采集预算不足，已停止采集")
                     consumed_points = None
                     try:
@@ -206,7 +214,7 @@ class HunterProxyPoolService:
                         consumed_points = exc.consumed_points
                         raise
                     finally:
-                        await self.repo.settle_hunter_budget(scope, page_size, consumed_points=consumed_points)
+                        await self.repo.settle_hunter_budget(scope, page_size, budget_day=budget_day, consumed_points=consumed_points)
                     if page == 1:
                         total = int(payload.get("total") or 0)
                         if total > HUNTER_MAX_TOTAL:
@@ -251,6 +259,7 @@ class HunterProxyPoolService:
             if isinstance(exc, HunterError):
                 if exc.code == 429:
                     await self.repo.cooldown_hunter(hunter_key_scope(key), max(60, exc.retry_after))
+                    raise HunterProxyPoolRateLimited(detail) from exc
                 raise HunterProxyPoolError(detail) from exc
             raise
         released = await self.repo.release_hunter_proxy_query(
@@ -441,9 +450,9 @@ class HunterProxyPoolService:
                 errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
                 quota_hit = True
                 break
-            except HunterProxyPoolBlocked:
-                # Retrying the remaining syntaxes cannot help when the key or
-                # domestic egress is missing; do not advance last_fetch_at.
+            except (HunterProxyPoolBlocked, HunterProxyPoolRateLimited):
+                # Missing prerequisites or a throttled key stop this batch;
+                # never continue with another query during the same call.
                 raise
             except HunterProxyPoolError as exc:
                 errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")

@@ -154,11 +154,13 @@ async def test_hunter_budget_and_slots_shared_across_callers_and_persisted(pg_re
     assert not await repo.reserve_hunter_budget(scope, 1)  # unknown is not unlimited
     await repo.hunter_budget_observe(scope, 50)
     reserved = await asyncio.gather(*(repo.reserve_hunter_budget(scope, 10) for _ in range(8)))
-    assert sum(reserved) == 5
+    assert sum(day is not None for day in reserved) == 5
     checkpoint = await repo.hunter_budget_checkpoint(scope)
     await repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
     assert await repo.hunter_budget_remaining(scope) == 450  # 50 outstanding still protected
-    assert (await repo.hunter_budget_checkpoint(scope)) == (50, 50, 0)
+    checkpoint = await repo.hunter_budget_checkpoint(scope)
+    assert checkpoint.reserved == checkpoint.in_flight == 50 and checkpoint.settlement_adjustment == 0
+    assert checkpoint.budget_day in reserved
     await repo.cooldown_hunter(scope, 60)
     assert await repo.reserve_hunter_slot(scope, 8) >= 59
 

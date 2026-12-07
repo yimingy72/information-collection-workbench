@@ -73,13 +73,15 @@ async def test_hunter_balance_calibrates_false_zero_without_erasing_concurrent_r
     checkpoint = await repo.hunter_budget_checkpoint(scope)
     await repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
     assert await repo.hunter_budget_remaining(scope) == 500
-    assert await repo.reserve_hunter_budget(scope, 10)
+    first_day = await repo.reserve_hunter_budget(scope, 10)
+    assert first_day is not None
     checkpoint = await repo.hunter_budget_checkpoint(scope)  # 10 still in flight
-    assert await repo.reserve_hunter_budget(scope, 20)
-    await repo.settle_hunter_budget(scope, 20)  # may finish before observation arrives
+    second_day = await repo.reserve_hunter_budget(scope, 20)
+    assert second_day is not None
+    await repo.settle_hunter_budget(scope, 20, budget_day=second_day)  # may finish before observation arrives
     await repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
     assert await repo.hunter_budget_remaining(scope) == 470
-    await repo.settle_hunter_budget(scope, 10)
+    await repo.settle_hunter_budget(scope, 10, budget_day=first_day)
     checkpoint = await repo.hunter_budget_checkpoint(scope)
     await repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
     assert await repo.hunter_budget_remaining(scope) == 470  # refresh cannot erase today's reservation ledger
@@ -131,7 +133,7 @@ async def test_only_verified_candidates_enter_pool_and_business_admission_is_sep
 ])
 async def test_tyc_admission_rejects_geoblocks_and_interception(monkeypatch, status, body, expected):
     def reply(request):
-        assert request.method == "POST" and request.url.path.endswith("searchCompanyV3")
+        assert request.url.params["key"] == "workbench-egress-validation"
         return httpx.Response(status, json=body)
     monkeypatch.setattr(prober, "proxy_http_transport", lambda route: httpx.MockTransport(reply))
     assert await prober.verify_tianyancha("http://fixture.test:8080") is expected

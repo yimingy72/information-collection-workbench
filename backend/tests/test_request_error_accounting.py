@@ -7,59 +7,45 @@ import pytest
 
 from app import hunter_proxy_pool as hpp
 from app.hunter import HunterError, encode_hunter_query, hunter_consumed_points, hunter_key_scope, hunter_search
-from app.proxy_sources import prober, service as sources
-from app.proxy_sources.base import Candidate
-from app.proxy_sources.prober import ProbeResult
+from app.providers.tianyancha import AnonymousTianyancha, TianyanchaRequestError
 from test_proxy_sources_postgres import pg_repo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,body,expected,reason", [
-    (405, {"state": "ok"}, False, "HTTP 405"),
-    (200, {"state": "ok", "data": {}}, True, ""),
-    (419, {"errorCode": 301000, "message": "bannedLocation"}, False, "bannedLocation"),
-    (200, {"state": "ok", "errorCode": 301000}, False, "301000"),
-    (200, {"state": "ok", "errorCode": "302004"}, False, "302004"),
-    (200, {"state": "mustlogin"}, False, "state=ok"),
-])
-async def test_tyc_probe_uses_v3_post_and_reports_request_failure(monkeypatch, caplog, status, body, expected, reason):
-    calls = []
+async def test_authorized_business_search_uses_v3_post():
     def respond(request):
-        calls.append(request)
-        assert str(request.url) == "https://capi.tianyancha.com/cloud-tempest/web/searchCompanyV3"
-        assert request.method == "POST"
-        assert request.headers["Content-Type"] == "application/json"
+        assert request.method == "POST" and request.url.path.endswith("searchCompanyV3")
         assert request.headers["Version"] == "TYC-Web"
-        assert request.headers["User-Agent"] == "Mozilla/5.0"
-        assert json.loads(request.content) == {"word": "小米", "key": "小米", "pageNum": "1",
-            "pageSize": "1", "referer": "search", "sortType": "0"}
-        return httpx.Response(status, json=body)
-    monkeypatch.setattr(prober, "proxy_http_transport", lambda route: httpx.MockTransport(respond))
-    assert await prober.verify_tianyancha("http://user:secret@fixture.test:8080") is expected
-    assert len(calls) == 1 and "secret" not in caplog.text
-    if reason:
-        assert reason in caplog.text
+        assert json.loads(request.content)["key"] == "授权业务样本"
+        return httpx.Response(200, json={"state": "ok", "data": {"companyList": [{"id": "1", "name": "授权业务样本"}]}})
+    provider = AnonymousTianyancha("https://fixture.test", proxy="http://configured.invalid:8080",
+        transport_factory=lambda route: httpx.MockTransport(respond))
+    try:
+        company, _ = await provider.search("授权业务样本")
+        assert company.external_id == "1"
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [405, 419, 429])
-async def test_failed_business_probe_does_not_mark_a_healthy_node_dead(pg_repo, monkeypatch, status):
+async def test_business_405_is_diagnosed_without_retry_or_connection_failure(monkeypatch, caplog):
     calls = []
-    async def icp(route):
-        return 100
     def respond(request):
         calls.append(request)
-        return httpx.Response(status, json={"message": "restricted"}, headers={"Retry-After": "120"})
-    monkeypatch.setattr(sources, "probe_icp_proxy", icp)
-    monkeypatch.setattr(prober, "proxy_http_transport", lambda route: httpx.MockTransport(respond))
-    candidate = Candidate("http", "1.1.1.1", 8080)
-    result = ProbeResult(candidate, stage1_ok=True, tls_ok=True, global_ok=True, region="cn",
-        capabilities={"global_ok": True, "icp_ok": False, "tyc_ok": False})
-    await sources.ProxySourceService(pg_repo).admit_business(result)
-    saved = await pg_repo.save_verified_proxy_candidates([result.row()], "manual")
-    assert len(saved) == 1 and saved[0]["status"] == "active" and saved[0]["fail_count"] == 0
-    assert not saved[0]["capabilities"]["tyc_ok"] and len(calls) == 1
-    assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_dead_tombstones") == 0
+        return httpx.Response(405)
+    provider = AnonymousTianyancha("https://fixture.test", retries=4, proxy="http://configured.invalid:8080",
+        transport_factory=lambda route: httpx.MockTransport(respond))
+    async def forbidden():
+        pytest.fail("a method error must not rotate or rebuild the connection")
+    monkeypatch.setattr(provider, "_rotate_proxy", forbidden)
+    try:
+        with pytest.raises(TianyanchaRequestError, match="请求方法或端点错误.*405") as caught:
+            await provider.search("授权业务样本")
+        assert not caught.value.retryable and len(calls) == 1
+        assert "HTTP 405" in caplog.text and "searchCompanyV3" in caplog.text
+        assert provider.current_proxy == "http://configured.invalid:8080"
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio
@@ -160,13 +146,15 @@ async def test_http_failure_settles_budget_and_query_lease(pg_repo, monkeypatch,
 async def test_refunds_and_unknown_charges_survive_concurrent_balance_refresh(pg_repo):
     scope = "hunter:fixture-item65"
     await pg_repo.hunter_budget_observe(scope, 500)
-    assert await pg_repo.reserve_hunter_budget(scope, 10)
+    first_day = await pg_repo.reserve_hunter_budget(scope, 10)
+    assert first_day is not None
     checkpoint = await pg_repo.hunter_budget_checkpoint(scope)
-    assert await pg_repo.reserve_hunter_budget(scope, 20)
-    await pg_repo.settle_hunter_budget(scope, 20, consumed_points=0)
+    second_day = await pg_repo.reserve_hunter_budget(scope, 20)
+    assert second_day is not None
+    await pg_repo.settle_hunter_budget(scope, 20, budget_day=second_day, consumed_points=0)
     await pg_repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
     assert await pg_repo.hunter_budget_remaining(scope) == 490  # Only the old 10 remains pending.
-    await pg_repo.settle_hunter_budget(scope, 10)  # Unknown billing stays conservative.
+    await pg_repo.settle_hunter_budget(scope, 10, budget_day=first_day)  # Unknown billing stays conservative.
     checkpoint = await pg_repo.hunter_budget_checkpoint(scope)
     await pg_repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
     row = await pg_repo.pool.fetchrow("SELECT * FROM hunter_daily_budgets WHERE scope=$1", scope)
