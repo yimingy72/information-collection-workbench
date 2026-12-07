@@ -21,6 +21,7 @@ from app.repository import LeaseLost, Repository, create_pool
 from app.proxy_pool import require_proxy_urls
 from app.settings import settings
 from app.subdomains import collect_subdomains
+from app.scan_telemetry import incomplete_warnings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -200,11 +201,13 @@ async def _handle_run(repo: Repository, run: asyncpg.Record, leases: LeaseRegist
         require_proxy_urls(config)
         if run.get('icp_retry_names') is not None:
             errors = await _collect_run_with_heartbeat(repo,spec,[],icp_names=list(run['icp_retry_names']))
+            await _check_collection_complete(repo, spec.id, errors)
             await repo.finish(spec.id,'partial' if errors else 'succeeded','；'.join(errors) or None,lease_id=spec.lease_id)
             return
         providers = build_providers(provider_ids, config)
         errors: list[str] = []
         errors.extend(await _collect_run_with_heartbeat(repo, spec, providers))
+        await _check_collection_complete(repo, spec.id, errors)
         status = "partial" if errors else "succeeded"
         await repo.finish(spec.id, status, "；".join(errors) if errors else None, lease_id=spec.lease_id)
     except asyncio.CancelledError:
@@ -228,6 +231,14 @@ async def _handle_run(repo: Repository, run: asyncpg.Record, leases: LeaseRegist
                 await close()
         if not cancelled:
             leases.discard(COLLECTION, run_id)
+
+
+async def _check_collection_complete(repo, run_id, errors):
+    check = getattr(repo, "scan_incomplete_count", None)
+    if check is not None:
+        incomplete = await check(run_id)
+        if incomplete and not errors:
+            errors.append(f"仍有 {incomplete} 项未通过结构化完整性核验，详情见主体和阶段进度")
 
 
 async def worker_step(repo: Repository, stop: asyncio.Event, leases: LeaseRegistry) -> None:
@@ -261,11 +272,10 @@ async def _handle_subdomain_run(repo: Repository, run: asyncpg.Record, leases: L
             lease_id=lease_id,
         )
         discovered = await repo.subdomain_result_count(run_id)
-        # Optional public sources failing (429/timeout/network) is expected.
-        # Keep those notes on the run, but only mark partial when nothing
-        # resolvable was found after every discovery method finished.
-        incomplete = any("[结果不完整]" in warning for warning in warnings)
-        status = "succeeded" if not incomplete and (discovered or not warnings) else "partial"
+        # A non-empty result set does not prove source/DNS coverage. Typed
+        # informational notes may declare complete=True; legacy warnings are
+        # conservatively incomplete regardless of wording or language.
+        status = "partial" if incomplete_warnings(warnings) else "succeeded"
         await repo.finish_subdomain_run(
             run_id, status, warnings, None,
             lease_id=lease_id,

@@ -12,7 +12,7 @@ from app.collector import RunSpec
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("warnings, expected", [
-    (["source timeout"], "succeeded"),
+    (["source timeout"], "partial"),
     (["[结果不完整] more pages remain"], "partial"),
 ])
 async def test_worker_distinguishes_optional_source_failure_from_confirmed_gaps(monkeypatch, warnings, expected):

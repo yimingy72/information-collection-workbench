@@ -70,7 +70,7 @@ def _load_ymicp_helpers():
     path = Path(__file__).parents[2] / 'scripts/ymicp_patched.py'
     tree = ast.parse(path.read_text())
     wanted = {
-        '_auth_reusable', '_auth_should_renew', '_auth_diagnostics',
+        '_auth_reusable', '_auth_should_renew', '_auth_diagnostics', '_auth_renew_reason',
         'AUTH_CAPTCHA_TTL_SECONDS', 'AUTH_MAX_USES', 'AUTH_SEND_RESERVE_SECONDS',
         'AUTH_RENEW_LEAD_SECONDS', 'AUTH_RENEW_USE_THRESHOLD',
     }
@@ -105,6 +105,17 @@ def test_auth_renews_before_expiry_and_use_limit():
     assert helpers['_auth_should_renew'](exhausted, now, mode='captcha')
 
 
+def test_auth_reasons_distinguish_initial_ttl_uses_and_route_change():
+    helpers = _load_ymicp_helpers()
+    reason = helpers['_auth_renew_reason']
+    fresh = dict(mode='captcha', expires_at=120, uses=0)
+    assert reason(None, 100, mode='captcha') == 'initial'
+    assert reason(fresh, 113, mode='captcha') == 'ttl'
+    assert reason({**fresh, 'uses': 4}, 100, mode='captcha') == 'uses'
+    assert reason(fresh, 100, mode='token') == 'route_change'
+    assert reason(fresh, 100, mode='captcha') is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('captcha,expiry,by_use_limit', [(True, 120.0, False), (False, 130.0, False), (True, 120.0, True)])
 async def test_reused_connection_refreshes_expired_authentication(captcha, expiry, by_use_limit):
@@ -130,7 +141,7 @@ async def test_reused_connection_refreshes_expired_authentication(captcha, expir
         '_proxy_with_lane': lambda proxy, key: proxy,
         'config': SimpleNamespace(captcha=SimpleNamespace(enable=captcha)),
         **{key: helpers[key] for key in (
-            '_auth_should_renew', '_auth_diagnostics', '_auth_reusable',
+            '_auth_should_renew', '_auth_diagnostics', '_auth_reusable', '_auth_renew_reason',
             'AUTH_CAPTCHA_TTL_SECONDS', 'AUTH_MAX_USES', 'AUTH_SEND_RESERVE_SECONDS',
             'AUTH_RENEW_LEAD_SECONDS', 'AUTH_RENEW_USE_THRESHOLD',
         )},
@@ -217,7 +228,7 @@ async def test_warmup_reuses_warm_auth_and_solves_when_cold(monkeypatch):
         'config': SimpleNamespace(captcha=SimpleNamespace(enable=True)),
         'logger': logging.getLogger('warmup-test'),
         **{key: helpers[key] for key in (
-            '_auth_should_renew', '_auth_diagnostics', '_auth_reusable',
+            '_auth_should_renew', '_auth_diagnostics', '_auth_reusable', '_auth_renew_reason',
             'AUTH_CAPTCHA_TTL_SECONDS', 'AUTH_MAX_USES', 'AUTH_SEND_RESERVE_SECONDS',
             'AUTH_RENEW_LEAD_SECONDS', 'AUTH_RENEW_USE_THRESHOLD',
         )},

@@ -398,6 +398,7 @@ async def test_cold_pages_reduce_the_live_lane_count(monkeypatch, caplog):
         # The window still holds the 4 cold pages of the repeating pattern.
         "cold_ratio": 0.4,
         "window": 10,
+        "auth_reasons": {"initial": 0, "ttl": 0, "uses": 0, "route_change": 0, "upstream_reject": 0},
     }]
     # The ceiling is min(ICP_CONCURRENCY, lanes in the pool).
     controller = created[0]

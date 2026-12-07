@@ -449,7 +449,7 @@ async def test_rotation_during_the_budget_wait_still_sends_through_the_pinned_ex
         transport_factory=factory,
     )
 
-    async def reserve_for_rotation(route, *, limit=None):
+    async def reserve_for_rotation(route, *, limit=None, wait=True):
         bought.append(route)
         # Simulate another task rotating the exit while this request waits for
         # its budget slot.
@@ -492,7 +492,7 @@ async def test_investment_budget_is_charged_to_the_exit_that_carries_the_request
         "https://example.test", proxy=routes, transport_factory=factory
     )
 
-    async def record_ticket(route, *, limit=None):
+    async def record_ticket(route, *, limit=None, wait=True):
         bought.append(route)
         return 0.0
 
@@ -534,7 +534,7 @@ async def test_cooled_down_exit_is_not_selected_for_the_next_investment_page(mon
         "https://example.test", proxy=routes, transport_factory=factory
     )
 
-    async def record_ticket(route, *, limit=None):
+    async def record_ticket(route, *, limit=None, wait=True):
         bought.append(route)
         return 0.0
 

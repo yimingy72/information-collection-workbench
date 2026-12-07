@@ -15,6 +15,7 @@ from app.providers.tianyancha import (
     ProviderError,
 )
 from app.repository import LeaseLost, Repository
+from app.scan_telemetry import record_work
 
 
 ICP_HEARTBEAT_SECONDS = 5
@@ -25,7 +26,6 @@ ICP_STREAM_POLL_SECONDS = 0.4
 ICP_STREAM_MIN_START = 1
 # Traverse investment companies concurrently. The previous BFS visited one
 # company at a time, so a 1500-node tree paid full RTT for every node.
-INVEST_CONCURRENCY = 20
 INVEST_HEARTBEAT_EVERY = 8
 
 
@@ -250,6 +250,7 @@ async def collect_run(
         raise
     finally:
         producers_done.set()
+        await record_work(repo, spec.id, "_producer", "investment", "succeeded")
 
     for item in provider_results:
         errors.extend(item)
@@ -275,7 +276,13 @@ async def _collect_one(
 ) -> list[str]:
     source = _provider_label(provider)
     provider_id = getattr(provider, "id", "tianyancha")
-    selected, candidates = await provider.search(spec.keyword)
+    await record_work(repo, spec.id, "discovery", provider_id, "running")
+    try:
+        selected, candidates = await provider.search(spec.keyword)
+    except Exception:
+        await record_work(repo, spec.id, "discovery", provider_id, "failed")
+        raise
+    await record_work(repo, spec.id, "discovery", provider_id, "succeeded")
     root_id = await repo.upsert_entity(provider_id, selected.external_id, selected.name, selected.payload)
     await repo.add_result(
         spec.id, root_id, "company_selection",
@@ -293,7 +300,6 @@ async def _collect_one(
     scheduled = {selected.external_id}
     processed = 0
     errors: list[str] = []
-    workers = max(1, min(INVEST_CONCURRENCY, 24))
     failed_company_retries = max(0, int(getattr(provider, "failed_company_retries", 0)))
     next_frontier: list[tuple[Company, UUID]] = []
 
@@ -307,16 +313,30 @@ async def _collect_one(
         if "invest" not in spec.fields or level >= spec.depth:
             return
         investments = []
+
+        async def fetch_page(page):
+            key = f"{provider_id}:{company.external_id}:{page}"
+            await record_work(repo, spec.id, "investment", key, "running")
+            try:
+                rows, total = await provider.investments(company.external_id, page)
+            except Exception:
+                await record_work(repo, spec.id, "investment", key, "failed")
+                raise
+            await record_work(repo, spec.id, "investment", key, "succeeded" if rows else "zero")
+            return rows, total
+
         for attempt in range(failed_company_retries + 1):
             try:
                 investments = await provider.all_pages(
-                    lambda page: provider.investments(company.external_id, page)
+                    fetch_page
                 )
+                await record_work(repo, spec.id, "_coverage", f"{provider_id}:{company.external_id}", "succeeded")
                 break
             except IncompletePagination as extra:
                 # The paginator already retried failed pages. Keep verified
                 # records and traverse their children while exposing the gap.
                 investments = extra.rows
+                await record_work(repo, spec.id, "_coverage", f"{provider_id}:{company.external_id}", "failed")
                 errors.append(f"{source}：{company.name} {extra}")
                 break
             except ProviderError as extra:
@@ -388,6 +408,7 @@ async def _collect_one(
         queue: asyncio.Queue[tuple[Company, UUID]] = asyncio.Queue()
         for item in frontier:
             queue.put_nowait(item)
+        workers = max(1, int(getattr(provider, "investment_concurrency", settings.provider_request_concurrency)))
         await drain_queue(queue, visit, min(workers, len(frontier)))
         frontier = next_frontier
 

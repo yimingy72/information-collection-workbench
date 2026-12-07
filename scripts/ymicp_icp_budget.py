@@ -34,11 +34,17 @@ async def configured_proxy(request, proxy):
         raise IcpBudgetError("ICP 共享限流数据库未配置，禁止发送查询")
     parsed = urlsplit(proxy)
     row = await pool.fetchrow(
-        """SELECT id FROM manual_proxy_nodes
+        """SELECT id FROM (
+            SELECT id, 0 AS priority FROM manual_proxy_nodes
             WHERE scheme=$1 AND host=$2 AND port=$3 AND username=$4 AND password=$5
-              AND enabled AND status <> 'dead'""",
+              AND enabled AND status <> 'dead'
+              AND (status IN ('ok','ready') OR last_ok_at IS NOT NULL)
+            UNION ALL
+            SELECT id, 1 AS priority FROM proxy_pool_nodes
+             WHERE url=$6 AND status='active' AND disabled_at IS NULL
+            ) configured ORDER BY priority LIMIT 1""",
         parsed.scheme, parsed.hostname, parsed.port,
-        unquote(parsed.username or ""), unquote(parsed.password or ""),
+        unquote(parsed.username or ""), unquote(parsed.password or ""), proxy,
     )
     if row is None:
         raise IcpBudgetError("代理未启用，或连续失败已达到隔离阈值")
@@ -116,6 +122,7 @@ async def execute_with_budget(request, proxy, session_key, operation):
                 "auth_remaining_seconds": auth.get("remaining_seconds"),
                 "auth_uses": auth.get("uses"),
                 "auth_renewed": bool(auth.get("renewed")),
+                "auth_reason": auth.get("auth_reason"),
                 "elapsed_seconds": elapsed_seconds,
                 "timings_ms": auth.get("timings_ms"),
             }

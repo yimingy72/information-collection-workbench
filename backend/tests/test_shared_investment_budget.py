@@ -216,12 +216,10 @@ class BrokenPool:
 
 
 @pytest.mark.asyncio
-async def test_database_failure_falls_back_to_process_budget(monkeypatch, caplog):
+async def test_database_failure_never_resets_shared_quota(monkeypatch):
     _, sleeps = install_fake_clock(monkeypatch)
     tianyancha.configure_investment_budget(BrokenPool())
-    with caplog.at_level(logging.WARNING, logger="app.providers.tianyancha"):
+    with pytest.raises(tianyancha.ProviderError, match="查询已暂停"):
         await tianyancha.reserve_investment_slot(ROUTE, limit=2)
-        await tianyancha.reserve_investment_slot(ROUTE, limit=2)
-        await tianyancha.reserve_investment_slot(ROUTE, limit=2)
-    assert sleeps and sum(sleeps) >= 59.9
-    assert "回退到进程内预算" in caplog.text
+    assert sleeps == []
+    assert tianyancha._invest_sent == {}

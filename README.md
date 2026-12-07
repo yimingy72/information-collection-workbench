@@ -128,6 +128,16 @@ HTTP 语法必须用 `HTTP/1.1 200 Connection established`（CONNECT 隧道响�
 
 ## 完整性与性能
 
+新增只读接口：`GET /api/v1/overview`、`GET /api/v1/collection-runs/{id}/progress`、`GET /api/v1/subdomain-runs/{id}/progress`、`GET /api/v1/proxy-pool/settings`。总览不请求上游、不返回密钥；基础配置增加 manual + active 持久池的 `proxy_summary`。阶段总量未确认时返回 `total=null / total_known=false`。
+
+天眼查每次真实 HTTP 尝试领取共享额度，成功也推进公平游标；当前入口无票时先尝试其它已有合法额度的入口，全部无票才等待。预算数据库不可用时暂停，不回退进程额度。分页按完成情况滚动补位，保留层间 BFS 与 total 完整性核验。ICP 按待查需求激活入口，首个探测通过入口即可消费；生产者封口、队列排空后取消冗余预热。已发 YMICP 握手仍由服务端持有租约至完成或清理。
+
+ICP 正常 initial / ttl / uses 认证不再触发健康池收缩；route_change / upstream_reject 或其它有证据的异常冷页仍参与反馈。降并发同时优先复用最近成功的热会话，热集合暂时无合法额度时仍可使用合法备用入口。日志 `cold_ratio` 保留真实观察值，调节决策使用排除正常续期后的压力窗口。
+
+SSE 终态循环排空后才发 `done.final_watermark`；从运行态转终态时重放一次权威快照以覆盖低序号晚提交，客户端应按结果键幂等合并。来源异常的旧字符串警告无法证明覆盖完整，worker 保守标记 partial；结构化信息提示可显式声明 `complete=true`。
+
+离线回放：`python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`。使用真实核心调度代码、MockTransport、内存仓储与确定性时钟，分别报告核心管线、保留当前子域 HTTP 容量的整体模型、纯 ICP 冷缓存；不等同生产或全栈数据库性能验收。
+
 ICP 单页大小为 26，按“域名 + 服务备案号”去重，无域名记录使用主体字段识别。只有唯一记录数严格等于工信部 `total` 才标记完整。缺少总数、数量不符、超时或限流时保留已获取结果及未完成状态，不按默认 50 页截断。
 
 投资关系按层并发处理，按最浅深度遍历共享企业；已知总数后定向恢复缺页。ICP 与投资发现重叠执行，入口释放会主动唤醒等待任务，不必等待整批最慢企业结束。
@@ -233,7 +243,7 @@ npm run build
 | `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | API / worker 与 YMICP 的内部令牌，三者须一致 |
 | `ICP_PROXY_CONCURRENCY_PER_NODE` | 1（1～8） | 每个代理的本地会话车道数。YMICP 同出口只发一个页面租约，调大不增加上游并发；预算仍按出口 URL 计价，不会变成 10 页 / 8 秒 |
 | `ICP_PROXY_REQUEST_LIMIT` | 5（1～50） | 每入口本地连续请求上限；调大主要增加排队，数据库仍按 5 页 / 8 秒放行 |
-| `ICP_PROXY_REQUEST_GAP_SECONDS` | 0.4（0.05～10） | 同入口最小请求间隔；调小更快但共享预算仍强制 0.4 秒，且更易触发 429 / WAF |
+| `ICP_PROXY_REQUEST_GAP_SECONDS` | 1.0（0.05～10） | API / worker 同入口最小请求间隔；compose 与 .env.example 默认一致，数据库仍强制完成后至少 0.4 秒 |
 | `ICP_BATCH_PAUSE_SECONDS` | 8（0.5～120） | 打满后本地冷却，也作为 WAF / 无明确 Retry-After 429 的默认冷却；调小恢复更快但更易触发 429 / WAF，调大更保守 |
 | `ICP_EGRESS_FAILURE_THRESHOLD` / `ICP_EGRESS_PROBE_FIRST_SECONDS` / `ICP_EGRESS_RECOVERY_SECONDS` / `ICP_EGRESS_SUCCESS_THRESHOLD` / `ICP_EGRESS_FAILURE_DECAY_SECONDS` | 3 / 60 / 600 / 2 / 300 | 出口健康：**只有连接级失败**（TCP 连不上、`ConnectError` / `ConnectTimeout` / `ProxyError`）累加连续失败，3 次标 `dead` 不再选路；429（任意文案）、403 / 5xx、创宇盾、页面超时只降级为 `suspect` 并换出口。连续失败超过 300 秒（30～3600）衰减为 0，不跨轮次累积。选路需要容量时首次恢复探测在 60 秒后，失败按 60 / 120 / 240 … 指数退避到 600 秒，探测成功立即复活并清零计数；失败过的出口连续成功 2 次回到 `healthy` |
 | `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` / `ICP_PROBE_CONCURRENCY` | true / 3 / 8 / 20 | 车道分配前的廉价存活探测（TCP + 工信部首页，接受 200 / 521）；失败立即重试一次，两次都失败只记一次失败并降级为 `suspect`；只有 TCP 段失败计入 `dead` 阈值，探测的 HTTP 层超时 / 非 200-521 与页面超时、429、创宇盾一样不计；探测同样计入共享页面预算。全部出口不可路由（`dead`）时先同步做一次全量恢复探测；**探活通过即把 `dead` 出口恢复为 `healthy`**，sweep 结束再核对存活数，仍一个都不可路由才报错（错误信息写“连续失败达到阈值”，sweep 有通过项却因后续连接级失败没能留住时写“其中 M 个探活通过但没能留住”）。上游 429 只推后该出口 `cooldown_until`（`Retry-After` 秒，和全局共享冷却叠加），不再 `retire` / 永久隔离，冷却结束自动回选路。探测并发默认 20（1～64），与预热并发分开：73 个出口原 4 并发实测约 100 秒，默认 20 并发预期约 20 秒，不再占住预热槽位拖慢首条查询 |

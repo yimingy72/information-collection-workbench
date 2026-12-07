@@ -15,10 +15,11 @@ import asyncpg
 from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.collector import RunSpec, collect_run
+from app.routes_overview import overview_router, api_error
 from app.event_hub import (
     COLLECTION_EVENTS_CHANNEL,
     SUBDOMAIN_EVENTS_CHANNEL,
@@ -179,11 +180,13 @@ def _require_query_proxies(config: dict) -> None:
 
 
 def settings_view(config: dict) -> SettingsResponse:
+    from app.scan_telemetry import proxy_summary
     api = config.get("subdomain_api") or {}
     return SettingsResponse(
         manual_proxies=[_manual_proxy_view(row) for row in config.get("manual_proxies") or []],
         proxy_pool="manual",
         proxy_pool_notice=proxy_pool_notice(config),
+        proxy_summary=proxy_summary(config),
         subdomain_api=SubdomainApiSettingsView(
             fofa_email=str(api.get("fofa_email") or ""),
             has_fofa_key=bool(str(api.get("fofa_key") or "").strip()),
@@ -443,6 +446,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="信息收集工作台 API", version="0.1.0", lifespan=lifespan)
+app.include_router(overview_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -710,7 +714,8 @@ async def stream_collection_results(
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
 ) -> StreamingResponse:
     store = current_repo()
-    if await store.get_run(run_id) is None:
+    initial_run = await store.get_run(run_id)
+    if initial_run is None:
         raise HTTPException(404, "run not found")
     resume_relationship_cursor, resume_result_cursor = _collection_resume_cursors(
         last_event_id, relationship_cursor, result_cursor
@@ -720,6 +725,7 @@ async def stream_collection_results(
         rel_cursor = resume_relationship_cursor
         icp_cursor = resume_result_cursor
         last_progress = ""
+        terminal_snapshot = initial_run["status"] in {"succeeded", "partial", "failed", "cancelled"}
         # Subscribe before the first event query. A commit racing with that read
         # either lands in the cursor query or leaves a queued wake-up signal.
         async with _subscribe_run_events(
@@ -778,8 +784,20 @@ async def stream_collection_results(
                     yield f"id: {rel_cursor}:{icp_cursor}\nevent: progress\ndata: {progress}\n\n"
                     last_progress = progress
                 if summary.status in {"succeeded", "partial", "failed", "cancelled"}:
-                    yield f"id: {rel_cursor}:{icp_cursor}\nevent: done\ndata: {progress}\n\n"
+                    if not terminal_snapshot:
+                        # Sequence allocation precedes commit. Reconcile the
+                        # authoritative terminal snapshot for late low IDs.
+                        rel_cursor = icp_cursor = 0
+                        terminal_snapshot = True
+                        continue
+                    if relationships or icp_results:
+                        continue
+                    final = summary.model_dump(mode="json")
+                    final["final_watermark"] = {"relationship_cursor": rel_cursor, "result_cursor": icp_cursor}
+                    yield f"id: {rel_cursor}:{icp_cursor}\nevent: done\ndata: {json.dumps(final, ensure_ascii=False)}\n\n"
                     return
+                if len(relationships) == 1000 or len(icp_results) == 1000:
+                    continue
                 yield ": keepalive\n\n"
                 await _wait_for_run_event(subscription)
 
@@ -897,7 +915,8 @@ async def stream_subdomain_results(
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
 ) -> StreamingResponse:
     store = current_repo()
-    if await store.get_subdomain_run(run_id) is None:
+    initial_run = await store.get_subdomain_run(run_id)
+    if initial_run is None:
         raise HTTPException(404, "子域名查询记录不存在")
     resume_seq = _resume_cursor(last_event_id, after_seq)
 
@@ -907,6 +926,7 @@ async def stream_subdomain_results(
         # DNS-only result that was already sent to the browser.
         cursor = resume_seq
         last_progress = ""
+        terminal_snapshot = initial_run["status"] in {"succeeded", "partial", "failed", "cancelled"}
         async with _subscribe_run_events(
             SUBDOMAIN_EVENTS_CHANNEL, run_id
         ) as subscription:
@@ -926,8 +946,18 @@ async def stream_subdomain_results(
                     yield f"id: {cursor}\nevent: progress\ndata: {progress}\n\n"
                     last_progress = progress
                 if summary.status in {"succeeded", "partial", "failed", "cancelled"}:
-                    yield f"id: {cursor}\nevent: done\ndata: {progress}\n\n"
+                    if not terminal_snapshot:
+                        cursor = 0
+                        terminal_snapshot = True
+                        continue
+                    if rows:
+                        continue
+                    final = summary.model_dump(mode="json")
+                    final["final_watermark"] = cursor
+                    yield f"id: {cursor}\nevent: done\ndata: {json.dumps(final, ensure_ascii=False)}\n\n"
                     return
+                if len(rows) == 500:
+                    continue
                 yield ": keepalive\n\n"
                 await _wait_for_run_event(subscription)
 
@@ -1333,6 +1363,14 @@ async def get_hunter_balance() -> HunterBalanceView:
         **data,
         masked_key=mask_hunter_key(str(settings.get("hunter_key") or "")),
     )
+
+
+@app.get("/api/v1/proxy-pool/settings", response_model=ProxyPoolSettingsView)
+async def get_proxy_pool_settings() -> ProxyPoolSettingsView | JSONResponse:
+    try:
+        return _proxy_pool_settings_view(await current_repo().get_proxy_pool_settings())
+    except Exception:
+        return api_error(503, "SETTINGS_UNAVAILABLE", "代理池设置暂不可用，请稍后重试", retryable=True)
 
 
 @app.put("/api/v1/proxy-pool/settings", response_model=ProxyPoolSettingsView)

@@ -6,6 +6,7 @@ from typing import Any
 from uuid import UUID
 
 import asyncpg
+from app.scan_telemetry import ScanTelemetryRepository
 
 
 # Serialize schema migrations across the API and worker processes. Both start
@@ -31,7 +32,7 @@ async def create_pool(url: str, min_size: int = 1, max_size: int = 10) -> asyncp
     return await asyncpg.create_pool(url, min_size=min_size, max_size=max_size, init=_init_connection)
 
 
-class Repository:
+class Repository(ScanTelemetryRepository):
     def __init__(self, pool: asyncpg.Pool, migration_dir: Path) -> None:
         self.pool = pool
         self.migration_dir = migration_dir
@@ -1525,6 +1526,7 @@ class Repository:
                    latency_ms=CASE WHEN $2::boolean THEN $3::integer ELSE NULL END,
                    last_error=$4,
                    last_tested_at=now(),
+                   last_ok_at=CASE WHEN $2::boolean THEN now() ELSE last_ok_at END,
                    updated_at=now()
              WHERE id=$1 AND ($6::timestamptz IS NULL OR updated_at=$6)
             RETURNING *

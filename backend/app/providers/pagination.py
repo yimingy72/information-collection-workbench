@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from functools import wraps
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -69,10 +69,12 @@ def reported_total(payload: dict, *keys: str) -> int | None:
 async def all_pages(
     fetch: Callable[[int], Awaitable[tuple[list[Any], int | None]]],
     *, label: str, page_size: int, max_pages: int | None = None,
+    concurrency: int | None = None,
 ) -> list[Any]:
     page_size = max(1, page_size)
-    width = max(1, settings.provider_page_concurrency)
+    width = max(1, concurrency or settings.provider_page_concurrency)
     rows: dict[tuple, Any] = {}
+    positions: dict[tuple, tuple[int, int]] = {}
     pages: dict[int, list[Any]] = {}
     expected: int | None = None
     errors: dict[int, str] = {}
@@ -92,7 +94,11 @@ async def all_pages(
                 ("name", name) if name else ("position", page, index)
             )
             rows[key] = item
+            positions[key] = min(positions.get(key, (page, index)), (page, index))
         return len(rows) - before
+
+    def ordered_rows():
+        return [rows[key] for key in sorted(rows, key=positions.__getitem__)]
 
     async def load(page: int) -> tuple[int, list[Any], int | None, ProviderError | None]:
         for attempt in range(2):
@@ -104,25 +110,30 @@ async def all_pages(
                     return page, [], None, exc
         raise AssertionError("unreachable")
 
-    async def read(numbers: list[int]) -> None:
+    async def read(numbers: Iterable[int]) -> None:
         nonlocal expected, inconsistent, rate_limited, blocked
-        # Allocate only one window, even for a source reporting millions of rows.
-        tasks = [asyncio.create_task(load(page)) for page in numbers]
-        try:
-            results = await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        for page, chunk, total, error in results:
+        # Refill on each completion, rather than waiting for the slowest page
+        # in a fixed wave. Memory and physical concurrency stay bounded.
+        iterator = iter(numbers)
+        tasks: set[asyncio.Task] = set()
+
+        def fill() -> None:
+            while len(tasks) < width and not (rate_limited or blocked):
+                number = next(iterator, None)
+                if number is None:
+                    break
+                tasks.add(asyncio.create_task(load(number)))
+
+        def accept(result) -> None:
+            nonlocal expected, inconsistent, rate_limited, blocked
+            page, chunk, total, error = result
             if error:
                 errors[page] = str(error)
                 if isinstance(error, ProviderRateLimited):
                     rate_limited = True
                 elif not error.retryable:
                     blocked = blocked or str(error)
-                continue
+                return
             errors.pop(page, None)
             pages[page] = chunk
             merge(page, chunk)
@@ -131,9 +142,22 @@ async def all_pages(
                     inconsistent = True
                 expected = max(expected or 0, total)
 
+        fill()
+        try:
+            while tasks:
+                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for result in await asyncio.gather(*done):
+                    accept(result)
+                fill()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def fail(reason: str) -> None:
         count = f"{len(rows)}/{expected}" if expected is not None else str(len(rows))
-        raise IncompletePagination(f"{label}分页结果不完整（已获取 {count} 条）：{reason}", list(rows.values()))
+        raise IncompletePagination(f"{label}分页结果不完整（已获取 {count} 条）：{reason}", ordered_rows())
 
     await read([1])
     if errors:
@@ -147,13 +171,12 @@ async def all_pages(
                 last = min(last, max_pages)
                 if page > last:
                     fail(f"超过显式页数限制 {max_pages}")
-            numbers = list(range(page, min(last + 1, page + width)))
-            await read(numbers)
+            await read(range(page, last + 1))
             if rate_limited:
                 fail("来源限流冷却，未读取的分页需要稍后重查")
             if blocked:
                 fail(f"来源拒绝继续读取（{blocked}），剩余分页需要换出口或换时间重查")
-            page = numbers[-1] + 1
+            page = last + 1
         # A changing total must never be disguised by slicing the accumulated rows.
         if inconsistent:
             fail("不同分页返回的总数不一致")
@@ -169,7 +192,7 @@ async def all_pages(
                 fail("分页重叠、缺页或总数变化，补全后仍未对齐")
         if len(rows) != expected:
             fail("唯一记录数与上游总数不一致")
-        return list(rows.values())
+        return ordered_rows()
 
     # With no authoritative total, only a terminal short/empty page can end
     # traversal. Judge "short" by the page width the source actually served,
@@ -192,4 +215,4 @@ async def all_pages(
         if pages[page] and len(rows) == before:
             fail("分页重复且没有新增记录")
         page += 1
-    return list(rows.values())
+    return ordered_rows()

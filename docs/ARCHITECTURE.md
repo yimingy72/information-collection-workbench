@@ -134,6 +134,14 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 ## 主体状态与备案补查
 
+迁移 `048_scan_telemetry.sql` 增量加入 `scan_stage_items`，以 `(run_id, run_kind, stage, item_key)` 唯一保存工作状态和尝试数。重复页重试更新同一项，完成数不按尝试累加；`_producer` 表示投资生产封口，`_coverage` 保留 total/分页核验缺口。删除 run 的触发器清理遥测。`manual_proxy_nodes.last_ok_at` 保存历史成功证据，瞬时 error 不清除；未经验证的手动入口需先探测成功，YMICP 同时认可 active 持久池入口，且与 backend 使用相同 `proxy:{id}` 预算键。
+
+`ScanTelemetryRepository` 的只读聚合由 `routes_overview.py` 暴露冻结 schema v1。discovery / investment 来自工作账本，ICP 来自主体状态表，persist 来自结果表；子域根域进度及 DNS / HTTP 计数来自既有 run/结果表。投资与 ICP 的完成吞吐取最近 30 秒的唯一项；总览是 run 生命周期平均速率。未开放的内部 DNS 候选/HTTP 队列与耗时不作估计，未知总量为 null。全局池健康只读表与当前预算租约，不做出口 IP 或网络探测。
+
+企业 / 子域 SSE 满批立即续读，终态直到空批才发送带 watermark 的 done。运行态转终态先从零重读一次，解决序号先分配、事务后提交导致的低序号遗漏；这是幂等快照重放，不是新的事务 outbox 或进程重启检查点。投资预算领取只在短数据库调用内持连接，等待与退避不持 HTTP semaphore。ICP 页面、认证、JS、探测仍由原共享 PostgreSQL 预算约束，认证诊断区分 initial / ttl / uses / route_change / upstream_reject。
+
+每次投资请求先取得物理请求并发许可，再非阻塞尝试入口预算，领取后立即发送；全部无票则释放许可再等最早 not_before，避免提前付费的请求在连接队列中跨越预算窗口。ICP 自适应控制只将非正常认证的冷页当作可避免压力；原始 page_kind 窗口独立记录，日志 cold_ratio 不改口径。gate 缩小后，scheduler 优先最近成功的热会话集合；热集合无合法额度时可回退池内合法备用，不扩大预算。
+
 迁移 041 保存 `rate_limit_strikes`，默认冷却改为线性 8 秒递增，保留上游指定的较长等待；迁移 042 新增主体状态表和 `collection_runs.icp_retry_of / icp_retry_names`。补查 API 在同一事务内锁定父任务、去重进行中补查、复制投资与未选主体快照，校验名称属于父任务。worker 对补查仅执行 ICP 并跳过缓存读取与企业来源；父任务与原耗时不修改。主体接口服务端分页，不截断公司名；只有上游报告总数完整匹配（含 0）才进入 complete。
 
 `GET /api/v1/collection-runs/{id}/icp-companies` 按 missing / pending / empty / all 分类返回服务端分页和分类总数；`POST /api/v1/collection-runs/{id}/retry-icp` 校验原任务主体并创建补查快照。历史中缺少成功证据的主体保留 unknown，明确 total=0 才进入无备案分类。
