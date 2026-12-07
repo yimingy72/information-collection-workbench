@@ -164,11 +164,16 @@ Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用
 | `GET /api/v1/proxy-sources` | 来源配置状态、最近产出与下次刷新 |
 | `PATCH /api/v1/proxy-sources/{id}` | `enabled` / `refresh_seconds`（300–604800） |
 | `POST /api/v1/proxy-sources/{id}/refresh`、`POST /api/v1/proxy-sources/refresh-all` | 202 返回持久任务；worker 领取执行 |
+| `POST /api/v1/proxy-sources/refresh-configured` | 受保护 Unix 管理通道，无 body / query 参数；只刷新服务端已启用来源 |
 | `GET /api/v1/proxy-source-runs?limit=20`、`GET /api/v1/proxy-source-runs/{id}` | 阶段计数与各来源状态；也含 `phase=inventory_add / inventory_recheck` 的清单操作脱敏摘要 |
 | `GET /api/v1/proxy-pool` | 保留 limit / offset / status / source，增加 protocol / region / capability / keyword 与同口径 filtered_counts；来源为多对多 `sources[]` |
 | `PATCH /api/v1/proxy-pool/{id}` | 手动变更准入；测通节点默认已自动 approved，不会凭此授予 ICP / 天眼查能力 |
 
-`httpx-socks>=0.10.0,<1` 提供 SOCKS4 通用传输；`require_proxy_urls(config, capability="global_ok")` 供通用消费者选路。默认业务路径排除 SOCKS4 与未获 ICP 能力的公开节点。无新增生产环境变量；隔离数据库测试可用 `PROXY_SOURCES_TEST_DATABASE_URL`（仅测试）。
+`httpx-socks>=0.10.0,<1` 提供 SOCKS4 通用传输；`require_proxy_urls(config, capability="global_ok")` 供通用消费者选路。默认业务路径排除 SOCKS4 与未获 ICP 能力的公开节点。隔离数据库测试可用 `PROXY_SOURCES_TEST_DATABASE_URL`（仅测试）。
+
+配置来源补池命令：`docker compose -p asset-workbench exec -T api python -m app.proxy_sources_cli`。需已运行受保护的管理 UDS 和 worker；命令等待并输出持久任务摘要，包括新增、复用、冷却跳过、拒绝、清理数、每协议阶段数及 Hunter 预留 / 已确认消费 / 未知收费次数。免费源先执行，Hunter 只执行已启用且到期查询。`HUNTER_SOURCE_DAILY_MAX_POINTS` 默认 **0**（关闭自动收费），显式设置 1–100 后仍受来源与查询开关、共享余额和 `HUNTER_DAILY_MAX_POINTS` 约束；自动上限使用同 Key 当天全部保守占用，不是另一份可重复花费额度。
+
+迁移 055 仅将语法与标签均匹配系统旧 HTTP 常用口默认的记录替换为三个端口互斥分片，继承原开关和分页；已有分片不改，自定义语句不改。各分片不超过已知 5 个 OR 限制；尚未实测的上游有效性不能保证。刷新间隔可设 300–604800 秒，修改即重算下次到期但保留关闭状态与失败冷却。304 / 相同哈希复用有界候选正文，按数据库健康 / 墓碑决定是否实测，不再丢失待恢复候选。
 
 ## 主体列表与备案补查
 

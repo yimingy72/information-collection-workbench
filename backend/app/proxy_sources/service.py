@@ -57,7 +57,7 @@ class ProxySourceService:
             async with icp_http_request("GET", ICP_PROBE_URL):
                 return await probe_icp_proxy(result.candidate.url)
         try:
-            await limiter.run(f"proxy:{node_id}", operation)
+            result.icp_latency_ms = await limiter.run(f"proxy:{node_id}", operation)
             result.capabilities["icp_ok"] = True
         except IcpSharedRateLimited as exc:
             if exc.upstream:
@@ -165,7 +165,8 @@ class ProxySourceService:
 
         try:
             states = {r["id"]: dict(r) for r in await self.repo.list_proxy_sources()}
-            for source_id in run["source_ids"]:
+            # Prefer the unbilled source before any explicitly budgeted search.
+            for source_id in sorted(run["source_ids"], key=lambda sid: self.registry.get(sid).kind == "hunter"):
                 if per_source.get(source_id, {}).get("status") in {"succeeded", "failed", "blocked"}:
                     continue
                 source = self.registry.get(source_id)
@@ -180,9 +181,22 @@ class ProxySourceService:
                 union_counts = {}
                 try:
                     await snapshot("fetching")
+                    if not states[source_id]["enabled"]:
+                        local.update(status="blocked", skipped_reasons=["source_disabled"])
+                        continue
+                    state = states[source_id]
+                    # Explicit refresh may run before the normal schedule, but
+                    # cannot turn retries/429 into a client-driven hot loop.
+                    minimum_gap = max(300, (state.get("stats") or {}).get("retry_seconds", 0))
+                    if state.get("last_run_at") and (datetime.now(timezone.utc)-state["last_run_at"]).total_seconds() < minimum_gap:
+                        local.update(status="blocked", skipped_reasons=["source_cooldown"])
+                        continue
                     if source.kind == "hunter":
                         from app.hunter_proxy_pool import HunterProxyPoolService
-                        fetched = await HunterProxyPoolService(self.repo).fetch_enabled_queries(probe_inline=False)
+                        fetched = await HunterProxyPoolService(self.repo).fetch_enabled_queries(
+                            probe_inline=False, source_refresh=True, run_id=run_id, token=token)
+                        for key in ("reserved_points", "confirmed_points", "unknown_charge_requests", "skipped_reasons", "protocols", "failure_reasons"):
+                            local[key] = fetched.get(key, [] if key == "skipped_reasons" else {} if key in {"protocols", "failure_reasons"} else 0)
                         local.update({k: fetched.get(k, 0) for k in counters() if k != "errors"})
                         local["raw"] = local["fetched"] = fetched.get("records", 0)
                         local["unique"] = fetched.get("nodes", 0)
@@ -238,6 +252,16 @@ class ProxySourceService:
                         local["tls_ok"] += result.tls_ok
                         local["global_ok"] += result.global_ok
                         local["cn_ok"] += result.global_ok and result.region == "cn"
+                        protocol = local.setdefault("protocols", {}).setdefault(result.candidate.scheme,
+                            {"tested": 0, "handshake": 0, "tls": 0, "verified": 0, "icp_verified": 0, "icp_latency_total_ms": 0})
+                        for name, value in (("tested", 1), ("handshake", result.stage1_ok),
+                                            ("tls", result.tls_ok), ("verified", result.global_ok),
+                                            ("icp_verified", bool(result.capabilities.get("icp_ok"))),
+                                            ("icp_latency_total_ms", result.icp_latency_ms or 0)):
+                            protocol[name] += value
+                        if result.error:
+                            reasons = local.setdefault("failure_reasons", {})
+                            reasons[result.error] = reasons.get(result.error, 0) + 1
                         if not result.global_ok:
                             membership[result.candidate.endpoint_key]["rejected"] = True
                             local["rejected"] += 1
@@ -280,6 +304,13 @@ class ProxySourceService:
                     local["error"] = error
                 local["p50_ms"] = int(statistics.median(latencies)) if latencies else None
                 local["survival_rate"] = local["global_ok"] / local["stage1_done"] if local["stage1_done"] else 0
+                # Bound failures by the configured interval and at most one day;
+                # Retry-After may deliberately impose a longer upstream cooldown.
+                previous = states[source_id].get("stats") or {}
+                local["failure_streak"] = min(8, previous.get("failure_streak", 0) + 1) if error else 0
+                if error:
+                    retry = max(retry, min(86400, states[source_id]["refresh_seconds"] * 2 ** local["failure_streak"]))
+                local["retry_seconds"] = retry
                 for key in counters():
                     if key not in {"unique", "added", "duplicate", "cooldown_skipped", "rejected"}:
                         stats[key] = sum(v.get(key, 0) for v in per_source.values())
@@ -287,6 +318,9 @@ class ProxySourceService:
                                                      error=error, retry_seconds=retry)
                 await snapshot("source_done")
             statuses = {v["status"] for v in per_source.values()}
+            stats["retired"] = await self.repo.delete_dead_proxy_pool_nodes(0)
+            for name in ("reserved_points", "confirmed_points", "unknown_charge_requests"):
+                stats[name] = sum(v.get(name, 0) for v in per_source.values())
             status = "failed" if statuses == {"failed"} else "partial" if statuses & {"failed", "partial"} else "succeeded"
             await self.repo.save_proxy_source_run(run_id, token, phase="done", stats=stats,
                                                    per_source=per_source, status=status)
@@ -318,7 +352,8 @@ class ProxySourceService:
             except TianyanchaCapabilityError as exc:
                 await self.repo.set_manual_proxy_tyc_result(
                     row["id"], exc.available, row["updated_at"], error=str(exc))
-                return
+                # Capability failure must not starve independent source refresh.
+                continue
             await self.repo.set_manual_proxy_tyc_result(row["id"], ok, row["updated_at"])
         settings = await self.repo.get_proxy_pool_settings()
         due = [r["id"] for r in await self.repo.list_proxy_sources()

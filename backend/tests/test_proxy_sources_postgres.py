@@ -199,7 +199,7 @@ async def test_hunter_budget_and_slots_shared_across_callers_and_persisted(pg_re
 async def test_precision_query_partitions_and_standby_source_seeds(pg_repo):
     rows = await pg_repo.list_hunter_proxy_queries()
     enabled = [r for r in rows if r["enabled"]]
-    assert len(enabled) == 8
+    assert len(enabled) == 10
     assert all("精准" in r["label"] for r in enabled)
     assert all("start_time" not in r["syntax"] and "end_time" not in r["syntax"] for r in enabled)
     assert all("ip.port!=" in r["syntax"] for r in enabled if "长尾" in r["label"])

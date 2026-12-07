@@ -123,6 +123,7 @@ class ProbeResult:
     global_ok: bool = False
     region: str = "unknown"
     latency_ms: int | None = None
+    icp_latency_ms: int | None = None
     error: str = ""
     capabilities: dict[str, bool] = field(default_factory=lambda: {
         "global_ok": False, "icp_ok": False, "tyc_ok": False})
@@ -185,13 +186,14 @@ async def protocol_handshake(candidate: Candidate) -> None:
 async def verified_https(candidate: Candidate) -> ProbeResult:
     result = ProbeResult(candidate, stage1_ok=True)
     started = asyncio.get_running_loop().time()
+    target = 0
     try:
         async with httpx.AsyncClient(
             transport=proxy_http_transport(candidate.url), timeout=S2_TIMEOUT,
             trust_env=False, follow_redirects=False,
         ) as client:
             texts = []
-            for url in GENERIC_TARGETS:
+            for target, url in enumerate(GENERIC_TARGETS, 1):
                 async with asyncio.timeout(S2_TIMEOUT):
                     async with client.stream("GET", url) as response:
                         # A response from an HTTPS target proves the TLS session
@@ -217,9 +219,12 @@ async def verified_https(candidate: Candidate) -> ProbeResult:
             if result.latency_ms > settings.proxy_max_latency_ms:
                 result.global_ok = result.capabilities["global_ok"] = False
                 result.error = "代理延迟超过主池准入上限"
-    except Exception:
+    except Exception as exc:
         # Never persist upstream URLs, credentials or reflected response bodies.
-        result.error = "可信 TLS 或双目标 HTTPS 验真失败"
+        reason = ("timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else
+                  "connect_or_tls" if isinstance(exc, (httpx.ConnectError, OSError)) else
+                  "http_or_content" if isinstance(exc, (ValueError, UnicodeError)) else "transport")
+        result.error = f"https_target_{target}:{reason}:{type(exc).__name__}"
     return result
 
 
@@ -249,8 +254,9 @@ async def probe_candidates(
                 async with per_ip[candidate.host]:
                     async with asyncio.timeout(S1_TIMEOUT):
                         await handshake(candidate)
-            except Exception:
-                await emit(ProbeResult(candidate, error="协议握手失败或超过 2 秒"))
+            except Exception as exc:
+                reason = "timeout" if isinstance(exc, TimeoutError) else "protocol_or_connect"
+                await emit(ProbeResult(candidate, error=f"handshake:{reason}:{type(exc).__name__}"))
             else:
                 await queue2.put(candidate)
 

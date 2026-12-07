@@ -361,9 +361,25 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 ### 精选来源与两级检测（迁移 049）
 
+Item73 配置来源补池（迁移 055）：先按原流程以 `Dockerfile.local` 重建 api / worker，应用迁移；保留数据库、Key、冷却和所有既有启停。迁移仅替换语法与标签都匹配旧默认 HTTP 常用口的记录，三个分片端口分别为 3128/8080/8081、8000/8888/80、443，全部至多 5 个 OR；继承分页和开关，自定义和已有分片不改。已知上游 40201 证据只确认 OR 上限，不能将本地校验当成新语句已线上验证。
+
+没有 inventory 文件时，可显式启动 `docker compose -p asset-workbench exec -d api python -m app.proxy_sources_admin`，它复用既有 UDS 的 0700 目录 / 0600 socket / Host / Origin 门禁。已有管理 socket 正常运行则复用，不重复启动或删除活跃 socket。持久部署应由同一服务管理器监管该进程。然后一行执行：
+
+```sh
+docker compose -p asset-workbench exec -T api python -m app.proxy_sources_cli
+```
+
+CLI 不接收来源 URL、节点、Key 或启停覆盖；只触发已配置且启用来源，免费先行，等待最多 600 秒并输出最终 run 摘要。可用 `--timeout 1200` 或 `--socket /absolute/path/admin.sock`。超时只报告 run_id，不取消任务也不重复提交。`added` 新增、`duplicate` 复用、`rejected` 候选淘汰、`retired` 本次结束时清理 dead 行、`cooldown_skipped` 墓碑跳过；每源 `protocols` 给 HTTP/SOCKS 各阶段与 `icp_verified`、`icp_latency_total_ms`（成功均值为总和除成功数），`failure_reasons` 仅安全类别，不含上游正文和凭证。`reserved_points` 是本次累计预留，`confirmed_points` 是明确实际消费，`unknown_charge_requests>0` 时实际总消费未知，不能写成零。
+
+正常免费刷新建议 1800 秒：通过既有 `PATCH /api/v1/proxy-sources/maximilianfeix` 只提交 `{"refresh_seconds":1800}`，保留原关闭状态；仅明确要求启用时另提交 `{"enabled":true}`。间隔支持 300–604800 秒，改动立即重算 next_due_at，保留失败退避；显式刷新也受至少 300 秒及已有 Retry-After / 失败退避限制。失败按间隔倍增至一天，上游更长 Retry-After 优先。304 复用正文不会反复探测健康节点，墓碑仍按 15 分钟 / 1 / 6 / 24 小时恢复，独立成功节点复检为 30 分钟。不要通过清缓存 / 墓碑、重复手动触发或增加出口绕过冷却。
+
+自动 Hunter 必须显式配置 `HUNTER_SOURCE_DAILY_MAX_POINTS`（默认 0，建议初期 20，上限 100），API / worker 配置一致，并逐项确认 hunter 来源、所需查询启用及单页大小。共享账本仍受 `HUNTER_DAILY_MAX_POINTS` 和余额约束；此上限比较当天全部保守占用，不是额外 20 点，历史占用已超过 20 时当天自动采集会停止。不要重置预算，也不要迁移时开启所有付费查询。
+
+首次上线小样：先运行免费源并读结果，再读已有 Hunter 余额与当前 UTC 日共享账本（不打印 Key），确认没有未知在途、余额明确且允许的最坏预留不超过剩余小样额度。只选 `HTTP CONNECT 精准 常用口 1/3`，确认 page_size=10、pages=1，单次通过正式服务执行；实际 / 未知消费按保守上限计，总上限 20 权益，效果差即停，不循环扩页。若当天既有占用已超过自动低预算，保持自动关闭，由协调者用正式 `fetch_query(query, daily_limit=当日现有spent+本次最多10点, background_probe=False)` 执行一次已授权人工小样（仍受共享总日限、余额、发送槽）；不临时改线上代码。未知余额 / 在途或预算不足则停止收费请求。只有上游余额差或明确消费字段是实际收费证据；记录 raw→候选→握手→TLS→通用→ICP 成功与 ICP 延迟。HTTP 失败或 ICP=0 就停止，不能把本地夹具产出当线上新增，不触发完整企业任务。
+
 `GET /api/v1/proxy-sources` 查看高产公开聚合与 Hunter 两个固定渠道的配置、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。超时 ProxyScrape 与低效备用渠道已移除，历史任务保留。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
 
-`POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时跳过解析；独立到期复检仍会进行。
+`POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时复用缓存正文中的候选，按健康 / 冷却状态去重和重新验证；独立到期复检仍会进行。
 
 测通公开节点自动准入，无须人工二次批准。可用 `GET /api/v1/proxy-pool?capability=global_ok&protocol=socks4&region=overseas&limit=50&offset=0` 按服务器分页检查；`PATCH /api/v1/proxy-pool/{id}` 仅用于操作人额外变更准入。`sources[]` 包含全部来源，`counts` 是兼容的全池统计，`filtered_counts` 是当前筛选口径。SOCKS4 不支持 ICP / YMICP，不应添加到手动 ICP 引导区；准入 API 也不会增加业务能力。
 

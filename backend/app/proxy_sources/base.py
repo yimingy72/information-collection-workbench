@@ -101,9 +101,11 @@ class ListSource(BaseProxySource):
     async def _read(self, client: httpx.AsyncClient, url: str,
                     cached: dict[str, str]) -> tuple[str | None, dict[str, str]]:
         headers = {}
-        if cached.get("etag"):
+        # Old cache rows contain only validators. Fetch their body once before
+        # sending conditionals; a 304 alone cannot revive expired tombstones.
+        if "body" in cached and cached.get("etag"):
             headers["If-None-Match"] = cached["etag"]
-        if cached.get("last_modified"):
+        if "body" in cached and cached.get("last_modified"):
             headers["If-Modified-Since"] = cached["last_modified"]
         # URLs come exclusively from the server catalog. Never follow redirects
         # to a new (possibly internal) host and never expose a custom URL API.
@@ -121,7 +123,8 @@ class ListSource(BaseProxySource):
                     raise ValueError("来源响应超过 4 MiB 限制")
             digest = hashlib.sha256(body).hexdigest()
             cache = {"etag": response.headers.get("etag", ""),
-                     "last_modified": response.headers.get("last-modified", ""), "sha256": digest}
+                     "last_modified": response.headers.get("last-modified", ""), "sha256": digest,
+                     "body": body.decode("utf-8-sig")}
             return (None if digest == cached.get("sha256") else body.decode("utf-8-sig")), cache
 
     async def fetch(self, client: httpx.AsyncClient, state: dict[str, Any]) -> SourceBatch:
@@ -142,8 +145,11 @@ class ListSource(BaseProxySource):
                     content, cache = await self._read(client, url, previous.get(url, {}))
                 batch.cache[url] = cache
                 if content is None:
-                    continue
-                unchanged = False
+                    content = cache.get("body")
+                    if content is None:
+                        raise ValueError("来源返回 304 但没有可复用候选缓存")
+                else:
+                    unchanged = False
                 values: list[tuple[str, str]] = []
                 if self.json_format:
                     data = json.loads(content)
