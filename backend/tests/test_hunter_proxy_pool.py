@@ -170,7 +170,7 @@ class FakeRepo:
     async def hunter_budget_checkpoint(self, scope):
         return (0, 0)
 
-    async def settle_hunter_budget(self, scope, points):
+    async def settle_hunter_budget(self, scope, points, **kwargs):
         pass
 
     async def hunter_budget_remaining(self, scope):

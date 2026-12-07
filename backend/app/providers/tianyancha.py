@@ -18,7 +18,7 @@ from app.settings import settings
 
 logger = logging.getLogger(__name__)
 
-SEARCH_URL = "/cloud-tempest/web/searchCompanyV4"
+SEARCH_URL = "/cloud-tempest/web/searchCompanyV3"
 INVEST_URL = "/cloud-company-background/company/investListV2"
 PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
 
@@ -80,6 +80,12 @@ class TianyanchaLoginRequired(ProviderError):
     def __init__(self, message: str, *, error_code: str = "") -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+class TianyanchaRequestError(ProviderError):
+    """An invalid method/endpoint is a request defect, not a failed connection."""
+
+    retryable = False
 
 
 class TianyanchaInvestQuotaLimited(ProviderError):
@@ -731,6 +737,10 @@ class AnonymousTianyancha:
                 else:
                     route = self.current_proxy if explicit_route is None else explicit_route
                     response = await self._physical_request(self._client_for(route), method, path, **kwargs)
+                if response.status_code == 405:
+                    detail = f"天眼查请求方法或端点错误（HTTP 405，{method} {path}），本次请求已停止"
+                    logger.warning("%s", detail)
+                    raise TianyanchaRequestError(detail)
                 if response.status_code == 419 or "bannedLocation" in response.text[:2048]:
                     raise EgressBanned(
                         f"天眼查出口被地域封禁（HTTP 419）：{_response_detail(response)}",
@@ -767,7 +777,7 @@ class AnonymousTianyancha:
                     # _request_investment chooses the next exit.
                     record_investment_quota_strike(route)
                 raise
-            except (TianyanchaLoginRequired, TianyanchaInvestQuotaExhausted):
+            except (TianyanchaLoginRequired, TianyanchaInvestQuotaExhausted, TianyanchaRequestError):
                 # state=mustlogin is a real login wall; retrying or rotating
                 # cannot help.
                 raise

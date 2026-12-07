@@ -17,6 +17,9 @@ from urllib.parse import quote
 
 import httpx
 
+from app.proxy_pool import redact_proxy_error
+from app.icp_budget import retry_after_seconds
+
 HUNTER_SEARCH_URL = "https://hunter.qianxin.com/openApi/search"
 HUNTER_USER_INFO_URL = "https://hunter.qianxin.com/openApi/userInfo"
 HUNTER_DEFAULT_PAGE_SIZE = 10
@@ -38,6 +41,13 @@ logging.getLogger("httpx").addFilter(_HunterLogFilter())
 
 class HunterError(RuntimeError):
     """Readable Hunter failure that can be shown in the UI."""
+
+    def __init__(self, message: str, *, code: int | None = None,
+                 consumed_points: int | None = None, retry_after: float = 0) -> None:
+        super().__init__(message)
+        self.code = code
+        self.consumed_points = consumed_points
+        self.retry_after = retry_after
 
 
 class HunterQuotaError(HunterError):
@@ -72,7 +82,10 @@ def encode_hunter_query(syntax: str) -> str:
     """Return the URL-safe base64 value, URL encoded exactly once."""
     value = str(syntax or "").strip()
     if not value:
-        raise ValueError("Hunter 查询语法不能为空")
+        raise HunterError("Hunter 查询语法不能为空")
+    # Hunter 40201: at most five OR operators, excluding quoted banner text.
+    if re.sub(r'"(?:\\.|[^"\\])*"', '""', value).count("||") > 5:
+        raise HunterError("Hunter 查询语法最多支持 5 个或连接符（||），请拆分为互斥查询")
     encoded = base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii")
     return quote(encoded, safe="")
 
@@ -88,25 +101,47 @@ def mask_hunter_key(key: str) -> str:
     return f"****{key[-4:]}" if len(key) > 4 else "****"
 
 
-def _check_code(payload: dict[str, Any]) -> None:
+def _check_code(payload: dict[str, Any], *, api_key: str = "", retry_after: str = "60") -> None:
     try:
         code = int(payload.get("code"))
     except (TypeError, ValueError):
         return
     if code == 200:
         return
+    message = str(payload.get("message") or "")
+    if api_key:
+        for secret in {api_key, quote(api_key, safe="")}:
+            message = message.replace(secret, "****")
+    message = redact_proxy_error(ValueError(message)) if message else ""
+    detail = f"：{message}" if message else ""
+    # The reported 40201 response is explicitly unbilled. For other failures,
+    # absence of a consumption field means unknown, never confirmed spending.
+    consumed = hunter_consumed_points(payload)
+    billing = {"code": code, "consumed_points": 0 if code == 40201 and consumed is None else consumed}
     if code == 40204:
         raise HunterQuotaError(
             "Hunter 权益积分不足（40204）：当前搜索被上游按权益积分计费；"
-            "每日免费余额不代表此请求可用，未执行免费回退，请核对账号 API 权益"
+            "每日免费余额不代表此请求可用，未执行免费回退，请核对账号 API 权益" + detail, **billing
         )
     if code in {401, 403}:
         raise HunterError(
-            f"Hunter 鉴权失败（{code}）：请检查 API Key，且请求必须走国内出口代理"
+            f"Hunter 鉴权失败（{code}）：请检查 API Key，且请求必须走国内出口代理" + detail, **billing
         )
     if code == 429:
-        raise HunterError("Hunter 接口限流（429）；请保持 8 秒以上请求间隔")
-    raise HunterError(f"Hunter 查询失败（{code}）")
+        raise HunterError("Hunter 接口限流（429）；请保持 8 秒以上请求间隔" + detail,
+                          retry_after=max(60, retry_after_seconds(retry_after),
+                                          retry_after_seconds(payload.get("retry_after") or "60")), **billing)
+    raise HunterError(f"Hunter 查询失败（{code}）{detail}", **billing)
+
+
+def hunter_consumed_points(payload: dict[str, Any]) -> int | None:
+    """Read an explicit charge; requested page size is not billing evidence."""
+    data = payload.get("data")
+    value = (data if isinstance(data, dict) else payload).get("consume_quota")
+    if type(value) is int and value >= 0:
+        return value
+    match = re.fullmatch(r"消耗(?:权益|免费)?积分[：:]\s*(\d+)", str(value or "").strip())
+    return int(match[1]) if match else None
 
 
 async def hunter_search(
@@ -134,7 +169,8 @@ async def hunter_search(
     if response.status_code == 403:
         raise HunterError("Hunter 拒绝访问（HTTP 403）：请检查出口 IP 是否在国内")
     if response.status_code == 429:
-        raise HunterError("Hunter 接口限流（HTTP 429），请稍后再试")
+        raise HunterError("Hunter 接口限流（HTTP 429），请稍后再试", code=429,
+                          retry_after=retry_after_seconds(response.headers.get("Retry-After", "60")))
     if response.status_code >= 400:
         raise HunterError(f"Hunter 接口返回 HTTP {response.status_code}")
     try:
@@ -143,7 +179,7 @@ async def hunter_search(
         raise HunterError("Hunter 返回格式异常") from exc
     if not isinstance(payload, dict):
         raise HunterError("Hunter 返回格式异常")
-    _check_code(payload)
+    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"))
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     records = data.get("arr") if isinstance(data, dict) else None
     if not isinstance(records, list):
@@ -152,7 +188,8 @@ async def hunter_search(
         total = int(data.get("total") or payload.get("total") or 0)
     except (TypeError, ValueError):
         total = 0
-    return {"total": total, "arr": records, "raw": payload}
+    return {"total": total, "arr": records, "raw": payload,
+            "consumed_points": hunter_consumed_points(payload)}
 
 
 async def hunter_balance(client: httpx.AsyncClient, api_key: str = "", *, key: str | None = None) -> dict[str, Any]:
@@ -164,6 +201,9 @@ async def hunter_balance(client: httpx.AsyncClient, api_key: str = "", *, key: s
     )
     if response.status_code == 403:
         raise HunterError("Hunter 拒绝访问（HTTP 403）：请检查出口 IP 是否在国内")
+    if response.status_code == 429:
+        raise HunterError("Hunter 接口限流（HTTP 429），请稍后再试", code=429,
+                          retry_after=retry_after_seconds(response.headers.get("Retry-After", "60")))
     if response.status_code >= 400:
         raise HunterError(f"Hunter 接口返回 HTTP {response.status_code}")
     try:
@@ -172,7 +212,7 @@ async def hunter_balance(client: httpx.AsyncClient, api_key: str = "", *, key: s
         raise HunterError("Hunter 返回格式异常") from exc
     if not isinstance(payload, dict):
         raise HunterError("Hunter 返回格式异常")
-    _check_code(payload)
+    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"))
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
 
     def points(name: str) -> int | None:

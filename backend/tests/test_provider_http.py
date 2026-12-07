@@ -45,7 +45,8 @@ async def test_search_parses_exact_candidate_and_full_pagination():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        if request.url.path.endswith("searchCompanyV4"):
+        if request.url.path.endswith("searchCompanyV3"):
+            assert request.method == "POST"
             return httpx.Response(200, json={"data": {"companyList": [
                 {"id": "2", "name": "其他公司"},
                 {"id": "1", "name": "<em>目标公司</em>"},
@@ -68,7 +69,7 @@ async def test_search_parses_exact_candidate_and_full_pagination():
     assert len(candidates) == 2
     assert len(rows) == 101
     assert [request.url.path for request in seen] == [
-        "/cloud-tempest/web/searchCompanyV4",
+        "/cloud-tempest/web/searchCompanyV3",
         "/cloud-company-background/company/investListV2",
         "/cloud-company-background/company/investListV2",
     ]

@@ -149,6 +149,9 @@ class CollectorContext:
         self.http_status = response.status_code
         if response.status_code == 429:
             wait = retry_seconds(response)
+            if self.spec.id == "hunter" and self.repo is not None:
+                from app.hunter import hunter_key_scope
+                await self.repo.cooldown_hunter(hunter_key_scope(self.credentials.get("api_key", "")), wait)
             if self.repo is not None and hasattr(self.repo, "cool_subdomain_source"):
                 await self.repo.cool_subdomain_source(self.spec.id, wait)
             raise SourceFailure("RATE_LIMITED", "来源限流，已执行共享冷却", retry_after=wait, http_status=429)
