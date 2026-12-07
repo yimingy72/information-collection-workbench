@@ -16,6 +16,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 
 from app.collector import RunSpec, collect_run
@@ -98,6 +99,8 @@ from app.icp_budget import IcpProxyCooling, IcpSharedRateLimited, SharedIcpLimit
 from app.settings import settings
 from app.subdomains import normalize_domains, registrable_domain
 from app import routes_proxy_sources
+from app.routes_subdomain_sources import router as subdomain_sources_router, error_response, safe_validation_error
+from app.subdomain_engine.base import SourceFailure
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +149,7 @@ def _manual_proxy_view(row: dict) -> ManualProxyView:
         id=row["id"],
         scheme=str(row.get("scheme") or "http"),
         host=str(row.get("host") or ""),
+        region_hint=str(row.get("region_hint") or "unknown"),
         port=int(row.get("port") or 0),
         username=str(row.get("username") or ""),
         has_password=bool(str(row.get("password") or "")),
@@ -254,7 +258,7 @@ def _hunter_query_view(row: dict) -> HunterQueryView:
 def _proxy_pool_settings_view(data: dict) -> ProxyPoolSettingsView:
     key = str(data.get("hunter_key") or "")
     return ProxyPoolSettingsView(
-        hunter_key_masked=mask_hunter_key(key),
+        hunter_key_masked="",
         has_hunter_key=bool(key.strip()),
         fetch_interval_seconds=int(data.get("fetch_interval_seconds") or 86400),
         probe_interval_seconds=int(data.get("probe_interval_seconds") or 21600),
@@ -386,6 +390,8 @@ def subdomain_run_summary(row: asyncpg.Record) -> SubdomainRunSummary:
         created_at=row["created_at"],
         started_at=row["started_at"],
         finished_at=row["finished_at"],
+        selected_sources=list(row.get("selected_sources") or []),
+        skipped_sources=list(row.get("skipped_sources") or []),
     )
 
 
@@ -399,6 +405,7 @@ def subdomain_result_item(row: asyncpg.Record) -> SubdomainResultItem:
         wildcard=row["wildcard"], http_url=row["http_url"],
         http_status=row["http_status"], title=row["title"],
         sources=list(row["sources"] or []), discovered_at=row["discovered_at"],
+        cdn=row.get("cdn"), wildcard_reason=row.get("wildcard_reason"),
     )
 
 
@@ -459,6 +466,13 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="信息收集工作台 API", version="0.1.0", lifespan=lifespan)
 app.include_router(overview_router)
 app.include_router(routes_proxy_sources.router)
+app.include_router(subdomain_sources_router)
+app.add_exception_handler(RequestValidationError, safe_validation_error)
+
+
+@app.exception_handler(SourceFailure)
+async def source_failure_handler(request, exc):
+    return error_response(exc)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -823,7 +837,12 @@ async def stream_collection_results(
 @app.post("/api/v1/subdomain-runs", response_model=SubdomainRunSummary, status_code=201)
 async def create_subdomain_run(request: SubdomainRunRequest) -> SubdomainRunSummary:
     store = current_repo()
-    _require_query_proxies(await store.get_runtime_config())
+    config = await store.get_runtime_config()
+    _require_query_proxies(config)
+    if hasattr(store, "get_subdomain_source_settings"):
+        from app.subdomain_engine.transport import proxy_routes
+        if not proxy_routes(config, "pool"):
+            raise SourceFailure("PROXY_UNAVAILABLE", "请先配置并检测成功至少一个自建代理")
     values = list(request.domains)
     if not values and request.source_run_ids:
         # API callers may submit only an ICP run id. Ignore malformed legacy
@@ -836,7 +855,12 @@ async def create_subdomain_run(request: SubdomainRunRequest) -> SubdomainRunSumm
             if domain not in values:
                 values.append(domain)
     try:
-        domains = normalize_domains(values)
+        # Preserve explicit child-domain scope instead of silently broadening
+        # it to the registrable parent; keep normalize_domains export intact.
+        from app.subdomains import normalize_domain
+        domains = list(dict.fromkeys(normalize_domain(v) for v in values))
+        if not domains:
+            raise ValueError("请至少输入一个有效域名")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if len(domains) > 200:
@@ -863,6 +887,11 @@ async def create_subdomain_run(request: SubdomainRunRequest) -> SubdomainRunSumm
     row = await store.create_subdomain_run(
         domains, request.source_run_ids, request.options.model_dump(), title=title
     )
+    if hasattr(store, "get_subdomain_source_settings"):
+        from app.subdomain_sources import SubdomainSourceService
+        selected, skipped = await SubdomainSourceService(store).select(request.options.model_dump())
+        await store.set_subdomain_source_selection(row["id"], selected, skipped)
+        row = {**dict(row), "selected_sources": selected, "skipped_sources": skipped}
     return subdomain_run_summary(row)
 
 
@@ -906,12 +935,18 @@ async def get_subdomain_results(
     after_id: int | None = Query(None, ge=0),
     keyword: str = Query("", max_length=253),
     view: str = Query("all", pattern="^(all|web|wildcard)$"),
+    source: str = "",
+    http_alive: str = Query("all", pattern="^(all|alive|dead)$"),
 ) -> SubdomainResultsResponse:
     if await current_repo().get_subdomain_run(run_id) is None:
         raise HTTPException(404, "子域名查询记录不存在")
+    filters = {}
+    if source:
+        filters["source"] = source
+    if isinstance(http_alive, str) and http_alive != "all":
+        filters["http_alive"] = http_alive
     rows, total, counts = await current_repo().subdomain_results(
-        run_id, limit, offset, after_id, keyword, view
-    )
+        run_id, limit, offset, after_id, keyword, view, **filters)
     return SubdomainResultsResponse(
         run_id=run_id,
         items=[subdomain_result_item(row) for row in rows],
@@ -1019,6 +1054,9 @@ async def create_manual_proxy(request: ManualProxyRequest) -> ManualProxyView:
         row = await current_repo().create_manual_proxy(**values, enabled=request.enabled)
     except asyncpg.UniqueViolationError as exc:
         raise HTTPException(409, "相同代理已经存在") from exc
+    if request.region_hint is not None:
+        await current_repo().set_manual_proxy_region(row["id"], request.region_hint)
+        row = {**dict(row), "region_hint": request.region_hint}
     return _manual_proxy_view(dict(row))
 
 
@@ -1043,6 +1081,9 @@ async def update_manual_proxy(proxy_id: UUID, request: ManualProxyRequest) -> Ma
         raise HTTPException(409, "相同代理已经存在") from exc
     if updated is None:
         raise HTTPException(404, "代理不存在")
+    if request.region_hint is not None:
+        await current_repo().set_manual_proxy_region(proxy_id, request.region_hint)
+        updated = {**dict(updated), "region_hint": request.region_hint}
     return _manual_proxy_view(dict(updated))
 
 
@@ -1396,7 +1437,7 @@ async def get_hunter_balance() -> HunterBalanceView:
         raise HTTPException(502, str(exc)) from exc
     return HunterBalanceView(
         **data,
-        masked_key=mask_hunter_key(str(settings.get("hunter_key") or "")),
+        masked_key="",
     )
 
 

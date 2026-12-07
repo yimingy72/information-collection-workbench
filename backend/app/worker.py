@@ -272,10 +272,11 @@ async def _handle_subdomain_run(repo: Repository, run: asyncpg.Record, leases: L
             lease_id=lease_id,
         )
         discovered = await repo.subdomain_result_count(run_id)
-        # A non-empty result set does not prove source/DNS coverage. Typed
-        # informational notes may declare complete=True; legacy warnings are
-        # conservatively incomplete regardless of wording or language.
-        status = "partial" if incomplete_warnings(warnings) else "succeeded"
+        # Typed engine coverage and persisted source status both gate completion.
+        incomplete = bool(warnings.incomplete) if hasattr(warnings, "incomplete") else bool(incomplete_warnings(warnings))
+        if hasattr(repo, "subdomain_run_incomplete"):
+            incomplete = incomplete or await repo.subdomain_run_incomplete(run_id)
+        status = "partial" if incomplete else "succeeded"
         await repo.finish_subdomain_run(
             run_id, status, warnings, None,
             lease_id=lease_id,

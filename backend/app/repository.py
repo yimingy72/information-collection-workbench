@@ -1056,20 +1056,22 @@ class Repository(ScanTelemetryRepository):
             """
             INSERT INTO subdomain_results
               (run_id, root_domain, hostname, ips, canonical_name, wildcard,
-               http_url, http_status, title, sources)
+               http_url, http_status, title, sources, cdn, wildcard_reason)
             SELECT run_id, root_domain, hostname, ips::jsonb, canonical_name, wildcard,
-                   http_url, http_status, title, sources::jsonb
+                   http_url, http_status, title, sources::jsonb, cdn::jsonb, wildcard_reason
               FROM UNNEST(
                     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
-                    $6::bool[], $7::text[], $8::int[], $9::text[], $10::text[]
+                    $6::bool[], $7::text[], $8::int[], $9::text[], $10::text[], $11::text[], $12::text[]
               ) AS t(run_id, root_domain, hostname, ips, canonical_name, wildcard,
-                     http_url, http_status, title, sources)
+                     http_url, http_status, title, sources, cdn, wildcard_reason)
             ON CONFLICT(run_id, root_domain, hostname) DO UPDATE
                SET stream_seq=nextval('subdomain_results_stream_seq_seq'),
                    ips=EXCLUDED.ips,
                    canonical_name=CASE WHEN EXCLUDED.canonical_name <> ''
                                        THEN EXCLUDED.canonical_name ELSE subdomain_results.canonical_name END,
                    wildcard=EXCLUDED.wildcard,
+                   cdn=COALESCE(EXCLUDED.cdn, subdomain_results.cdn),
+                   wildcard_reason=EXCLUDED.wildcard_reason,
                    http_url=CASE WHEN EXCLUDED.http_url <> ''
                                  THEN EXCLUDED.http_url ELSE subdomain_results.http_url END,
                    http_status=COALESCE(EXCLUDED.http_status, subdomain_results.http_status),
@@ -1091,26 +1093,30 @@ class Repository(ScanTelemetryRepository):
             [item["http_status"] for item in rows],
             [item["title"] for item in rows],
             [json.dumps(item["sources"]) for item in rows],
+            [json.dumps(item.get("cdn")) for item in rows],
+            [item.get("wildcard_reason") for item in rows],
         )
         return sum(1 for row in records if row.get("inserted"))
 
     async def add_subdomain_result(
         self, run_id: UUID, *, root_domain: str, hostname: str, ips: list[str],
         canonical_name: str, wildcard: bool, http_url: str, http_status: int | None,
-        title: str, sources: list[str],
+        title: str, sources: list[str], cdn: dict | None = None, wildcard_reason: str | None = None,
     ) -> bool:
         row = await self.pool.fetchrow(
             """
             INSERT INTO subdomain_results
               (run_id, root_domain, hostname, ips, canonical_name, wildcard,
-               http_url, http_status, title, sources)
-            VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10::jsonb)
+               http_url, http_status, title, sources, cdn, wildcard_reason)
+            VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12)
             ON CONFLICT(run_id, root_domain, hostname) DO UPDATE
                SET stream_seq=nextval('subdomain_results_stream_seq_seq'),
                    ips=EXCLUDED.ips,
                    canonical_name=CASE WHEN EXCLUDED.canonical_name <> ''
                                        THEN EXCLUDED.canonical_name ELSE subdomain_results.canonical_name END,
                    wildcard=EXCLUDED.wildcard,
+                   cdn=COALESCE(EXCLUDED.cdn, subdomain_results.cdn),
+                   wildcard_reason=EXCLUDED.wildcard_reason,
                    http_url=CASE WHEN EXCLUDED.http_url <> ''
                                  THEN EXCLUDED.http_url ELSE subdomain_results.http_url END,
                    http_status=COALESCE(EXCLUDED.http_status, subdomain_results.http_status),
@@ -1123,7 +1129,7 @@ class Repository(ScanTelemetryRepository):
             RETURNING (xmax = 0) AS inserted
             """,
             run_id, root_domain, hostname, json.dumps(ips), canonical_name, wildcard,
-            http_url, http_status, title, json.dumps(sources),
+            http_url, http_status, title, json.dumps(sources), json.dumps(cdn), wildcard_reason,
         )
         return bool(row and row.get("inserted"))
 
@@ -1142,6 +1148,8 @@ class Repository(ScanTelemetryRepository):
         limit: int,
         keyword: str = "",
         view: str = "all",
+        source: str = "",
+        http_alive: str = "all",
     ) -> list[asyncpg.Record]:
         return await self.pool.fetch(
             """
@@ -1155,9 +1163,11 @@ class Repository(ScanTelemetryRepository):
                AND ($5 = 'all'
                     OR ($5 = 'web' AND http_status IS NOT NULL)
                     OR ($5 = 'wildcard' AND wildcard))
+             AND ($6 = '' OR sources ? $6)
+               AND ($7 = 'all' OR ($7 = 'alive' AND http_status IS NOT NULL) OR ($7 = 'dead' AND http_status IS NULL))
              ORDER BY id LIMIT $3
             """,
-            run_id, after_id, limit, keyword, view,
+            run_id, after_id, limit, keyword, view, source, http_alive,
         )
 
     async def subdomain_events_after(
@@ -1180,6 +1190,8 @@ class Repository(ScanTelemetryRepository):
         after_id: int | None = None,
         keyword: str = "",
         view: str = "all",
+        source: str = "",
+        http_alive: str = "all",
     ) -> tuple[list[asyncpg.Record], int, dict[str, int]]:
         keyword = " ".join(str(keyword or "").split())
         view = str(view or "all").strip().lower()
@@ -1187,7 +1199,7 @@ class Repository(ScanTelemetryRepository):
             view = "all"
         if after_id is not None:
             rows = await self.subdomain_results_after(
-                run_id, after_id, limit, keyword, view
+                run_id, after_id, limit, keyword, view, source, http_alive
             )
         else:
             rows = await self.pool.fetch(
@@ -1202,9 +1214,11 @@ class Repository(ScanTelemetryRepository):
                    AND ($5 = 'all'
                         OR ($5 = 'web' AND http_status IS NOT NULL)
                         OR ($5 = 'wildcard' AND wildcard))
+                 AND ($6 = '' OR sources ? $6)
+                   AND ($7 = 'all' OR ($7 = 'alive' AND http_status IS NOT NULL) OR ($7 = 'dead' AND http_status IS NULL))
                  ORDER BY id DESC LIMIT $2 OFFSET $3
                 """,
-                run_id, limit, offset, keyword, view,
+                run_id, limit, offset, keyword, view, source, http_alive,
             )
         count_row = await self.pool.fetchrow(
             """
@@ -1220,11 +1234,13 @@ class Repository(ScanTelemetryRepository):
                        AND ($3 = 'all'
                             OR ($3 = 'web' AND http_status IS NOT NULL)
                             OR ($3 = 'wildcard' AND wildcard))
+                   AND ($4 = '' OR sources ? $4)
+                       AND ($5 = 'all' OR ($5 = 'alive' AND http_status IS NOT NULL) OR ($5 = 'dead' AND http_status IS NULL))
                    ) AS filtered_count
               FROM subdomain_results
              WHERE run_id=$1
             """,
-            run_id, keyword, view,
+            run_id, keyword, view, source, http_alive,
         )
         counts = {
             "all": int(count_row["all_count"] or 0) if count_row else 0,
@@ -1290,9 +1306,8 @@ class Repository(ScanTelemetryRepository):
             "SELECT * FROM proxy_pool_nodes WHERE status='active' "
             "ORDER BY last_ok_at DESC NULLS LAST, created_at, id"
         )
-        subdomain_api = await self.pool.fetchrow(
-            "SELECT * FROM subdomain_api_settings WHERE id=1"
-        )
+        from app.subdomain_sources import SubdomainSourceService
+        subdomain_api = await SubdomainSourceService(self).legacy_settings()
         return {
             "sessions": {row["provider"]: dict(row) for row in sessions},
             "manual_proxies": [dict(row) for row in manual_proxies],
@@ -1559,31 +1574,159 @@ class Repository(ScanTelemetryRepository):
         fofa_key: str | None,
         hunter_key: str | None,
     ) -> asyncpg.Record:
+        from app.subdomain_sources import SubdomainSourceService
+        return await SubdomainSourceService(self).legacy_update(
+            fofa_email=fofa_email, fofa_key=fofa_key, hunter_key=hunter_key)
+
+    async def get_hunter_api_key(self) -> str:
+        from app.subdomain_sources import SubdomainSourceService
+        _, _, values = await SubdomainSourceService(self).load("hunter")
+        return values.get("api_key", "")
+
+    async def get_subdomain_source_settings(self, source_id: str):
         return await self.pool.fetchrow(
-            """
-            UPDATE subdomain_api_settings
-               SET fofa_email=$1,
-                   fofa_key=COALESCE($2, fofa_key),
-                   hunter_key=COALESCE($3, hunter_key),
-                   updated_at=now()
-             WHERE id=1
-            RETURNING *
-            """,
-            fofa_email, fofa_key, hunter_key,
-        )
+            "SELECT * FROM subdomain_source_settings WHERE source_id=$1", source_id)
+
+    async def set_manual_proxy_region(self, proxy_id, region_hint):
+        if region_hint not in {"cn", "overseas", "unknown"}:
+            raise ValueError("代理区域标记无效")
+        await self.pool.execute(
+            "UPDATE manual_proxy_nodes SET region_hint=$2,updated_at=now() WHERE id=$1", proxy_id, region_hint)
+
+    async def migrate_legacy_subdomain_credentials(self, source_id: str):
+        from app.subdomain_engine.catalog import get_spec
+        from app.subdomain_sources import default_settings, encrypt_credentials
+        if source_id not in {"hunter", "fofa"}:
+            return None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                # Lock the legacy singleton before checking the destination,
+                # so API and worker cannot migrate/write competing truths.
+                legacy = await conn.fetchrow("SELECT * FROM subdomain_api_settings WHERE id=1 FOR UPDATE")
+                saved = await conn.fetchrow("SELECT * FROM subdomain_source_settings WHERE source_id=$1", source_id)
+                if saved:
+                    return saved
+                legacy = dict(legacy or {})
+                field = "hunter_key" if source_id == "hunter" else "fofa_key"
+                key = str(legacy.get(field) or "").strip()
+                public = {"email": legacy["fofa_email"]} if source_id == "fofa" and legacy.get("fofa_email") else {}
+                # Empty destinations are recorded too. Explicit DELETE must
+                # never resurrect a legacy credential on a later read.
+                defaults = default_settings(get_spec(source_id))
+                row = await conn.fetchrow(
+                    """INSERT INTO subdomain_source_settings
+                       (source_id, enabled, proxy_mode, public_values, credentials_ciphertext, credential_revision)
+                       VALUES($1,$2,$3,$4::jsonb,$5,$6) RETURNING *""",
+                    source_id, bool(key) or defaults["enabled"], defaults["proxy_mode"],
+                    json.dumps(public), encrypt_credentials(source_id, {"api_key": key}) if key else None,
+                    1 if key or public else 0,
+                )
+                if source_id == "hunter":
+                    await conn.execute("UPDATE subdomain_api_settings SET hunter_key='', updated_at=now() WHERE id=1")
+                else:
+                    await conn.execute("UPDATE subdomain_api_settings SET fofa_key='', fofa_email='', updated_at=now() WHERE id=1")
+                return row
+
+    async def save_subdomain_source_settings(self, row: dict, expected_revision: int):
+        if expected_revision == 0:
+            return await self.pool.fetchrow(
+                """INSERT INTO subdomain_source_settings
+                   (source_id,enabled,proxy_mode,public_values,credentials_ciphertext,credential_revision,last_test)
+                   VALUES($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb)
+                   ON CONFLICT(source_id) DO NOTHING RETURNING *""",
+                row["source_id"], row["enabled"], row["proxy_mode"], json.dumps(row["public_values"]),
+                row["credentials_ciphertext"], row["credential_revision"], json.dumps(row.get("last_test")))
+        return await self.pool.fetchrow(
+            """UPDATE subdomain_source_settings SET enabled=$2,proxy_mode=$3,public_values=$4::jsonb,
+               credentials_ciphertext=$5,credential_revision=$6,last_test=$7::jsonb,
+               revision=revision+1,updated_at=now() WHERE source_id=$1 AND revision=$8 RETURNING *""",
+            row["source_id"], row["enabled"], row["proxy_mode"], json.dumps(row["public_values"]),
+            row["credentials_ciphertext"], row["credential_revision"], json.dumps(row.get("last_test")), expected_revision)
+
+    async def save_subdomain_source_test(self, source_id, revision, result) -> bool:
+        if revision == 0:
+            from app.subdomain_engine.catalog import get_spec
+            from app.subdomain_sources import default_settings
+            row = default_settings(get_spec(source_id))
+            row["last_test"] = {**result, "persisted": True}
+            return bool(await self.save_subdomain_source_settings(row, 0))
+        return bool(await self.pool.fetchval(
+            """UPDATE subdomain_source_settings SET last_test=$3::jsonb
+               WHERE source_id=$1 AND revision=$2 RETURNING true""",
+            source_id, revision, json.dumps({**result, "persisted": True})))
+
+    async def acquire_subdomain_source_slot(self, source_id: str, interval: float):
+        import asyncio
+        # Lock only the short reservation transaction, never sleep/network I/O.
+        # Tests and all pages share this source-wide state across processes.
+        while True:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO subdomain_source_state(source_id) VALUES($1) ON CONFLICT DO NOTHING", source_id)
+                    delay = await conn.fetchval(
+                        """SELECT EXTRACT(EPOCH FROM GREATEST(next_allowed_at,cooldown_until)-clock_timestamp())
+                           FROM subdomain_source_state WHERE source_id=$1 FOR UPDATE""", source_id)
+                    if float(delay or 0) <= 0:
+                        await conn.execute(
+                            """UPDATE subdomain_source_state SET next_allowed_at=clock_timestamp()+$2*interval '1 second',
+                               updated_at=now() WHERE source_id=$1""", source_id, interval)
+                        return
+            await asyncio.sleep(float(delay))
+
+    async def cool_subdomain_source(self, source_id, seconds):
+        await self.pool.execute(
+            """INSERT INTO subdomain_source_state(source_id,cooldown_until)
+               VALUES($1,clock_timestamp()+$2*interval '1 second') ON CONFLICT(source_id) DO UPDATE
+               SET cooldown_until=GREATEST(subdomain_source_state.cooldown_until,EXCLUDED.cooldown_until),updated_at=now()""",
+            source_id, seconds)
+
+    async def record_subdomain_source(self, run_id, root, source_id, stats, *, lease_id):
+        row = await self.pool.fetchval(
+            """WITH owner AS (SELECT id FROM subdomain_runs WHERE id=$1 AND lease_id=$2 AND status='running' FOR SHARE)
+               INSERT INTO subdomain_run_sources(run_id,root_domain,source_id,status,candidate_count,pages,
+                   requests,cache_hit,elapsed_ms,coverage_note,error,reported_total,cursor_remaining,revision,credential_revision)
+               SELECT id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16 FROM owner
+               ON CONFLICT(run_id,root_domain,source_id) DO UPDATE SET status=EXCLUDED.status,
+                   candidate_count=EXCLUDED.candidate_count,pages=EXCLUDED.pages,requests=EXCLUDED.requests,
+                   cache_hit=EXCLUDED.cache_hit,elapsed_ms=EXCLUDED.elapsed_ms,coverage_note=EXCLUDED.coverage_note,
+                   error=EXCLUDED.error,reported_total=EXCLUDED.reported_total,cursor_remaining=EXCLUDED.cursor_remaining,
+                   updated_at=now() RETURNING true""",
+            run_id, lease_id, root, source_id, stats["status"], stats.get("candidate_count", 0),
+            stats.get("pages", 0), stats.get("requests", 0), stats.get("cache_hit", False),
+            stats.get("elapsed_ms", 0), stats.get("coverage_note"), json.dumps(stats.get("error")),
+            stats.get("reported_total"), stats.get("cursor_remaining", False),
+            stats.get("revision", 0), stats.get("credential_revision", 0))
+        if not row:
+            raise LeaseLost("subdomain source write lost lease")
+
+    async def subdomain_run_sources(self, run_id):
+        return await self.pool.fetch(
+            "SELECT * FROM subdomain_run_sources WHERE run_id=$1 ORDER BY root_domain,source_id", run_id)
+
+    async def set_subdomain_source_selection(self, run_id, selected, skipped, *, lease_id=None):
+        return await self.pool.fetchval(
+            """UPDATE subdomain_runs SET selected_sources=$2::jsonb,skipped_sources=$3::jsonb
+               WHERE id=$1 AND ($4::uuid IS NULL OR lease_id=$4) RETURNING true""",
+            run_id, json.dumps(selected), json.dumps(skipped), lease_id)
+
+    async def subdomain_run_incomplete(self, run_id) -> bool:
+        return bool(await self.pool.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM subdomain_run_sources WHERE run_id=$1 AND status IN ('partial','failed','cancelled'))", run_id))
+
+    async def subdomain_http_page(self, run_id, root, after_id, limit=128):
+        # Results double as a durable HTTP backlog. A full HTTP queue never
+        # blocks a DNS worker or needs an unbounded in-memory pending list.
+        return await self.pool.fetch(
+            """SELECT * FROM subdomain_results WHERE run_id=$1 AND root_domain=$2 AND id>$3
+               ORDER BY id LIMIT $4""", run_id, root, after_id, limit)
 
     # --- Hunter-managed proxy pool -------------------------------------
 
     async def get_proxy_pool_settings(self) -> dict[str, Any]:
         row = await self.pool.fetchrow("SELECT * FROM proxy_pool_settings WHERE id=1")
-        api = await self.pool.fetchrow("SELECT hunter_key FROM subdomain_api_settings WHERE id=1")
         data = dict(row) if row is not None else {}
-        data["hunter_key"] = str(api["hunter_key"] or "") if api is not None else ""
-        # Track 3 owns the encrypted single-key bridge. Prefer it when merged,
-        # while keeping legacy-only databases and callers backward compatible.
-        key_reader = getattr(self, "get_hunter_api_key", None)
-        if key_reader is not None:
-            data["hunter_key"] = await key_reader()
+        data["hunter_key"] = await self.get_hunter_api_key()
         return data
 
     async def update_proxy_pool_settings(
@@ -1611,10 +1754,12 @@ class Repository(ScanTelemetryRepository):
             failure_threshold, cleanup_days,
         )
         if hunter_key is not None:
-            await self.pool.execute(
-                "UPDATE subdomain_api_settings SET hunter_key=$1, updated_at=now() WHERE id=1",
-                hunter_key,
-            )
+            from app.subdomain_sources import SubdomainSourceService
+            service = SubdomainSourceService(self)
+            if hunter_key == "":
+                await service.clear("hunter")
+            else:
+                await service.patch("hunter", {"enabled": True, "credentials": {"api_key": hunter_key}})
         if fetch_interval_seconds is not None:
             await self.pool.execute("UPDATE proxy_sources SET refresh_seconds=$1 WHERE id='hunter'", fetch_interval_seconds)
         return await self.get_proxy_pool_settings()

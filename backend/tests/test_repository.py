@@ -241,7 +241,10 @@ async def test_subdomain_source_cache_uses_unexpired_rows():
 
 
 @pytest.mark.asyncio
-async def test_runtime_config_loads_subdomain_api_settings():
+async def test_runtime_config_loads_subdomain_api_settings(monkeypatch):
+    from cryptography.fernet import Fernet
+    from app.subdomain_sources import encrypt_credentials
+    monkeypatch.setenv("SUBDOMAIN_CREDENTIALS_KEY", Fernet.generate_key().decode())
     class ConfigPool(FakePool):
         async def fetch(self, query, *args):
             self.queries.append((query, args))
@@ -255,8 +258,10 @@ async def test_runtime_config_loads_subdomain_api_settings():
             self.queries.append((query, args))
             if "FROM serverless_proxy_settings" in query:
                 return {"proxy_pool": "cloud"}
-            if "FROM subdomain_api_settings" in query:
-                return {"fofa_email": "user@example.com", "fofa_key": "k", "hunter_key": "h"}
+            if "FROM subdomain_source_settings" in query:
+                sid = args[0]
+                return {"source_id": sid, "public_values": {"email": "user@example.com"} if sid == "fofa" else {},
+                        "credentials_ciphertext": encrypt_credentials(sid, {"api_key": "k" if sid == "fofa" else "h"})}
             return {"id": uuid4()}
 
     repo = Repository(ConfigPool(), None)
@@ -331,7 +336,7 @@ async def test_subdomain_results_after_skips_count_query():
     query, args = pool.queries[0]
     assert "id>$2" in query
     assert "ORDER BY id LIMIT $3" in query
-    assert args[1:] == (12, 500, "", "all")
+    assert args[1:] == (12, 500, "", "all", "", "all")
 
 
 @pytest.mark.asyncio
@@ -467,11 +472,11 @@ async def test_subdomain_results_filters_and_returns_matching_counts():
     rows_query, rows_args = pool.queries[0]
     assert "hostname ILIKE" in rows_query
     assert "http_status IS NOT NULL" in rows_query
-    assert rows_args == (run_id, 20, 0, "api", "web")
+    assert rows_args == (run_id, 20, 0, "api", "web", "", "all")
     counts_query, counts_args = pool.queries[1]
     assert "count(*) FILTER" in counts_query
     assert "filtered_count" in counts_query
-    assert counts_args == (run_id, "api", "web")
+    assert counts_args == (run_id, "api", "web", "", "all")
 
 
 
