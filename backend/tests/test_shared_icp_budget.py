@@ -391,7 +391,9 @@ async def test_bulk_import_preserves_existing_credentials_and_bulk_delete_keeps_
     row = await pool.fetchrow("UPDATE manual_proxy_nodes SET status='ok' WHERE host='proxy.test' RETURNING *")
     assert await repo.import_manual_proxies([{**first,'password':'replacement'}],False) == 0
     unchanged = await repo.get_manual_proxy(row['id'])
-    assert unchanged['password'] == 'test-only-secret' and unchanged['enabled'] and unchanged['status'] == 'ready'
+    # Migration 046 normalized ready -> ok. Duplicate imports must preserve
+    # the current healthy status as well as credentials and user intent.
+    assert unchanged['password'] == 'test-only-secret' and unchanged['enabled'] and unchanged['status'] == 'ok'
     scope = f"proxy:{row['id']}"
     await pool.execute('INSERT INTO icp_egress_budgets(budget_key) VALUES($1)',scope)
     assert await repo.delete_manual_proxies([row['id'],row['id'],uuid4()]) == 1

@@ -479,8 +479,8 @@ class ServerlessProxyDeployResponse(BaseModel):
 class ProxyPoolNodeView(BaseModel):
     id: UUID
     url: str
-    scheme: Literal["http", "https", "socks5", "socks5h"]
-    source: Literal["hunter", "manual"]
+    scheme: Literal["http", "https", "socks4", "socks5", "socks5h"]
+    source: str
     hunter_query: str
     status: Literal["active", "probing", "dead"]
     latency_ms: int | None = None
@@ -492,12 +492,19 @@ class ProxyPoolNodeView(BaseModel):
     created_at: datetime
     disabled_at: datetime | None = None
     has_credentials: bool = False
+    sources: list[str] = Field(default_factory=list)
+    region: Literal["cn", "overseas", "unknown"] = "unknown"
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+    stage1_ok: bool | None = None
+    tls_ok: bool | None = None
+    approved: bool = False
 
 
 class ProxyPoolNodeList(BaseModel):
     items: list[ProxyPoolNodeView] = Field(default_factory=list)
     total: int = 0
     counts: dict[str, int] = Field(default_factory=dict)
+    filtered_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class ProxyPoolManualRequest(BaseModel):
@@ -603,6 +610,8 @@ class HunterQueryRunResponse(BaseModel):
     total: int = 0
     records: int = 0
     added: int = 0
+    duplicate: int = 0
+    cooldown_skipped: int = 0
     probing: int = 0
     message: str = ""
 

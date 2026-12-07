@@ -81,6 +81,7 @@ from app.repository import Repository, create_pool
 from app.proxy_pool import (
     ProxyPoolError, manual_proxy_url, parse_proxy_batch, parse_proxy_url, redact_proxy_error,
     redact_proxy_url, require_proxy_urls, proxy_pool_notice,
+    requires_generic_probe,
     ICP_PROBE_URL,
     PROXY_DEAD_RECOVERY_SECONDS,
     PROXY_STATUS_DEAD,
@@ -95,6 +96,7 @@ from app.hunter_proxy_pool import (
 from app.icp_budget import IcpProxyCooling, IcpSharedRateLimited, SharedIcpLimiter, icp_http_request
 from app.settings import settings
 from app.subdomains import normalize_domains, registrable_domain
+from app import routes_proxy_sources
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +164,10 @@ def _manual_proxy_view(row: dict) -> ManualProxyView:
 
 def _parse_manual_proxy(value: str) -> dict[str, object]:
     try:
-        return parse_proxy_url(value)
+        parsed = parse_proxy_url(value)
+        if parsed["scheme"] == "socks4":
+            raise ValueError("SOCKS4 请添加到通用代理池，不支持 ICP/YMICP 手动入口")
+        return parsed
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -211,6 +216,12 @@ def _proxy_pool_node_view(row: dict) -> ProxyPoolNodeView:
         created_at=row["created_at"],
         disabled_at=row.get("disabled_at"),
         has_credentials=("@" in raw_url),
+        sources=list(row.get("sources") or [row.get("source") or "hunter"]),
+        region=row.get("region") or "unknown",
+        capabilities=row.get("capabilities") or {},
+        stage1_ok=row.get("stage1_ok"),
+        tls_ok=row.get("tls_ok"),
+        approved=row.get("approved", False),
     )
 
 
@@ -443,6 +454,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="信息收集工作台 API", version="0.1.0", lifespan=lifespan)
+app.include_router(routes_proxy_sources.router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -1008,6 +1020,8 @@ async def update_manual_proxy(proxy_id: UUID, request: ManualProxyRequest) -> Ma
 async def import_manual_proxies(request: ManualProxyImportRequest) -> ManualProxyImportResponse:
     try:
         values, errors = parse_proxy_batch(request.content)
+        if any(row["scheme"] == "socks4" for row in values):
+            raise ValueError("SOCKS4 请添加到通用代理池，不支持 ICP/YMICP 手动入口")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     added = await current_repo().import_manual_proxies(values, request.enabled)
@@ -1181,18 +1195,28 @@ async def list_proxy_pool_nodes(
     source: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
     offset: int = Query(default=0, ge=0),
+    protocol: str | None = Query(default=None),
+    region: str | None = Query(default=None),
+    capability: str | None = Query(default=None),
+    keyword: str | None = Query(default=None, max_length=200),
 ) -> ProxyPoolNodeList:
     if status and status not in {"active", "probing", "dead"}:
         raise HTTPException(400, "状态必须是 active / probing / dead")
-    if source and source not in {"hunter", "manual"}:
-        raise HTTPException(400, "来源必须是 hunter / manual")
+    if protocol and protocol not in {"http", "https", "socks4", "socks5", "socks5h"}:
+        return routes_proxy_sources.failure(400, "INVALID_FILTER", "代理协议无效", "protocol")
+    if region and region not in {"cn", "overseas", "unknown"}:
+        return routes_proxy_sources.failure(400, "INVALID_FILTER", "地区无效", "region")
+    if capability and capability not in {"global_ok", "icp_ok", "tyc_ok"}:
+        return routes_proxy_sources.failure(400, "INVALID_FILTER", "能力无效", "capability")
+    filters = dict(status=status, source=source, protocol=protocol, region=region, capability=capability, keyword=keyword)
     rows, total, counts = await current_repo().list_proxy_pool_nodes(
-        status=status, source=source, limit=limit, offset=offset
+        **filters, limit=limit, offset=offset
     )
     return ProxyPoolNodeList(
         items=[_proxy_pool_node_view(dict(row)) for row in rows],
         total=total,
         counts=counts,
+        filtered_counts=await current_repo().filtered_proxy_pool_counts(**filters),
     )
 
 
@@ -1241,7 +1265,14 @@ async def probe_proxy_pool(request: ProxyPoolProbeRequest) -> ProxyPoolProbeResp
     if request.ids:
         rows = await store.proxy_pool_nodes_by_ids(list(dict.fromkeys(request.ids)))
     else:
-        rows, _, _ = await store.list_proxy_pool_nodes(limit=2000)
+        rows = []
+        offset = 0
+        while True:
+            page, total, _ = await store.list_proxy_pool_nodes(limit=1000, offset=offset)
+            rows.extend(page)
+            offset += len(page)
+            if offset >= total or not page:
+                break
         if not request.include_dead:
             rows = [row for row in rows if row["status"] != "dead"]
     if not rows:
@@ -1309,13 +1340,17 @@ async def run_hunter_query(query_id: UUID) -> HunterQueryRunResponse:
     elif not nodes:
         message = f"返回 {result['records']} 条，但没有解析出可用的 ip:port"
     else:
-        message = f"已入池 {len(nodes)} 个代理，正在后台检测"
+        message = (f"新增 {result.get('added', 0)} 个，重复 {result.get('duplicate', 0)} 个，"
+                   f"冷却跳过 {result.get('cooldown_skipped', 0)} 个；"
+                   f"后台检测 {len(result.get('pending_nodes') or [])} 个")
     return HunterQueryRunResponse(
         query=_hunter_query_view(result["query"]),
         total=int(result.get("total") or 0),
         records=int(result.get("records") or 0),
-        added=len(nodes),
-        probing=len(nodes),
+        added=int(result.get("added") or 0),
+        duplicate=int(result.get("duplicate") or 0),
+        cooldown_skipped=int(result.get("cooldown_skipped") or 0),
+        probing=len(result.get("pending_nodes") or []),
         message=message,
     )
 
@@ -1376,7 +1411,8 @@ async def probe_proxy_pool_node(node_id: UUID) -> ProxyPoolNodeTestResponse:
     if not item["success"]:
         raise HTTPException(502, f"代理检测失败：{item['error']}")
     return ProxyPoolNodeTestResponse(
-        node_id=node_id, latency_ms=int(item["latency_ms"] or 0), target=ICP_PROBE_URL,
+        node_id=node_id, latency_ms=int(item["latency_ms"] or 0),
+        target="双目标可信 HTTPS" if requires_generic_probe(dict(row)) else ICP_PROBE_URL,
     )
 
 
