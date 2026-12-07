@@ -371,3 +371,6 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)；
 
 
 批量导入 `/settings/manual-proxies/batch-import` 与 `/proxy-pool/manual` 新增 `only_healthy` 布尔参数（API 默认 false 兼容旧客户端，界面批量导入默认 true）；响应 `failed` 区分测活未通过 / 未验证的新候选与已存在项。共享冷却或数据库不可用不会删除既有手动配置。
+
+
+ICP 运行日志新增 `icp_phase`、`icp_queue_take`、`icp_input_batch` 和 YMICP `icp_budget_timing`，用于区分输入等待、排队、路由等待、页面服务与落库；不改变缓存 TTL、认证、限流或结果完整性规则。详见运维文档的 ICP 耗时归因。

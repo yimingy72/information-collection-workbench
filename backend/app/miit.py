@@ -6,9 +6,10 @@ import logging
 import json
 import os
 import re
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -38,6 +39,26 @@ from app.proxy_pool import (
 from app.settings import settings
 
 log = logging.getLogger(__name__)
+
+
+@contextmanager
+def _icp_phase(run_id: UUID, phase: str, **fields):
+    """Monotonic, overlapping spans; never interpret their sum as wall time."""
+    started = _loop_time()
+    started_at = time.time()
+    outcome = "ok"
+    try:
+        yield
+    except BaseException as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        log.info("icp_phase=%s", json.dumps({
+            "run_id": str(run_id), "phase": phase, **fields,
+            "started_at": started_at,
+            "elapsed_seconds": round(_loop_time() - started, 6),
+            "outcome": outcome,
+        }, ensure_ascii=False))
 
 
 def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -1434,6 +1455,8 @@ async def _fetch_page(
                 "auth_remaining_seconds": diagnostics.get("auth_remaining_seconds"),
                 "auth_uses": diagnostics.get("auth_uses"),
                 "auth_renewed": diagnostics.get("auth_renewed"),
+                "auth_reason": diagnostics.get("auth_reason"),
+                "proxy_scheme": route_proxy.partition("://")[0],
                 "timings_ms": diagnostics.get("timings_ms"),
             }, ensure_ascii=False))
             return {
@@ -1955,10 +1978,11 @@ async def _collect_icp_from_queue(
             complete_rows = list(aggregate_rows.values())
             saved_rows[name] = set(aggregate_rows)
             expected_totals[name] = expected_total
-            await _save_icp_page(repo, run_id, name, complete_rows, set())
-            await _store_icp_cache(repo, name, complete_rows, expected_total)
-            await _record_company(repo, run_id, name, 'complete', record_count=len(complete_rows),
-                                  reported_total=expected_total, page_requests=attempted_pages)
+            with _icp_phase(run_id, "persist_complete", company=name):
+                await _save_icp_page(repo, run_id, name, complete_rows, set())
+                await _store_icp_cache(repo, name, complete_rows, expected_total)
+                await _record_company(repo, run_id, name, 'complete', record_count=len(complete_rows),
+                                      reported_total=expected_total, page_requests=attempted_pages)
             saved_complete = True
 
         try:
@@ -1988,7 +2012,8 @@ async def _collect_icp_from_queue(
                         session_invalidated = False
                         try:
                             preferred = company_route_index
-                            request_route_proxy, request_route_index, request_generation = await proxy_pool_scheduler.acquire(preferred)
+                            with _icp_phase(run_id, "route_wait", company=name, page=page):
+                                request_route_proxy, request_route_index, request_generation = await proxy_pool_scheduler.acquire(preferred)
                             company_route_index = request_route_index
                             proxy_request_claimed = True
                             remaining = remaining_budget() if budget_started is not None else ICP_COMPANY_TIMEOUT_SECONDS
@@ -2024,7 +2049,10 @@ async def _collect_icp_from_queue(
                             if remaining_cooldown > 0:
                                 attempted_pages -= 1
                                 raise IcpRateLimited(remaining_cooldown)
-                            chunk = await _fetch_page(client, name, page, **fetch_options)
+                            with _icp_phase(run_id, "adapter_request", company=name, page=page,
+                                            proxy_scheme=request_route_proxy.partition("://")[0],
+                                            route_index=request_route_index, generation=request_generation):
+                                chunk = await _fetch_page(client, name, page, **fetch_options)
                             await proxy_pool_scheduler.mark_success(request_route_index)
                             if budget_started is None:
                                 budget_started = asyncio.get_running_loop().time()
@@ -2281,6 +2309,7 @@ async def _collect_icp_from_queue(
             warmup_task: asyncio.Task | None = None
             activation_changed = asyncio.Event()
             pending_names: set[str] = set()
+            queued_at: dict[str, float] = {}
 
             queue: asyncio.Queue[str | None] = asyncio.Queue()
 
@@ -2396,6 +2425,12 @@ async def _collect_icp_from_queue(
                                 continue
                             return
                         try:
+                            log.info("icp_queue_take=%s", json.dumps({
+                                "run_id": str(run_id), "company": name,
+                                "at": time.time(),
+                                "queue_seconds": round(_loop_time() - queued_at.pop(name, _loop_time()), 6),
+                                "pending": target.qsize(), "retry_round": retry_round,
+                            }, ensure_ascii=False))
                             # A cooldown requeue is still the same round, so it
                             # must not inflate the retry-round counter.
                             requeued_take = name in requeued_takes
@@ -2408,17 +2443,22 @@ async def _collect_icp_from_queue(
                                 remaining = _icp_cooldowns.get(loop, 0.0) - loop.time()
                                 if remaining <= 0:
                                     break
-                                await asyncio.sleep(remaining)
+                                with _icp_phase(run_id, "cooldown_wait", company=name):
+                                    await asyncio.sleep(remaining)
                             # One permit == one live ICP lane. The worker count is
                             # the ceiling, so an adjustment never creates or
                             # destroys tasks; parked workers are the backlog.
-                            await lane_gate.acquire()
+                            with _icp_phase(run_id, "lane_wait", company=name):
+                                await lane_gate.acquire()
                             try:
-                                await _record_company(repo, run_id, name, 'running', attempts=1)
-                                outcome = await collect_company_once(
-                                    name, client, requeues=cooldown_requeues.get(name, 0),
-                                    pending=lambda: target.qsize() + lane_gate.waiting,
-                                )
+                                with _icp_phase(run_id, "company_attempt", company=name,
+                                                retry_round=retry_round,
+                                                attempt=attempt_counts.get(name, 0) + 1):
+                                    await _record_company(repo, run_id, name, 'running', attempts=1)
+                                    outcome = await collect_company_once(
+                                        name, client, requeues=cooldown_requeues.get(name, 0),
+                                        pending=lambda: target.qsize() + lane_gate.waiting,
+                                    )
                             finally:
                                 await lane_gate.release()
                             if isinstance(outcome, CooldownDeferral):
@@ -2438,6 +2478,7 @@ async def _collect_icp_from_queue(
                                     repo, run_id, name, 'pending',
                                     reason=redact_proxy_error(ValueError(outcome.error)),
                                 )
+                                queued_at[name] = _loop_time()
                                 await target.put(name)
                                 continue
                             attempt_counts[name] = attempt_counts.get(name, 0) + 1
@@ -2466,7 +2507,9 @@ async def _collect_icp_from_queue(
                             ):
                                 delay = ICP_COMPANY_RETRY_BACKOFF_SECONDS * attempt_counts[name]
                                 if delay:
-                                    await asyncio.sleep(delay)
+                                    with _icp_phase(run_id, "retry_backoff", company=name):
+                                        await asyncio.sleep(delay)
+                                queued_at[name] = _loop_time()
                                 await target.put(name)
                         finally:
                             target.task_done()
@@ -2476,7 +2519,8 @@ async def _collect_icp_from_queue(
             async def ingest() -> None:
                 sentinel = False
                 while not sentinel:
-                    item = await incoming.get()
+                    with _icp_phase(run_id, "input_wait", pending=len(pending_names)):
+                        item = await incoming.get()
                     batch: list[str] = []
                     while True:
                         if item is None:
@@ -2494,8 +2538,16 @@ async def _collect_icp_from_queue(
                         continue
                     register = getattr(repo, 'register_icp_companies', None)
                     if register is not None:
-                        await register(run_id, batch)
-                    cache_hits, misses = ([], batch) if force_live else await _restore_icp_cache(repo, run_id, batch)
+                        with _icp_phase(run_id, "register", companies=len(batch)):
+                            await register(run_id, batch)
+                    with _icp_phase(run_id, "cache_restore", companies=len(batch)):
+                        cache_hits, misses = ([], batch) if force_live else await _restore_icp_cache(repo, run_id, batch)
+                    log.info("icp_input_batch=%s", json.dumps({
+                        "run_id": str(run_id), "companies": len(batch),
+                        "at": time.time(),
+                        "cache_hits": len(cache_hits), "live": len(misses),
+                        "pending": len(pending_names), "force_live": force_live,
+                    }))
                     await _record_icp_cache_stats(repo, run_id, len(cache_hits), len(misses))
                     for name in misses:
                         live_names.append(name)
@@ -2503,6 +2555,7 @@ async def _collect_icp_from_queue(
                         attempt_counts.setdefault(name, 0)
                         attempted_pages.setdefault(name, 0)
                         elapsed_seconds.setdefault(name, 0.0)
+                        queued_at[name] = _loop_time()
                         await queue.put(name)
                     if misses:
                         await ensure_egress_probe()
@@ -2564,6 +2617,7 @@ async def _collect_icp_from_queue(
                 }, ensure_ascii=False))
                 round_queue: asyncio.Queue[str | None] = asyncio.Queue()
                 for name in retry_names:
+                    queued_at[name] = _loop_time()
                     await round_queue.put(name)
                 await round_queue.put(None)
                 await supervise(

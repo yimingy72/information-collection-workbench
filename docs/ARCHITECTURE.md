@@ -182,3 +182,6 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 迁移 041 保存 `rate_limit_strikes`，默认冷却改为线性 8 秒递增，保留上游指定的较长等待；迁移 042 新增主体状态表和 `collection_runs.icp_retry_of / icp_retry_names`。补查 API 在同一事务内锁定父任务、去重进行中补查、复制投资与未选主体快照，校验名称属于父任务。worker 对补查仅执行 ICP 并跳过缓存读取与企业来源；父任务与原耗时不修改。主体接口服务端分页，不截断公司名；只有上游报告总数完整匹配（含 0）才进入 complete。
 
 `GET /api/v1/collection-runs/{id}/icp-companies` 按 missing / pending / empty / all 分类返回服务端分页和分类总数；`POST /api/v1/collection-runs/{id}/retry-icp` 校验原任务主体并创建补查快照。历史中缺少成功证据的主体保留 unknown，明确 total=0 才进入无备案分类。
+
+
+ICP 消费器在输入、缓存恢复、主体队列、车道、路由、适配器请求和完整结果持久化边界记录单调时钟 span；YMICP 在共享页面预算进入 operation 的边界记录等待及 operation/释放耗时。不增加表或 SQL，不改变调度和租约释放路径。

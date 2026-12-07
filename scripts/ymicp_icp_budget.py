@@ -55,6 +55,9 @@ async def execute_with_budget(request, proxy, session_key, operation):
     proxy_id = await configured_proxy(request, proxy)
     scope = f"proxy:{proxy_id}"
     limiter = request.app["icp_limiter"]
+    budget_started = time.monotonic()
+    started_at = time.time()
+    operation_started = None
 
     async def rate_limited(delay, result=None):
         strikes = await request.app["icp_budget_pool"].fetchval(
@@ -89,6 +92,8 @@ async def execute_with_budget(request, proxy, session_key, operation):
         return delay
 
     async def guarded():
+        nonlocal operation_started
+        operation_started = time.monotonic()
         # Configuration can change while another process owns the budget.
         if await configured_proxy(request, proxy) != proxy_id:
             raise IcpBudgetError("等待限流期间代理配置已变化")
@@ -151,4 +156,22 @@ async def execute_with_budget(request, proxy, session_key, operation):
             result["proxy_retry_after"] = delay
         return result
 
-    return await limiter.run(scope, guarded)
+    outcome = "ok"
+    try:
+        return await limiter.run(scope, guarded)
+    except BaseException as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        ended = time.monotonic()
+        logger.info("icp_budget_timing=%s", json.dumps({
+            "node": str(proxy_id),
+            "started_at": started_at,
+            "company": getattr(request, "query", {}).get("search"),
+            "page": getattr(request, "query", {}).get("pageNum"),
+            "budget_wait_seconds": round((operation_started or ended) - budget_started, 6),
+            "operation_entered": operation_started is not None,
+            "proxy_scheme": urlsplit(proxy).scheme,
+            "operation_and_release_seconds": round(ended - operation_started, 6) if operation_started is not None else None,
+            "outcome": outcome,
+        }, ensure_ascii=False))
