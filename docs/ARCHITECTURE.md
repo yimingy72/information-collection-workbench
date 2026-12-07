@@ -62,7 +62,7 @@
 
 `proxy_sources.http_cache` 保存最多 4 MiB 的目录正文及 ETag / Last-Modified / SHA256；旧的仅验证器缓存先无条件拉取一次。304 或相同内容重新提供候选，已有健康节点复用，冷却未到期跳过，过期候选再验证。来源失败退避按间隔倍增、上限一天，Retry-After 更长时优先；修改间隔保留退避且重新计算 `next_due_at`，不改 enabled。迁移 055 按精确旧语句和标签替换为三个互斥 HTTP 端口分片，继承开关与分页，已有分片冲突不覆盖；自定义记录与预算不修改。
 
-来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要避免未变清单重复解析。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
+来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要复用未变清单正文，健康状态和墓碑避免重复探测。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
 
 两级探测使用容量 2000 的有界队列、250 / 30 worker，单 IP 同时最多 2 个。S1 在 2 秒内校验真实代理协议；S2 验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。CN HTTP / HTTPS CONNECT 与 SOCKS5 自动再验证 ICP / 天眼查能力，SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查检测复用 `AnonymousTianyancha` 客户端头、`search_payload` 和 `parse_search_response`，以固定无实体匹配关键词、pageSize=1、5 秒超时发一次原 V4 POST，绕开业务重试 / 切换循环。合法空 companyList 可证明搜索契约可用，缺失该列表或仅有 token 不可通过；419 / bannedLocation 不准入。
 
