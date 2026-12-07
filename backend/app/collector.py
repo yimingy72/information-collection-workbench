@@ -240,8 +240,10 @@ async def collect_run(
             *(run_provider(provider) for provider in providers)
         )
 
+    producer_completed = False
     try:
         provider_results = await run_providers()
+        producer_completed = True
     except BaseException:
         producers_done.set()
         if icp_task is not None:
@@ -250,7 +252,7 @@ async def collect_run(
         raise
     finally:
         producers_done.set()
-        await record_work(repo, spec.id, "_producer", "investment", "succeeded")
+        await record_work(repo, spec.id, "_producer", "investment", "succeeded" if producer_completed else "failed")
 
     for item in provider_results:
         errors.extend(item)

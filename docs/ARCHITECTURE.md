@@ -165,6 +165,8 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 `ScanTelemetryRepository` 的只读聚合由 `routes_overview.py` 暴露冻结 schema v1。discovery / investment 来自工作账本，ICP 来自主体状态表，persist 来自结果表；子域根域进度及 DNS / HTTP 计数来自既有 run/结果表。投资与 ICP 的完成吞吐取最近 30 秒的唯一项；总览是 run 生命周期平均速率。未开放的内部 DNS 候选/HTTP 队列与耗时不作估计，未知总量为 null。全局池健康只读表与当前预算租约，不做出口 IP 或网络探测。
 
+阶段 `status` 独立于 run 终态判定：发现需完成已选来源，投资需完成已观察分页并有生产封口且无覆盖缺口，ICP 需封口并核对主体状态，落库只确认已保存的行。企业 `producer_sealed` 来自成功的 `_producer`、成功终态或目标集合固定的 ICP 补查，启动失败不再被视为生产封口；生产者异常退出时原有遥测项记为 failed，不再在 finally 中伪造成功。`not_started` 表示非成功终态没有执行证据，`pending` 表示尚未执行，`cancelled` 表示已开始但未完成且被取消，`unknown` 保留成功历史或已有结果但缺少阶段遥测的历史；后续错误不会覆盖已证实完成的阶段。`_icp_span` 可证明零主体时收集器已启动，但其 finally 标记不能证明成功零结果，排队项本身也不能证明执行。此判定不新增表或业务写入。`fields` 仅控制投资遍历，ICP 消费者始终启用；补查按 `icp_retry_of` 跳过发现和投资，不能把继承的 fields 或结果行当成重新执行证据。
+
 进度 v1 增量提供 `completeness.details[]` 和 `PipelineStage.source_counts`，旧字段、路由与历史任务状态保持兼容。企业发现的单位是来源；投资工作键为 `provider:company:page`，覆盖键为 `provider:company`，只读聚合用完整键匹配，排除已有失败页覆盖的 `_coverage.failed`，没有失败页的总量核验缺口仍单独计公司数。ICP 仍按 `icp_company_queries` 唯一主体计数，不与投资页跨阶段去重。
 
 子域来源明细来自 `subdomain_run_sources` 的 `(run_id,root_domain,source_id)` 唯一终态，不累计重试次数；按已选来源与根域补出未记录执行，作为 pending 证据，不写回数据库。阶段主计数仍以 root 为单位，failed 也是受影响根域数，`source_counts` 则以执行次数区分 complete / partial / failed / skipped / cancelled / pending / running / missing。根域处理完但来源有缺口时阶段为 incomplete，缺少历史来源证据为 unknown；字典模式不要求来源证据。兼容标量在子域取受影响根域、执行缺口与历史警告数的最大值，避免直接相加重复证据；它不是独立缺口或主体总数，前端只展示分单位 details。无法关联的警告保守保留，单列“可能与来源重叠”，不解析中文警告以猜测来源身份。

@@ -3,7 +3,7 @@ import {
   ClockCircleOutlined,
   RightOutlined,
 } from "@ant-design/icons";
-import { Progress } from "antd";
+import { Alert, Progress } from "antd";
 import { Countdown, Pill, isTerminal, number } from "./ui";
 import type { Tone } from "./ui";
 import type { HistoryKind, Pipeline, Run, SubdomainRun } from "../types";
@@ -39,8 +39,9 @@ const stageStates: Record<string, [string, Tone]> = {
   cooling: ["冷却等待", "warning"],
   waiting: ["冷却等待", "warning"],
   skipped: ["已跳过", "neutral"],
-  pending: ["等待中", "neutral"],
-  queued: ["等待中", "neutral"],
+  pending: ["未开始", "neutral"],
+  queued: ["排队中", "neutral"],
+  not_started: ["未开始", "neutral"],
   cancelled: ["已取消", "neutral"],
   unknown: ["待核验", "neutral"],
 };
@@ -80,6 +81,8 @@ export function PipelineMonitor({
           { id: "dns", label: "DNS 异步解析" },
           { id: "http", label: "HTTP 存活探测" },
         ];
+  const startupFailed = run.status === "failed" && pipeline?.stages.some((stage) => stage.status === "not_started")
+    && pipeline.stages.every((stage) => ["not_started", "skipped"].includes(stage.status));
   return (
     <section className="panel pipeline-panel">
       <div className="panel-heading">
@@ -90,11 +93,17 @@ export function PipelineMonitor({
             : "阶段指标尚未提供"}
         </span>
       </div>
+      {startupFailed && <Alert type="error" showIcon title="任务启动失败，阶段尚未开始"
+        description={run.error || "未记录到阶段执行，请检查任务说明和启动条件。"} />}
       <div className="pipeline-stages">
         {pipeline?.stages.length
           ? pipeline.stages.map((stage, index) => {
-              const [label, tone] = stageStates[stage.status] ?? ["等待中", "neutral"];
+              const [stateLabel, tone] = stageStates[stage.status] ?? ["待核验", "neutral"];
               const complete = tone === "success";
+              const label = complete && stage.total_known && stage.total === 0
+                ? "已完成 · 无待处理项"
+                : complete && stage.zero > 0 && stage.zero === stage.completed
+                  ? "已完成 · 零结果" : stateLabel;
               const active = ["running", "draining"].includes(stage.status);
               const percent =
                 stage.total_known && stage.total
@@ -134,7 +143,10 @@ export function PipelineMonitor({
                     {stage.unit === "root" && <small>已处理</small>}
                     <b>{number(stage.completed)}</b>
                     <span>
-                      / {stage.total_known ? number(stage.total) : "发现中"}
+                      / {stage.total_known ? number(stage.total)
+                        : stage.status === "skipped" ? "不适用"
+                          : stage.status === "not_started" || stage.status === "pending" ? "待开始"
+                            : isTerminal(run.status) ? "总量未确认" : "发现中"}
                     </span>
                     <small>{units[stage.unit] ?? stage.unit}</small>
                   </div>
