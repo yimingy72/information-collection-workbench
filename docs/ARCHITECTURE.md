@@ -109,12 +109,13 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 ## 子域名与实时结果
 
 - 新模块 `subdomain_engine/base.py, catalog.py, registry.py, collectors.py` 固定注册来源，AsyncIterator 逐页产出；`subdomains.py` 保留旧对外符号。目录标注支持 / 实验 / 退役，退役源不能派发，缺必填 Key 不出网。
-- `pipeline.py` 根并发 5；整根生命周期共用 4096 容量 DNS 队列、128 异步 DNS 并发，DNS 有效结果即时合批写库；数据库结果充当独立 HTTP 队列（容量 128 / 并发 20）的持久待办。来源只等待 DNS 队列反压，不等待 HTTP；完成屏障等待所有来源、DNS、正在刷写的批次与 HTTP enrichment。
+- `pipeline.py` 根并发 5；整根生命周期共用 4096 容量 DNS 队列、128 异步 DNS 并发，DNS 有效结果即时合批写库；数据库结果充当独立 HTTP 队列（容量 128）的持久待办。HTTP 工人数按 `min(160, max(1, distinct_healthy_tunnels * 4))` 计算，进程共享 160 上限；兼容 facade 也走相同动态路径。`ProxyPoolTransport` 按入口摘要跨客户端共享 8 连接许可，响应正文关闭才释放；同一目标 host 串行、完成后至少 0.4 秒，429 的 Retry-After 冷却不换出口绕过。来源只等待 DNS 队列反压，不等待 HTTP；完成屏障等待所有来源、DNS、正在刷写的批次与 HTTP enrichment。
 - `dns.py` 使用 dnspython 原生异步系统 resolver，读取系统配置，A / AAAA 并行、CNAME / TTL 缓存、短负缓存、singleflight、临时错误重试一次；无 getaddrinfo 线程或 Alidns HTTP。根级与实际嵌套父级按三个随机探针检测泛解析；CDN 采用版本化 CNAME 后缀证据。
-- HTTP 只走检测成功的手动代理。Hunter 严格 cn_pool；每来源 / 每页 / 测试通过 PostgreSQL `subdomain_source_state` 共享最小间隔与 429 冷却（包括 LeakIX x-limited-for），不轮换硬绕过。Hunter 复用共享 helper；与代理轨合入后还共用 helper 的账户预算。
+- `transport.proxy_routes` 对 pool / overseas_pool 调用 `require_proxy_urls(capability="global_ok")`，使用健康手动入口及已批准通用池，overseas_pool 加地域过滤。cn_pool 使用明确国内、已验证的手动入口与已批准 `icp_ok` 非 SOCKS4 节点；公开通用能力不提升为 ICP / 天眼查授权。地域先取已知 `region`，再取已知 `region_hint`，否则 unknown；049 保留池的 region，050 只给手动表增加 hint，不产生 SQL 列冲突。每来源 / 每页 / 测试通过 PostgreSQL `subdomain_source_state` 共享最小间隔与 429 冷却；Hunter 采集复用 `app.hunter.hunter_search` 的 URL-safe base64、无时间范围，并与代理池使用同一 `hunter:<SHA256(key)>` 发送槽。
 - HTTP 存活 / 元数据逐跳限制授权域与 80/443，先解析公共 IP，再通过代理访问该固定 IP 并保留 Host / TLS SNI，防止代理端二次 DNS 重绑定；正文有限读取，只提取范围内名字，不保存正文。
 - 来源缓存按版本与 auth_scope 区分，匿名 Netlas 不复用 Key 权限缓存；只有分页读完且无截断才缓存。来源统计在 `subdomain_run_sources` 记录结构化状态与安全错误；worker 由结构化完整性决定 partial，不依赖中文警告内容。
 - `subdomain_sources.py` Fernet 加密源级秘密，envelope 绑定 source_id；公开字段独立保存。PATCH / DELETE 原子 revision CAS，If-Match 过期 412；临时凭证测试不保存，过时测试不能覆盖新配置。旧设置与 Hunter 池统一读加密入口。
+- worker 同时核验引擎 `CollectionWarnings.incomplete` 与 `subdomain_run_sources` 的持久完整性；旧无类型警告保守判为不完整。总览就绪聚合同时核验 approved、能力、地域、停用与预算冷却，不将未批准候选计入可路由。
 - 关系、ICP、子域名结果与状态变更触发 PostgreSQL NOTIFY；SSE 按 stream_seq 合并 DNS / HTTP 更新。页面首开只读一页，完成后分页，导出再拉全量；保持列表与详情互斥。
 
 ## 主要表

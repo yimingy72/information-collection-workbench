@@ -1,4 +1,4 @@
-"""All collector HTTP uses verified, explicitly regionalized manual proxies."""
+"""Verified general HTTP routes; domestic sources keep a separate strict pool."""
 from __future__ import annotations
 
 import asyncio
@@ -10,10 +10,11 @@ from contextlib import asynccontextmanager
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import httpx
 
-from app.proxy_pool import ProxyPoolTransport, manual_proxy_url
+from app.proxy_pool import ProxyPoolError, ProxyPoolTransport, proxy_region, require_proxy_urls
 from app.concurrency import shared_semaphore
 from .base import SourceFailure
 
@@ -31,13 +32,50 @@ for _logger in ("httpx", "httpcore", "httpcore.http11", "httpcore.http2"):
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+_host_next_at = WeakKeyDictionary()
+_host_locks = WeakKeyDictionary()
+
+
+def cool_http_host(host: str, seconds: float):
+    loop = asyncio.get_running_loop()
+    deadlines = _host_next_at.setdefault(loop, {})
+    deadlines[host] = max(deadlines.get(host, 0), loop.time() + seconds)
+
+
+@asynccontextmanager
+async def http_host_slot(host: str):
+    """Serialize the same target across roots/runs and keep 429 on that host."""
+    loop = asyncio.get_running_loop()
+    deadlines = _host_next_at.setdefault(loop, {})
+    locks = _host_locks.setdefault(loop, WeakValueDictionary())
+    slot = locks.setdefault(host, asyncio.Semaphore(1))
+    async with slot:
+        await asyncio.sleep(max(0, deadlines.get(host, 0) - loop.time()))
+        try:
+            yield
+        finally:
+            cool_http_host(host, 0.4)
+            # Expire old host entries so repeated scans do not grow this map.
+            if len(deadlines) > 1024:
+                for name, until in list(deadlines.items()):
+                    if until <= loop.time():
+                        deadlines.pop(name, None)
+
+
 def proxy_routes(config: dict, mode: str) -> list[str]:
-    rows = [r for r in config.get("manual_proxies", [])
-            if r.get("enabled") and r.get("status") in {"ok", "ready"}]
-    if mode != "pool":
-        region = "cn" if mode == "cn_pool" else "overseas"
-        rows = [r for r in rows if (r.get("region") or r.get("region_hint")) == region]
-    return list(dict.fromkeys(url for r in rows if (url := manual_proxy_url(r))))
+    if mode not in {"pool", "cn_pool", "overseas_pool"}:
+        return []
+    region = "cn" if mode == "cn_pool" else "overseas" if mode == "overseas_pool" else None
+    config = {**config,
+              "manual_proxies": [r for r in config.get("manual_proxies") or []
+                  if r.get("enabled") and r.get("status") in {"ok", "ready"}
+                  and (region is None or proxy_region(r) == region)],
+              "proxy_pool_nodes": [r for r in config.get("proxy_pool_nodes") or []
+                  if region is None or proxy_region(r) == region]}
+    try:
+        return require_proxy_urls(config, capability="icp_ok" if mode == "cn_pool" else "global_ok")
+    except ProxyPoolError:
+        return []
 
 
 def auth_scope(credentials: dict) -> str:
@@ -87,7 +125,7 @@ class CollectorContext:
                 from app import hunter
                 shared_slot = getattr(hunter, "acquire_hunter_slot", None)
                 if shared_slot is not None:
-                    await shared_slot(self.repo, auth_scope(self.credentials), min_interval_seconds=8.0)
+                    await shared_slot(self.repo, hunter.hunter_key_scope(self.credentials.get("api_key", "")), min_interval_seconds=8.0)
             await self.repo.acquire_subdomain_source_slot(self.spec.id, self.spec.min_interval_seconds)
         else:
             await asyncio.sleep(max(0, self._next_at - time.monotonic()))
@@ -138,7 +176,7 @@ async def source_context(spec, config, credentials, repo=None, resolver=None, pr
         raise SourceFailure("PROXY_MODE_INVALID", "此来源不允许该代理模式")
     urls = proxy_routes(config, mode)
     if not urls:
-        raise SourceFailure("PROXY_UNAVAILABLE", "没有检测成功且符合区域要求的自建代理")
+        raise SourceFailure("PROXY_UNAVAILABLE", "没有检测成功且符合区域和能力要求的代理")
     async with httpx.AsyncClient(transport=ProxyPoolTransport(urls), timeout=10,
                                  trust_env=False, follow_redirects=False,
                                  headers={"User-Agent": "AssetWorkbench/2026.12", "Accept": "application/json"}) as client:

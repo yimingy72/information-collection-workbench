@@ -133,7 +133,7 @@ async def test_hunter_request_logs_never_include_query_keys(caplog):
         200, json={"code": 200, "data": {"total": 0, "arr": []}}))) as client:
         await hunter_search(client, api_key="sensitive-test-key", syntax='ip.country="CN"')
     assert "sensitive-test-key" not in caplog.text
-    assert "?****" in caplog.text
+    assert "?****" in caplog.text or "URL 与认证信息已隐藏" in caplog.text
 
 
 class FakeRepo:

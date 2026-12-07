@@ -838,11 +838,9 @@ async def stream_collection_results(
 async def create_subdomain_run(request: SubdomainRunRequest) -> SubdomainRunSummary:
     store = current_repo()
     config = await store.get_runtime_config()
-    _require_query_proxies(config)
-    if hasattr(store, "get_subdomain_source_settings"):
-        from app.subdomain_engine.transport import proxy_routes
-        if not proxy_routes(config, "pool"):
-            raise SourceFailure("PROXY_UNAVAILABLE", "请先配置并检测成功至少一个自建代理")
+    from app.subdomain_engine.transport import proxy_routes
+    if not proxy_routes(config, "pool"):
+        raise HTTPException(400, "没有可用代理，请先配置并检测成功至少一个通用代理")
     values = list(request.domains)
     if not values and request.source_run_ids:
         # API callers may submit only an ICP run id. Ignore malformed legacy

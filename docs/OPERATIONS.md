@@ -538,7 +538,7 @@ API / worker 启动会应用尚未执行的迁移。按表行数与配置摘要�
 
 只读检查 `/api/v1/proxy-pool/settings`（不应再 404/405）、`/api/v1/settings` 的 `proxy_summary`、`/api/v1/overview` 与两个 `/progress` 接口。预算库故障应暂停投资查询，不能出现“回退到进程内预算”；ICP 未验证手动入口会被拒绝，active 持久池则能通过 YMICP 准入。遥测未知总量为 null 是正常状态；子域内部队列尚未暴露时只显示持久化结果的计数。查看 `icp_lane_summary.auth_reasons` 及 YMICP diagnostics 中原因分组，区分正常认证续期和出口变更。
 
-离线基准使用 `python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`，JSON 保存固定夹具、基线 SHA、候选 SHA/dirty、逐次完整性集合 hash、实际模拟请求数与中位数。它验证核心代码在确定性 I/O 下的调度收益，并单列未修改子域容量的整体模型及 2546 页纯 ICP 冷缓存；真实 PostgreSQL 约束另用 `WORKBENCH_TEST_DATABASE_URL=..._test python -m pytest backend/tests -q` 验证。不得把模型倍数作为生产实测，仍需在点名授权目标与原数据库预算下验收。
+离线基准使用 `python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`，JSON 保存固定夹具、基线 SHA、候选 SHA/dirty、逐次企业 / 关系 / 主机 / HTTP 富化集合 hash、物理请求数和中位数。现回放真实执行旧 / 新子域引擎、CT 适配器、DNS / HTTP 队列和代理传输，企业 / ICP 完成后再移交 70 根域，最终等待全部 HTTP 刷写；不再用固定槽位下游模型代替引擎。场景 S 为 40 健康出口、10000 候选；2546 主体纯 ICP 冷缓存单独报告。外部 I/O、时钟、仓储为夹具，不是生产吞吐；PostgreSQL 约束另以两个数据库变量的全量测试验收，仍需点名授权的生产验证。
 
 ```bash
 cd /opt/asset-workbench
@@ -563,7 +563,7 @@ docker build -f Dockerfile.local -t asset-workbench-api:latest .
 docker compose -p asset-workbench up -d --no-build api worker
 ```
 
-确保本地前端构建目录已按原流程准备，且两个服务使用新镜像与相同 secret 配置。只读检查目录与旧设置的 configured 状态；不要打印内部 runtime_config，也不要为验收而实弹调用收费来源。没有可用自建代理时新任务被阻止；Hunter 需要显式 cn 区域标记，unknown 不自动归为国内，且不探测出口 IP。
+确保本地前端构建目录已按原流程准备，且两个服务使用新镜像与相同 secret 配置。只读检查目录与旧设置的 configured 状态；不要打印内部 runtime_config，也不要为验收而实弹调用收费来源。子域任务要求健康通用代理，可用已批准 global_ok 池；Hunter 仍要求显式 cn 的已验证国内业务入口，unknown 不归为国内，且不探测出口 IP。池节点地域为 region，手动入口为 region_hint；优先已知 region，否则使用已知 hint。检查 overview 的 routable / ready / cooling / probing / dead / disabled / cn_ready / global_ready，并确认未准入公开候选未混入 ICP 或 Hunter。
 
 验证与离线基准：
 
@@ -572,4 +572,4 @@ docker compose -p asset-workbench up -d --no-build api worker
 PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdomain_stream.py --repeats 3 --output /tmp/subdomain-stream-benchmark.json
 ```
 
-基准从 git 对象 34f8585 加载旧实现，输入 13 来源、20% 跨源重复与 50 ms HTTP 夹具，核对结果和 sources 并集零丢失；分别报告首条持久化、90% DNS 与全流程耗时。大批量 HTTP 占主导时总体吞吐仍受 20 并发约束，不承诺所有负载都达到 10 倍。DNS 记录 / SRV 回放单独核验旧 26 HTTP / 根、新 0 HTTP / 根。测试全部使用离线夹具；隔离数据库测试仍需 WORKBENCH_TEST_DATABASE_URL。
+单独子域流式基准从 git 对象 34f8585 加载旧实现，输入 13 来源、20% 跨源重复与 50 ms HTTP 夹具，核对结果和 sources 并集；新引擎按其夹具中的健康入口数伸缩，不再是两侧固定 20 槽对照，不承诺所有负载达到 10 倍。DNS 记录 / SRV 回放单独核验旧 26 HTTP / 根、新 0 HTTP / 根。整体闸门请使用上面的 benchmark_10x_replay，隔离库全量验证同时设置 WORKBENCH_TEST_DATABASE_URL 与 PROXY_SOURCES_TEST_DATABASE_URL，均指向临时 *_test 库，完成后停止并清理自建临时集群。

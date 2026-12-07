@@ -4,8 +4,8 @@
 Run: PYTHONPATH=backend python scripts/benchmark_subdomain_stream.py --repeats 3
 No upstream DNS/HTTP is performed. The old engine is loaded from a git object,
 not installed or executed from a downloaded source. HTTP fixture latency is
-50 ms with the same 20 workers in both engines. Report real ratios, not a 10x
-claim for workloads whose lower bound is total HTTP work / concurrency.
+50 ms; baseline has 20 workers, current scales from its one healthy tunnel.
+Report real ratios, not a 10x claim for every workload.
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from app import subdomains as current
 from app.subdomain_engine.collectors import DNSCollector
 from app.subdomain_engine.catalog import get_spec
 from app.subdomain_engine.transport import CollectorContext
+from app.subdomain_engine.pipeline import dynamic_http_concurrency
 
 
 class Repo:
@@ -123,7 +124,9 @@ async def record_requests(old):
 async def main(args):
     old = old_engine(args.baseline)
     report = {"baseline": args.baseline, "repeats": args.repeats, "sources": 13,
-              "http_fixture_ms": args.http_ms, "http_concurrency": 20, "network": "offline fixtures only",
+              "http_fixture_ms": args.http_ms,
+              "http_concurrency": {"baseline": old.HTTP_CONCURRENCY, "continuous": dynamic_http_concurrency(["http://offline.invalid:8080"])},
+              "network": "offline fixtures only",
               "record_queries": await record_requests(old), "workloads": []}
     for size in args.batch_sizes:
         runs = {"baseline": [], "continuous": []}

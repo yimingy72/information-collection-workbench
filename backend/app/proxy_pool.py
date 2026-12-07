@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -14,6 +15,7 @@ import httpx
 import certifi
 
 from app.icp_budget import IcpSharedRateLimited, retry_after_seconds
+from app.concurrency import shared_semaphore
 
 ICP_PROBE_URL = "https://beian.miit.gov.cn/"
 logger = logging.getLogger(__name__)
@@ -200,12 +202,20 @@ def manual_proxy_urls(config: dict[str, Any]) -> list[str]:
     ))
 
 
+def proxy_region(row: dict[str, Any]) -> str:
+    """Prefer a known canonical region, then the operator's legacy hint."""
+    return next((row[key] for key in ("region", "region_hint")
+                 if row.get(key) in {"cn", "overseas"}), "unknown")
+
+
 def managed_proxy_urls(config: dict[str, Any], capability: str = "icp_ok") -> list[str]:
     """Active nodes from the persisted Hunter/manual proxy pool."""
     return list(dict.fromkeys(
         url for row in config.get("proxy_pool_nodes") or []
         if row.get("status", "active") == "active"
+        if not row.get("disabled_at")
         if row.get("approved", True)
+        if capability != "global_ok" or not _cooldown_seconds(row)
         if (row.get("capabilities") or {}).get(capability, row.get("source", "hunter") in {"hunter", "manual"})
         if capability == "global_ok" or not str(row.get("url") or "").startswith("socks4:")
         if (url := str(row.get("url") or "").strip())
@@ -258,6 +268,9 @@ def requires_generic_probe(row: dict[str, Any]) -> bool:
 
 
 def require_proxy_urls(config: dict[str, Any], capability: str = "icp_ok") -> list[str]:
+    if capability == "global_ok":
+        config = {**config, "manual_proxies": [row for row in config.get("manual_proxies") or []
+                    if _proxy_status(row) in {"ok", "ready"} and not _cooldown_seconds(row)]}
     urls = list(dict.fromkeys([*manual_proxy_urls(config), *managed_proxy_urls(config, capability)]))
     if capability != "global_ok":
         urls = [url for url in urls if not url.startswith("socks4:")]
@@ -462,6 +475,26 @@ def proxy_http_transport(route: str, **kwargs: Any) -> httpx.AsyncBaseTransport:
     return httpx.AsyncHTTPTransport(proxy=route, verify=proxy_tls_context(), trust_env=False, **kwargs)
 
 
+class _PermitStream(httpx.AsyncByteStream):
+    """Retain the entry permit until the caller closes the response body."""
+
+    def __init__(self, stream, permit):
+        self.stream, self.permit = stream, permit
+        self.closed = False
+
+    async def __aiter__(self):
+        async for chunk in self.stream:
+            yield chunk
+
+    async def aclose(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                await self.stream.aclose()
+            finally:
+                self.permit.release()
+
+
 class ProxyPoolTransport(httpx.AsyncBaseTransport):
     """Round-robin persistent proxy connections; retry only connection failures."""
 
@@ -473,6 +506,8 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
             proxy_http_transport(route, limits=limits)
             for route in dict.fromkeys(routes)
         ]
+        # Shared across clients and simultaneous runs, not eight per client.
+        self.route_keys = ["proxy:http:" + hashlib.sha256(route.encode()).hexdigest() for route in dict.fromkeys(routes)]
         self.cooldown_until = [0.0] * len(self.transports)
         self.cursor = 0
 
@@ -484,10 +519,22 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
             index = (start + offset) % len(self.transports)
             if self.cooldown_until[index] > loop.time():
                 continue
+            permit = shared_semaphore(self.route_keys[index], 8)
+            await permit.acquire()
             try:
-                return await self.transports[index].handle_async_request(request)
+                response = await self.transports[index].handle_async_request(request)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
+                permit.release()
                 self.cooldown_until[index] = loop.time() + 15
+            except BaseException:
+                permit.release()
+                raise
+            else:
+                if response.is_closed:
+                    permit.release()
+                else:
+                    response.stream = _PermitStream(response.stream, permit)
+                return response
         raise httpx.ProxyError("代理池入口均连接失败或暂时冷却，请检查代理状态", request=request)
 
     async def aclose(self) -> None:

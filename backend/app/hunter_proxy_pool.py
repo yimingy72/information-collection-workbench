@@ -99,14 +99,11 @@ class HunterProxyPoolService:
         config = await self.repo.get_runtime_config()
         # The manual pool is the operator-confirmed domestic bootstrap. Public
         # generic nodes (even region=cn) are never eligible Hunter entrances.
-        config = {**config, "manual_proxies": [row for row in config.get("manual_proxies", [])
-                    if row.get("status") in {"ok", "ready"}
-                    and row.get("region", "cn") == "cn"],
-                  "proxy_pool_nodes": [row for row in config.get("proxy_pool_nodes", [])
-                    if row.get("region") == "cn" and row.get("approved")
-                    and row.get("capabilities", {}).get("icp_ok")]}
+        from app.subdomain_engine.transport import proxy_routes
         try:
-            routes = require_proxy_urls(config)
+            routes = proxy_routes(config, "cn_pool")
+            if not routes:
+                raise ProxyPoolError("没有检测成功且标注 cn 的国内代理")
         except ProxyPoolError as exc:
             raise HunterProxyPoolBlocked(
                 f"Hunter 请求需要走国内出口代理：{exc}"

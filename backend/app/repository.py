@@ -18,7 +18,8 @@ PROXY_POOL_FILTER_SQL = """WHERE ($1::text IS NULL OR n.status=$1)
     AND ($2::text IS NULL OR n.source=$2 OR EXISTS
          (SELECT 1 FROM proxy_node_sources s WHERE s.node_id=n.id AND s.source_id=$2))
     AND ($3::text IS NULL OR n.scheme=$3)
-    AND ($4::text IS NULL OR n.region=$4)
+    AND ($4::text IS NULL OR COALESCE(NULLIF(to_jsonb(n)->>'region','unknown'),
+         to_jsonb(n)->>'region_hint','unknown')=$4)
     AND ($5::text IS NULL OR n.capabilities->>$5='true')
     AND ($6::text IS NULL OR strpos(lower(n.url),lower($6))>0
          OR strpos(lower(n.source),lower($6))>0 OR EXISTS
@@ -1303,8 +1304,12 @@ class Repository(ScanTelemetryRepository):
                 ORDER BY n.created_at, n.id"""
         )
         managed_proxies = await self.pool.fetch(
-            "SELECT * FROM proxy_pool_nodes WHERE status='active' "
-            "ORDER BY last_ok_at DESC NULLS LAST, created_at, id"
+            """SELECT n.*, CASE
+                      WHEN b.cooldown_until IS NULL OR b.cooldown_until<=clock_timestamp() THEN 0
+                      WHEN NOT isfinite(b.cooldown_until) THEN 3600
+                      ELSE EXTRACT(EPOCH FROM b.cooldown_until-clock_timestamp()) END AS cooldown_seconds
+                 FROM proxy_pool_nodes n LEFT JOIN icp_egress_budgets b ON b.budget_key='proxy:'||n.id::text
+                WHERE n.status='active' ORDER BY n.last_ok_at DESC NULLS LAST, n.created_at, n.id"""
         )
         from app.subdomain_sources import SubdomainSourceService
         subdomain_api = await SubdomainSourceService(self).legacy_settings()

@@ -47,4 +47,7 @@ ALTER TABLE subdomain_results ADD COLUMN IF NOT EXISTS wildcard_reason text;
 CREATE INDEX IF NOT EXISTS subdomain_results_sources_gin ON subdomain_results USING gin(sources);
 
 -- User-confirmed routing hint only; never infer geography with an IP probe.
+-- 049 already owns proxy_pool_nodes.region; do not add a conflicting pool
+-- geography column. Readers prefer known region then legacy region_hint,
+-- treating an absent/unknown value as unknown (never implicitly domestic).
 ALTER TABLE manual_proxy_nodes ADD COLUMN IF NOT EXISTS region_hint text NOT NULL DEFAULT 'unknown';

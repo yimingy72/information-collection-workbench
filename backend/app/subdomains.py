@@ -24,6 +24,7 @@ import tldextract
 
 from app.concurrency import gather_cancel_on_error, shared_semaphore, supervise
 from app.repository import LeaseLost, Repository
+from app.subdomain_engine.transport import cool_http_host, http_host_slot, retry_seconds
 
 PASSIVE_TIMEOUT = 20.0
 PASSIVE_ATTEMPTS = 3
@@ -33,7 +34,7 @@ PROGRESS_INTERVAL_SECONDS = 0.4
 PROGRESS_BATCH_SIZE = 25
 PERSIST_BATCH_SIZE = 80
 DNS_CONCURRENCY = 64
-HTTP_CONCURRENCY = 20
+HTTP_CONCURRENCY = 160  # process cap; actual workers scale at four per healthy tunnel
 # Run a few root domains concurrently. DNS/HTTP semaphores below still cap
 # total outbound work, while preventing one large root from blocking all other
 # ICP-derived domains for the full duration of its scan.
@@ -818,8 +819,11 @@ async def probe_http(
                 address = checked.ips[0]
                 authority = f"[{address}]" if ":" in address else address
                 pinned_url = str(httpx.URL(current_url).copy_with(host=address))
-                async with client.stream("GET", pinned_url, headers={"Host": parsed.hostname},
+                async with http_host_slot(parsed.hostname), client.stream("GET", pinned_url, headers={"Host": parsed.hostname},
                                          extensions={"sni_hostname": parsed.hostname.encode()}) as response:
+                    if response.status_code == 429:
+                        cool_http_host(parsed.hostname, retry_seconds(response))
+                        return HttpProbe(url=current_url, status=429)
                     if response.is_redirect and redirect_count < 3:
                         location = response.headers.get("location", "")
                         if not location:

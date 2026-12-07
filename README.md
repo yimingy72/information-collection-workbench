@@ -164,7 +164,7 @@ ICP 每次企业尝试保留 80 秒预算，冷页面 / 热页面超时上限为
 
 每个主体的最终状态都会落库，不再只有成功路径：`pending`（排队 / 查询中）、`complete`（有备案记录）、`zero`（上游明确返回 total=0）、`failed`（补查后仍失败并附原因）。列表接口按 run_id 返回 `pending_state_count` / `complete_state_count` / `zero_state_count` / `failed_state_count` / `unknown_state_count`，五者之和等于 `all_count`；补查成功后失败计数随之下降。
 
-子域名候选必须经过 DNS 验证才入库，不按 10,000 个截断。FOFA / Hunter 仅配置后启用，只贡献候选名。最多 200 个主域名，进程共享根域名 / DNS / HTTP 并发为 5 / 128 / 20；HTTP 仅探测 80 / 443，逐跳验证公共 IP。打开任务先加载一页，运行中靠 SSE 增量，完成后按页搜索、筛选，导出时再取全量。
+子域名候选必须经过 DNS 验证才入库，不按 10,000 个截断。FOFA / Hunter 仅配置后启用，只贡献候选名。最多 200 个主域名，进程共享根域名 / DNS 并发为 5 / 128；HTTP 工人数按健康通用隧道数 ×4 动态计算，进程上限 160，每入口跨客户端最多 8 个连接（含正文读取），同一目标 host 串行且完成后至少间隔 0.4 秒，429 保持该 host 冷却、不换入口或协议重试。HTTP 仅探测 80 / 443，逐跳验证公共 IP。打开任务先加载一页，运行中靠 SSE 增量，完成后按页搜索、筛选，导出时再取全量。
 
 单个主域名的 DNS 预检持续失败时，仅暂停该主域名并记录“结果不完整”，其他主域名继续查询；取消或尚未执行完成的主域名不会计入已处理进度。DNS 预检失败不会被当作“没有泛解析”，数据库写入和任务租约故障仍会终止任务。
 
@@ -294,11 +294,13 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)；
 
 ## 子域名模块化引擎与密钥中心（迁移 050）
 
-子域名引擎位于 `app/subdomain_engine/`，保留 `app/subdomains.py` 的原有导出。来源按页流式产出，整次根域任务共用有界 DNS 队列（4096 / 128 并发）与独立 HTTP 队列（128 / 20 并发）；数据库中的 DNS 结果充当 HTTP 持久待办，慢站点不会挡住下一来源。常规 DNS / SRV 的 26 次 Alidns HTTP 已替换为系统异步 DNS；不使用硬编码公共 DNS。
+子域名引擎位于 `app/subdomain_engine/`，保留 `app/subdomains.py` 的原有导出。来源按页流式产出，整次根域任务共用有界 DNS 队列（4096 / 128 并发）与独立 HTTP 队列（容量 128 / 动态工人数、进程上限 160）；数据库中的 DNS 结果充当 HTTP 持久待办，慢站点不会挡住下一来源。常规 DNS / SRV 的 26 次 Alidns HTTP 已替换为系统异步 DNS；不使用硬编码公共 DNS。
 
-默认启用 crt.sh、CertSpotter、HackerTarget、RapidDNS、urlscan、Wayback、DNS 记录与 SRV。IP138、查子域、Robtex、MySSL、Racent、Chaos 数据集为可选实验源；站点元数据须显式 `checks=web_metadata`。OTX 与 DNSDumpster 必须配置官方 API Key；历史失效源仅在 retired 分组说明原因，不能启用。其他测绘 / 情报源见后端目录接口，缺少必填凭证时零外网请求。所有业务 HTTP 只用检测成功的手动代理，Hunter 仅接受用户标注 cn 的入口；unknown 不当作国内入口。
+默认启用 crt.sh、CertSpotter、HackerTarget、RapidDNS、urlscan、Wayback、DNS 记录与 SRV。IP138、查子域、Robtex、MySSL、Racent、Chaos 数据集为可选实验源；站点元数据须显式 `checks=web_metadata`。OTX 与 DNSDumpster 必须配置官方 API Key；历史失效源仅在 retired 分组说明原因，不能启用。其他测绘 / 情报源见后端目录接口，缺少必填凭证时零外网请求。子域名通用 HTTP 使用检测成功的手动入口及经两级测活、显式批准的 `global_ok` 持久池，支持通用 SOCKS4；overseas_pool 额外要求海外地域。Hunter 的 cn_pool 只接受明确国内的已验证手动入口或具有 `icp_ok` 的已批准非 SOCKS4 入口；unknown 不当作国内入口，公开通用候选不会因标注 cn 而进入 ICP / 天眼查 / Hunter。
 
 手动代理的原 POST / PUT `/api/v1/settings/manual-proxies[/{id}]` 兼容新增可选 `region_hint: cn|overseas|unknown`，由用户确认地域后设置；省略时保持原标记。不通过出口 IP 探测推断地域。
+
+049 的池节点地域列为 `region`，050 的手动入口列为 `region_hint`；读取优先采用有效 `region`，unknown / 缺省再读有效 hint，不把 unknown 当 cn。总览的 routable / ready / cooling / probing / dead / disabled 与 cn_ready / global_ready 同时覆盖两类池；未批准公开候选不计为可路由。Hunter 子域采集和代理池使用同一加密 Key 与 `hunter:<SHA256(key)>` 共享发送槽，URL-safe base64 查询不传时间范围。
 
 新增接口：
 

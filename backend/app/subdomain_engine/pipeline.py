@@ -23,6 +23,11 @@ class CollectionWarnings(list):
         self.incomplete = False
 
 
+def dynamic_http_concurrency(active_routes) -> int:
+    """Four workers per healthy tunnel, bounded by the process safety cap."""
+    return min(160, max(1, len(set(active_routes)) * 4))
+
+
 @dataclass
 class HostState:
     sources: set
@@ -34,12 +39,13 @@ class HostState:
 
 
 class StreamingPipeline:
-    def __init__(self, repo, run_id, root, options, lease_id, *, api=None, resolver=None, probe_client=None):
+    def __init__(self, repo, run_id, root, options, lease_id, *, api=None, resolver=None, probe_client=None, active_routes=()):
         from app import subdomains
         self.api = api or subdomains
         self.repo, self.run_id, self.root, self.options, self.lease_id = repo, run_id, root, options, lease_id
         self.resolver = resolver or system_resolver()
         self.probe_client = probe_client
+        self.http_concurrency = dynamic_http_concurrency(active_routes)
         self.dns_queue = asyncio.Queue(maxsize=4096)
         self.http_queue = asyncio.Queue(maxsize=128)
         self.hosts = {}
@@ -165,6 +171,8 @@ class StreamingPipeline:
                 await asyncio.sleep(0.02)
 
     async def http_worker(self):
+        # The shared cap covers all roots/runs; each run sizes workers from
+        # its healthy tunnels and each transport also limits entry connections.
         semaphore = shared_semaphore("subdomain:http", self.api.HTTP_CONCURRENCY)
         while True:
             host = await self.http_queue.get()
@@ -213,7 +221,7 @@ class StreamingPipeline:
 
         workers = [self.dns_worker() for _ in range(128)] + [periodic_flush()]
         if self.http_enabled:
-            workers += [self.http_feeder()] + [self.http_worker() for _ in range(self.api.HTTP_CONCURRENCY)]
+            workers += [self.http_feeder()] + [self.http_worker() for _ in range(self.http_concurrency)]
         try:
             await supervise(produce_and_drain(), workers)
         except asyncio.CancelledError:
@@ -226,18 +234,15 @@ class StreamingPipeline:
 
 async def collect_subdomains(repo, run_id, domains, options, *, lease_id):
     from app import subdomains as api
-    from app.proxy_pool import ProxyPoolTransport, require_proxy_urls
+    from app.proxy_pool import ProxyPoolTransport
     from app.subdomain_sources import SubdomainSourceService
     warnings = CollectionWarnings()
     config = await repo.get_runtime_config()
-    # No HTTP path may silently become direct. Even DNS-only task creation
-    # follows the product's requirement for a ready manually configured pool.
+    # All HTTP uses the same healthy general pool, including the legacy facade.
     urls = proxy_routes(config, "pool")
     legacy = not hasattr(repo, "get_subdomain_source_settings")
-    if legacy:
-        urls = require_proxy_urls(config)
     if not urls:
-        raise SourceFailure("PROXY_UNAVAILABLE", "没有检测成功的自建代理，已阻止新查询")
+        raise SourceFailure("PROXY_UNAVAILABLE", "没有检测成功的通用代理，已阻止新查询")
     selected, skipped = ([], []) if legacy else await SubdomainSourceService(repo).select(options)
     if hasattr(repo, "set_subdomain_source_selection"):
         await repo.set_subdomain_source_selection(run_id, selected, skipped, lease_id=lease_id)
@@ -259,7 +264,7 @@ async def collect_subdomains(repo, run_id, domains, options, *, lease_id):
                         processed += 1
                         await repo.update_subdomain_progress(run_id, processed, len(domains), discovered, "collecting", lease_id=lease_id)
                         return
-                pipeline = StreamingPipeline(repo, run_id, root, opts, lease_id, api=api, probe_client=probe_client)
+                pipeline = StreamingPipeline(repo, run_id, root, opts, lease_id, api=api, probe_client=probe_client, active_routes=urls)
                 producers = []
                 if options.get("brute_force", True):
                     words = api.COMMON_PREFIXES if legacy else dictionary_words(options.get("dictionary", "small"))
