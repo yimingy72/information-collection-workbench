@@ -164,7 +164,7 @@ class HTTPCollector(BaseSubdomainCollector):
                 total, size = int(data.get("size") or 0), 1000
             else:
                 from app.hunter import (hunter_search, hunter_balance, hunter_key_scope,
-                                        available_hunter_points, HunterQuotaError)
+                                        available_hunter_points, HunterError, HunterQuotaError)
                 # ctx has get(); all Hunter internal requests therefore share
                 # this source budget and use the strict cn_pool transport.
                 try:
@@ -179,14 +179,21 @@ class HTTPCollector(BaseSubdomainCollector):
                             await repo.hunter_budget_observe(scope, available, checkpoint=checkpoint)
                         if not await repo.reserve_hunter_budget(scope, 50):
                             raise HunterQuotaError("Hunter 当日共享采集预算不足")
+                    consumed_points = None
                     try:
                         data = await hunter_search(ctx, key=creds["api_key"], syntax=f'domain="{root}"',
                                                    page=page, page_size=50)
+                        consumed_points = data.get("consumed_points")
+                    except HunterError as exc:
+                        consumed_points = exc.consumed_points
+                        raise
                     finally:
                         if repo is not None:
-                            await repo.settle_hunter_budget(scope, 50)
+                            await repo.settle_hunter_budget(scope, 50, consumed_points=consumed_points)
                 except SourceFailure:
                     raise
+                except HunterError as exc:
+                    raise SourceFailure("BUSINESS_ERROR", str(exc)) from None
                 except Exception:
                     raise SourceFailure("BUSINESS_ERROR", "Hunter 账户、额度或国内出口验证失败") from None
                 records, total, size = data["arr"], data["total"], 50

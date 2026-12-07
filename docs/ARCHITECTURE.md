@@ -54,6 +54,10 @@
 
 Hunter helper 统一 URL-safe base64、is_web=3 和无时间范围请求，但上游仍可能按权益积分计费。40204 不等于免费积分用尽。发送槽和日账本跨代理 / 子域名共用；观测前记录累计预留 / 在途检查点，校准时扣除旧在途与新增预留，并保留每日累计预留上限。崩溃的未知收费仍保守计费，不因余额刷新或重启清账。
 
+迁移 053 只增加 Hunter 账本 `confirmed_spent` 与 `settlement_adjustment`，不回填或清空历史预算。`reserved` 累计本地预留，`spent` 保守占用含在途 / 未知收费；`consume_quota` 明确消耗才增加 `confirmed_spent`，已知零扣费 40201 或明确部分消耗可修正本次占用。余额检查点保存 `(reserved,in_flight,settlement_adjustment)`，同时扣除新增预留和期间发生的结算差额，避免并发退款被快照再次扣减。两个 Hunter 消费路径共用该结算方法，finally 清除在途，错误释放查询租约；未知结果保留保守占用。
+
+Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算操作符）。`HunterError` 携带业务码、已知消费数和退避时间；展示保留脱敏 message，HTTP 429 共享冷却取 60 秒与 Retry-After 较大者并结束当前请求。天眼查能力检测与正式搜索同用 V3 POST；探测失败只撤销相应能力，日志区分 HTTP 方法错误与地域 / 登录限制，不改通用节点健康判定。
+
 ## 企业与 ICP 数据流
 
 1. `POST /api/v1/collection-runs` 检查可用代理，创建排队任务并立即返回。

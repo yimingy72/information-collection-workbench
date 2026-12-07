@@ -55,13 +55,13 @@ def test_general_pool_feeds_subdomains_but_never_icp_or_domestic_hunter():
 
 
 @pytest.mark.asyncio
-async def test_all_fifty_migrations_run_in_order_and_are_idempotent(pg_repo):
+async def test_all_migrations_run_in_order_and_are_idempotent(pg_repo):
     files = sorted(p.name for p in pg_repo.migration_dir.glob("*.sql"))
-    assert [int(name[:3]) for name in files] == list(range(1, 53))
+    assert [int(name[:3]) for name in files] == list(range(1, 54))
     applied = await pg_repo.pool.fetch("SELECT filename FROM schema_migrations ORDER BY filename")
     assert [r["filename"] for r in applied] == files
     await pg_repo.migrate()
-    assert await pg_repo.pool.fetchval("SELECT count(*) FROM schema_migrations") == 52
+    assert await pg_repo.pool.fetchval("SELECT count(*) FROM schema_migrations") == 53
     assert await pg_repo.pool.fetchval("SELECT column_default FROM information_schema.columns "
                                       "WHERE table_schema=current_schema() AND table_name='manual_proxy_nodes' "
                                       "AND column_name='region_hint'") == "'unknown'::text"

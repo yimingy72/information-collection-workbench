@@ -293,6 +293,12 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 - 清理只删除 `disabled_at` 超过 `cleanup_days` 的 dead 节点，不清理 `icp_egress_budgets` 历史。
 - 如果 Hunter 返回 403，检查出口是否在国内；如果返回“没有可用代理”，先在手动代理区添加并检测一个国内出口。
 
+请求 / 记账独立热修（迁移 053）：空输入、超过 5 个 OR 的输入在本地拒绝且不预留积分；40201 保留“语法最大支持5个或连接符”等脱敏原文，已知零扣费时释放本次预算占用。检查 `hunter_daily_budgets` 的 `reserved`（累计本地预留）、`spent`（含在途 / 未知结果的保守占用）、`confirmed_spent`（仅 053 后有明确消费字段的实际消耗）与 `in_flight`；历史预留不能当成已确认实际收费。未知消费不自动退款。HTTP 429 使用至少 60 秒或更长 Retry-After 的共享延后，当前调用不继续分页或重试。
+
+天眼查探测日志的 HTTP 405 表示方法 / 端点错误，当前统一使用 V3 POST、`Version: TYC-Web` 与单条“小米”请求体；419 / bannedLocation / 301000 记受限，302004 不授予天眼查能力。本地样本回放仅发送一次，能力失败不将已证实通用健康的节点判死。该修复不改变采集、筛选、准入或出口切换行为。
+
+升级前结束旧版本在途请求，再用 `Dockerfile.local` 重建 api / worker 并应用 053；compose bake 失败时直接 `docker build -f Dockerfile.local`。只新增账本字段，不清额度、历史或冷却；无前端变更。验收使用临时 `*_test` PostgreSQL 和 HTTP 样本，不访问生产接口或花费积分。
+
 ### 精选来源与两级检测（迁移 049）
 
 `GET /api/v1/proxy-sources` 查看高产公开聚合与 Hunter 两个固定渠道的配置、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。超时 ProxyScrape 与低效备用渠道已移除，历史任务保留。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。

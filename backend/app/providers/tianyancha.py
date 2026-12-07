@@ -18,7 +18,7 @@ from app.settings import settings
 
 logger = logging.getLogger(__name__)
 
-SEARCH_URL = "/cloud-tempest/web/searchCompanyV4"
+SEARCH_URL = "/cloud-tempest/web/searchCompanyV3"
 INVEST_URL = "/cloud-company-background/company/investListV2"
 PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
 

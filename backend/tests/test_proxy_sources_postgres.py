@@ -158,7 +158,7 @@ async def test_hunter_budget_and_slots_shared_across_callers_and_persisted(pg_re
     checkpoint = await repo.hunter_budget_checkpoint(scope)
     await repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
     assert await repo.hunter_budget_remaining(scope) == 450  # 50 outstanding still protected
-    assert (await repo.hunter_budget_checkpoint(scope)) == (50, 50)
+    assert (await repo.hunter_budget_checkpoint(scope)) == (50, 50, 0)
     await repo.cooldown_hunter(scope, 60)
     assert await repo.reserve_hunter_slot(scope, 8) >= 59
 

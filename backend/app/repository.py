@@ -2317,14 +2317,14 @@ class Repository(ScanTelemetryRepository):
                RETURNING GREATEST(0,EXTRACT(EPOCH FROM next_at-clock_timestamp())-$2)""", scope, interval)
         return float(delay or 0)
 
-    async def hunter_budget_checkpoint(self, scope: str) -> tuple[int, int]:
+    async def hunter_budget_checkpoint(self, scope: str) -> tuple[int, int, int]:
         row = await self.pool.fetchrow(
-            """SELECT spent,in_flight FROM hunter_daily_budgets
+            """SELECT reserved,in_flight,settlement_adjustment FROM hunter_daily_budgets
                WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope)
-        return (row["spent"], row["in_flight"]) if row else (0, 0)
+        return (row["reserved"], row["in_flight"], row["settlement_adjustment"]) if row else (0, 0, 0)
 
     async def hunter_budget_observe(self, scope: str, remaining: int,
-                                    *, checkpoint: tuple[int, int] | None = None) -> None:
+                                    *, checkpoint: tuple[int, int, int] | None = None) -> None:
         from app.settings import settings
         # The remote snapshot is authoritative, including recovery from an
         # old false zero. Deduct requests that were outstanding when it began
@@ -2334,9 +2334,10 @@ class Repository(ScanTelemetryRepository):
                ON CONFLICT(scope,budget_day) DO UPDATE SET
                  remaining=LEAST(GREATEST(0,$5-hunter_daily_budgets.spent), GREATEST(0,$2 - CASE WHEN $3::int IS NULL
                    THEN hunter_daily_budgets.in_flight
-                   ELSE $4 + GREATEST(0,hunter_daily_budgets.spent-$3) END))""",
+                   ELSE $4 + GREATEST(0,hunter_daily_budgets.reserved-$3)
+                     + hunter_daily_budgets.settlement_adjustment-$6 END))""",
             scope, max(0, remaining), checkpoint[0] if checkpoint else None, checkpoint[1] if checkpoint else 0,
-            settings.hunter_daily_max_points)
+            settings.hunter_daily_max_points, checkpoint[2] if checkpoint else 0)
 
     async def hunter_budget_remaining(self, scope: str) -> int | None:
         return await self.pool.fetchval(
@@ -2350,10 +2351,17 @@ class Repository(ScanTelemetryRepository):
                RETURNING TRUE""", scope, points)
         return bool(result)
 
-    async def settle_hunter_budget(self, scope: str, points: int) -> None:
+    async def settle_hunter_budget(self, scope: str, points: int,
+                                  *, consumed_points: int | None = None) -> None:
+        if consumed_points is not None and (type(consumed_points) is not int or consumed_points < 0):
+            raise ValueError("Hunter 实际消耗必须是非负整数或未知")
         await self.pool.execute(
-            """UPDATE hunter_daily_budgets SET in_flight=GREATEST(0,in_flight-$2)
-               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope, points)
+            """UPDATE hunter_daily_budgets SET in_flight=GREATEST(0,in_flight-$2),
+                 confirmed_spent=confirmed_spent+COALESCE($3::int,0),
+                 settlement_adjustment=settlement_adjustment+COALESCE($3::int-$2,0),
+                 spent=GREATEST(0,spent+COALESCE($3::int-$2,0)),
+                 remaining=GREATEST(0,remaining-COALESCE($3::int-$2,0))
+               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope, points, consumed_points)
 
     async def cooldown_hunter(self, scope: str, seconds: float) -> None:
         await self.pool.execute(
