@@ -87,8 +87,9 @@ def load_inventory() -> AuthorizedInventory:
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+                    or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
                     or info.st_size > MAX_INVENTORY_BYTES or not readonly_mount(stream.fileno())):
-                raise InvalidInventory("授权清单须为运维所有、只读挂载的普通文件，且不超过 1 MB")
+                raise InvalidInventory("授权清单须为运维所有、其他账号不可写、只读挂载的普通文件，且不超过 1 MB")
             raw = stream.read(MAX_INVENTORY_BYTES + 1)
         if len(raw) > MAX_INVENTORY_BYTES:
             raise InvalidInventory("服务端授权清单超过 1 MB")

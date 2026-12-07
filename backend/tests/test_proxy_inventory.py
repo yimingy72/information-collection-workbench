@@ -135,6 +135,10 @@ def test_loader_rejects_symlink_bad_file_and_invalid_authorization(fixture, monk
     with pytest.raises(InvalidInventory):
         load_inventory()
     monkeypatch.setattr(settings, "proxy_inventory_file", str(path))
+    path.chmod(0o666)
+    with pytest.raises(InvalidInventory, match="其他账号不可写"):
+        load_inventory()
+    path.chmod(0o400)
     node = inventory_node()
     del node["authorization"]
     install([node])
