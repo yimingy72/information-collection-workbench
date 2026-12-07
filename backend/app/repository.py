@@ -1316,6 +1316,16 @@ class Repository(ScanTelemetryRepository):
 
     async def get_runtime_config(self) -> dict[str, Any]:
         sessions = await self.pool.fetch("SELECT provider, cookie, expires_at, updated_at FROM provider_sessions")
+        proxies = await self.get_proxy_runtime_config()
+        from app.subdomain_sources import SubdomainSourceService
+        subdomain_api = await SubdomainSourceService(self).legacy_settings()
+        return {
+            "sessions": {row["provider"]: dict(row) for row in sessions},
+            **proxies,
+            "subdomain_api": dict(subdomain_api) if subdomain_api else {},
+        }
+
+    async def get_proxy_runtime_config(self) -> dict[str, Any]:
         # Subtracting an infinite timestamp raises DatetimeFieldOverflowError and
         # used to take this whole endpoint down with a 500. Only a finite future
         # cooldown has a remaining time: a missing budget row and the "never
@@ -1340,14 +1350,10 @@ class Repository(ScanTelemetryRepository):
                  FROM proxy_pool_nodes n LEFT JOIN icp_egress_budgets b ON b.budget_key='proxy:'||n.id::text
                 WHERE n.status='active' ORDER BY n.latency_ms NULLS LAST, n.last_ok_at DESC NULLS LAST, n.created_at, n.id"""
         )
-        from app.subdomain_sources import SubdomainSourceService
-        subdomain_api = await SubdomainSourceService(self).legacy_settings()
         return {
-            "sessions": {row["provider"]: dict(row) for row in sessions},
             "manual_proxies": [dict(row) for row in manual_proxies],
             "proxy_pool_nodes": [dict(row) for row in managed_proxies],
             "proxy_pool": "manual",
-            "subdomain_api": dict(subdomain_api) if subdomain_api else {},
         }
 
     async def update_serverless_proxy(self, config: dict[str, Any]) -> asyncpg.Record:

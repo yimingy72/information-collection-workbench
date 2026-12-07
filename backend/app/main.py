@@ -506,7 +506,7 @@ async def run_query(request: CollectionRequest) -> QueryResponse:
     store = current_repo()
     config = await store.get_runtime_config()
     _require_query_proxies(config)
-    providers = build_providers(request.providers, config)
+    providers = build_providers(request.providers, config, store.get_proxy_runtime_config)
     payload = json.loads(request.model_dump_json())
     run_id = await store.create_run(payload)
     await store.start_sync(run_id)

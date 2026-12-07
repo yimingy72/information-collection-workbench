@@ -371,3 +371,7 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)；
 
 
 批量导入 `/settings/manual-proxies/batch-import` 与 `/proxy-pool/manual` 新增 `only_healthy` 布尔参数（API 默认 false 兼容旧客户端，界面批量导入默认 true）；响应 `failed` 区分测活未通过 / 未验证的新候选与已存在项。共享冷却或数据库不可用不会删除既有手动配置。
+
+### 运行中的天眼查入口恢复
+
+企业查询按需刷新代理资格快照，同一 provider 最多每秒读取一次精简代理配置。原配置入口通过正常 tyc_ok 检测后可以参与尚未完成的任务；未验证入口不获准加入。企业及分页并发随当前可用容量补位，仍受既有全源上限约束，投资每入口 50/min 预算与冷却不重置。
