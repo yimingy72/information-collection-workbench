@@ -4,7 +4,8 @@ import {
   RightOutlined,
 } from "@ant-design/icons";
 import { Progress } from "antd";
-import { Countdown, Pill, number } from "./ui";
+import { Countdown, Pill, isTerminal, number } from "./ui";
+import type { Tone } from "./ui";
 import type { HistoryKind, Pipeline, Run, SubdomainRun } from "../types";
 
 const units: Record<string, string> = {
@@ -19,6 +20,22 @@ const units: Record<string, string> = {
   http_request: "请求",
   http_requests: "请求",
   request: "请求",
+};
+
+const stageStates: Record<string, [string, Tone]> = {
+  complete: ["已完成", "success"],
+  succeeded: ["已完成", "success"],
+  incomplete: ["部分完成", "warning"],
+  partial: ["部分完成", "warning"],
+  failed: ["失败", "danger"],
+  running: ["处理中", "info"],
+  draining: ["处理中", "info"],
+  cooling: ["冷却等待", "warning"],
+  waiting: ["冷却等待", "warning"],
+  skipped: ["已跳过", "neutral"],
+  pending: ["等待中", "neutral"],
+  queued: ["等待中", "neutral"],
+  cancelled: ["已取消", "neutral"],
 };
 
 export function PipelineMonitor({
@@ -56,8 +73,9 @@ export function PipelineMonitor({
       <div className="pipeline-stages">
         {pipeline?.stages.length
           ? pipeline.stages.map((stage, index) => {
-              const complete = stage.status === "succeeded";
-              const active = ["running", "waiting"].includes(stage.status);
+              const [label, tone] = stageStates[stage.status] ?? ["等待中", "neutral"];
+              const complete = tone === "success";
+              const active = ["running", "draining"].includes(stage.status);
               const percent =
                 stage.total_known && stage.total
                   ? Math.min(100, (stage.completed / stage.total) * 100)
@@ -102,35 +120,12 @@ export function PipelineMonitor({
                   <Progress
                     percent={percent ?? 0}
                     showInfo={false}
-                    strokeWidth={4}
+                    size="small"
                     status={stage.status === "failed" ? "exception" : "normal"}
                   />
                   <div className="stage-footer">
-                    <Pill
-                      tone={
-                        complete
-                          ? "success"
-                          : active
-                            ? "info"
-                            : stage.status === "failed"
-                              ? "danger"
-                              : stage.status === "partial"
-                                ? "warning"
-                                : "neutral"
-                      }
-                      pulse={active && !stale}
-                    >
-                      {complete
-                        ? "已完成"
-                        : stage.status === "partial"
-                          ? "部分完成"
-                          : stage.status === "failed"
-                            ? "失败"
-                            : stage.status === "cancelled"
-                              ? "已取消"
-                              : active
-                                ? "处理中"
-                                : "等待中"}
+                    <Pill tone={tone} pulse={active && !stale && !isTerminal(run.status)}>
+                      {label}
                     </Pill>
                     <span className="numeric">
                       {rate == null
@@ -165,8 +160,12 @@ export function PipelineMonitor({
       </div>
       <div className="pipeline-footnote">
         <span>
-          {pipeline?.completeness.complete
-            ? "所有已发现条目均完成完整性核对"
+          {isTerminal(run.status)
+            ? pipeline?.completeness.complete
+              ? "完整性核对通过"
+              : pipeline
+                ? `已结束 · ${number(pipeline.completeness.incomplete_items + pipeline.completeness.pending_items)} 项不完整`
+                : "已结束 · 完整性快照尚未提供"
             : `完整性核对中 · ${pipeline ? `${number(pipeline.completeness.pending_items)} 项待处理，${number(pipeline.completeness.incomplete_items)} 项不完整` : "以最终快照与备案 total 核对为准"}`}
         </span>
         {pipeline?.pool && (

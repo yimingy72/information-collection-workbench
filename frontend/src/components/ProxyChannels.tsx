@@ -98,6 +98,7 @@ export function ProxyChannels({
             已获取 <b>{number(run.fetched)}</b> · 握手通过{" "}
             <b>{number(run.stage1_ok)}</b> · TLS 通过{" "}
             <b>{number(run.tls_ok)}</b> · 新增 <b>{number(run.added)}</b>
+            {run.rejected != null && <> · 未通过 <b>{number(run.rejected)}</b></>}
           </span>
           <small>{run.phase ?? run.message}</small>
           {runError && <span className="field-error">{runError}</span>}

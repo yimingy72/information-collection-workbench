@@ -77,18 +77,16 @@ ICP_PAGINATION_RECOVERY_PASSES = 1
 ICP_EMPTY_RESULT_RECOVERY_PASSES = 1
 
 
-# Preserve the original global request budget while spreading work over nodes.
-# The database still caps ICP at 40 live page leases across all processes; this
-# only controls how many companies API/worker schedule in one batch.
-ICP_CONCURRENCY = _env_int("ICP_CONCURRENCY", 40, minimum=1, maximum=40)
+# Local scheduling safety cap; PostgreSQL computes the shared capacity from
+# verified entries (or a smaller configured limit). Per-entry budgets stay fixed.
+ICP_CONCURRENCY = _env_int("ICP_CONCURRENCY", settings.icp_global_max_inflight or 256, minimum=1, maximum=256)
 # Per-lane throttle values are environment-backed:
 # settings.icp_proxy_request_gap_seconds and settings.icp_batch_pause_seconds.
 # The defaults preserve the original 0.4s gap and 8s post-burst pause. The
 # PostgreSQL shared budget still caps every egress at 5 pages / 8s.
-# First page of a cold proxy session must finish JSL + captcha + query.
-# 48-50s still 504s the handshake and starts a timeout/retry storm. 90s lets
-# the first request on a lane finish warm; later warm pages return in 3-4s.
-ICP_PAGE_TIMEOUT_SECONDS = 90
+# Drop slow cold handshakes before they pin a lane for almost a minute.
+# The adapter has the same bounded lifetime; hot pages retain a smaller timeout.
+ICP_PAGE_TIMEOUT_SECONDS = settings.icp_page_timeout_seconds
 ICP_WARM_PAGE_TIMEOUT_SECONDS = 20
 # YMICP labels a page cold when the session still pays JSL + captcha + 创宇盾;
 # those pages routinely take 18-43s. Without upstream diagnostics we use the
@@ -101,7 +99,7 @@ ICP_COMPANY_RETRY_BACKOFF_SECONDS = max(0.0, settings.icp_company_retry_backoff_
 # the surviving lanes. A first-round failure is usually a lost proxy or
 # clearance race, and the second round uses a fresh generation/session.
 ICP_COMPANY_RETRY_ROUNDS = max(0, int(settings.icp_company_retry_rounds))
-ICP_RATE_LIMIT_MAX_PAUSES = 2
+ICP_RATE_LIMIT_MAX_PAUSES = settings.icp_rate_limit_max_pauses
 # Bounded re-entry for enterprises that only met the run-wide cooldown.
 # Without this a 429 wave permanently dropped every queued enterprise that
 # happened to be between two awaits when the cooldown was armed.
@@ -141,7 +139,7 @@ ICP_PROBE_CONCURRENCY = _env_int(
 ICP_WARMUP_ENABLED = True
 ICP_WARMUP_CONCURRENCY = _env_int("ICP_WARMUP_CONCURRENCY", 4, minimum=1, maximum=32)
 ICP_WARMUP_TIMEOUT_SECONDS = _env_float(
-    "ICP_WARMUP_TIMEOUT_SECONDS", 60.0, minimum=5.0, maximum=300.0
+    "ICP_WARMUP_TIMEOUT_SECONDS", 30.0, minimum=5.0, maximum=300.0
 )
 
 class IcpPageError(RuntimeError):
@@ -355,27 +353,12 @@ class _IcpLaneAdjustment:
 
 
 class _IcpLaneController:
-    """Feedback controller: live ICP lanes follow the cold-page ratio.
+    """Live lanes follow avoidable TTL expiry pressure, not raw cold pages.
 
-    YMICP's captcha authentication lives 20 seconds / 5 uses. When the pool
-    runs more lanes than that budget can sustain, each lane only gets a page
-    every ``lanes / throughput`` seconds, so most pages find the session
-    expired and pay JSL + captcha again -- slower pages, more cold pages. The
-    2026-12 deployment (70 socks5 exits, 40 lanes, 2546 companies) measured
-    exactly that: 1005 cold pages (38%) in 14-16 s and 1629 warm pages (62%)
-    in 3.5 s, i.e. one page per lane every 19.3 s against a 20 s auth TTL.
-
-    A sliding window of ``window`` page kinds drives the lane count:
-
-    * cold ratio above ``cold_ratio_high`` -> lanes x 0.8 (floor, at least 1);
-    * cold ratio below ``cold_ratio_low`` while the queue is backed up and no
-      lane was idle recently -> lanes x 1.25 (capped at ``ceiling``);
-    * anything else leaves the count alone.
-
-    Adjustments are debounced by ``adjust_interval_seconds`` and the count is
-    always clamped to ``[1, ceiling]``. ``ceiling`` is the pool width
-    (``min(ICP_CONCURRENCY, lane count)``). With ``enabled=False`` the count
-    never leaves the ceiling, i.e. the previous fixed-lane behaviour.
+    The caller maps only explicit auth_reason=ttl to a pressure sample. Normal
+    initial / use renewal and unknown slow pages contribute zero pressure.
+    Above HIGH shrink x0.8; below LOW with saturated backlog grow x1.25.
+    Decisions require a full window, are debounced, and stay within the pool.
     """
 
     def __init__(
@@ -571,8 +554,10 @@ class _IcpProxyPoolScheduler:
         failure_decay_seconds: float | None = None,
         probe: Callable[[str], Awaitable[None]] | None = None,
         wait_for_activation: bool = False,
+        route_latencies: dict[str, int] | None = None,
     ) -> None:
         self.routes = [route for route in routes if route]
+        self.route_latencies = [(route_latencies or {}).get(route, 999999) for route in self.routes]
         self.egresses = list(dict.fromkeys(self.routes))
         egress_index = {egress: index for index, egress in enumerate(self.egresses)}
         self.budget_indices = [egress_index[route] for route in self.routes]
@@ -628,6 +613,8 @@ class _IcpProxyPoolScheduler:
         self.next_request_at = [0.0 for _ in self.egresses]
         self.successful = [False for _ in self.egresses]
         self.health = [_EgressHealth() for _ in self.egresses]
+        self.rate_limit_strikes = [0 for _ in self.egresses]
+        self.rate_limit_isolated = set()
         self.probe_locks = [asyncio.Lock() for _ in self.egresses]
         # Per-lane state.
         self.generations = [0 for _ in self.routes]
@@ -656,6 +643,7 @@ class _IcpProxyPoolScheduler:
         return sum(
             1 for budget in self._budgets()
             if self.health[budget].state != "dead"
+            and budget not in self.rate_limit_isolated
         )
 
     def is_live_route(self, route: str) -> bool:
@@ -664,7 +652,7 @@ class _IcpProxyPoolScheduler:
         except ValueError:
             return False
         budget = self.budget_indices[index]
-        return self.health[budget].state != "dead"
+        return self.health[budget].state != "dead" and budget not in self.rate_limit_isolated
 
     def _decay_failures(self, health: _EgressHealth, now: float) -> None:
         """Forget failures older than the decay window; keep dead exits dead.
@@ -699,6 +687,7 @@ class _IcpProxyPoolScheduler:
             self.lane_ready[index]
             and not self.busy[index]
             and self.health[budget].state != "dead"
+            and budget not in self.rate_limit_isolated
             and self.used[budget] < self.request_limit
             and max(self.cooldown_until[budget], self.next_request_at[budget]) <= now
         )
@@ -710,7 +699,7 @@ class _IcpProxyPoolScheduler:
 
     def _probe_due(self, index: int, now: float) -> bool:
         budget = self.budget_indices[index]
-        if self.busy[index]:
+        if self.busy[index] or budget in self.rate_limit_isolated:
             return False
         health = self.health[budget]
         # A skipped probe (shared cooling / DB unavailable) must not hot-loop:
@@ -925,7 +914,8 @@ class _IcpProxyPoolScheduler:
         """
         first_lane: dict[int, int] = {}
         for index, budget in enumerate(self.budget_indices):
-            first_lane.setdefault(budget, index)
+            if budget not in self.rate_limit_isolated:
+                first_lane.setdefault(budget, index)
         return list(first_lane.values())
 
     def _begin_recovery_sweep(self) -> bool:
@@ -962,11 +952,10 @@ class _IcpProxyPoolScheduler:
             swept = f"已重新探测 {self.recovery_swept} 个出口，均不可用；"
         else:
             swept = ""
-        # Only connection-level death reaches this point: an upstream 429 now
-        # sets a cooldown and never disables an exit for the run, so the error
-        # no longer needs a "retired by 429" branch.
+        isolated = f"另有 {len(self.rate_limit_isolated)} 个入口因重复真实 429 在本轮隔离；" if self.rate_limit_isolated else ""
         return IcpEgressUnavailable(
             f"ICP 代理出口均已失效（连续失败达到阈值），已停止选路；"
+            f"{isolated}"
             f"{swept}"
             f"{self.probe_first_seconds:g} 秒后开始恢复探测，"
             f"失败按指数退避至 {self.recovery_seconds:g} 秒"
@@ -981,6 +970,8 @@ class _IcpProxyPoolScheduler:
             sweep = False
             async with self.condition:
                 now = asyncio.get_running_loop().time()
+                if len(self.rate_limit_isolated) == len(self.egresses):
+                    raise IcpPageError("所有 ICP 入口均因重复真实 429 在本轮隔离，请等待上游恢复")
                 self._recycle_exhausted(now)
                 if preferred_index is not None and 0 <= preferred_index < len(self.routes):
                     if self._ready(preferred_index, now):
@@ -994,8 +985,10 @@ class _IcpProxyPoolScheduler:
                         # when the hot set is busy, cooling or out of quota.
                         hot = sorted(
                             (i for i in range(len(self.routes)) if self.lane_ready[i]
-                             and self.health[self.budget_indices[i]].state != "dead"),
+                             and self.health[self.budget_indices[i]].state != "dead"
+                             and self.budget_indices[i] not in self.rate_limit_isolated),
                             key=lambda i: (self.health[self.budget_indices[i]].state != "healthy",
+                                           self.route_latencies[i],
                                            not self.successful[self.budget_indices[i]],
                                            -self.health[self.budget_indices[i]].last_ok_at, i),
                         )[:max(1, self.hot_capacity)]
@@ -1003,6 +996,7 @@ class _IcpProxyPoolScheduler:
                     index = min(candidates, key=lambda i: (
                         self.health[self.budget_indices[i]].state != "healthy",
                         self.health[self.budget_indices[i]].consecutive_failures,
+                        self.route_latencies[i],
                         not self.successful[self.budget_indices[i]],
                         (i - self.cursor) % len(self.routes),
                     ))
@@ -1034,6 +1028,7 @@ class _IcpProxyPoolScheduler:
                                 self.budget_indices, self.cooldown_until, self.next_request_at
                             )
                             if self.health[budget].state != "dead"
+                            and budget not in self.rate_limit_isolated
                             and (ready_at := max(cooldown, next_request)) > now
                         ),
                         default=None,
@@ -1102,6 +1097,20 @@ class _IcpProxyPoolScheduler:
             self.cooldown_until[budget] = max(self.cooldown_until[budget], asyncio.get_running_loop().time() + delay)
             self.condition.notify_all()
             self.changed.set()
+
+    async def upstream_rate_limited(self, index: int, delay: float) -> None:
+        # Only real upstream 429s count. A shared-cooldown notification must
+        # never isolate an innocent entry. Retain all database budgets.
+        async with self.condition:
+            budget = self.budget_indices[index]
+            self.rate_limit_strikes[budget] += 1
+            if self.rate_limit_strikes[budget] >= 2:
+                self.rate_limit_isolated.add(budget)
+            self.cooldown_until[budget] = max(self.cooldown_until[budget], asyncio.get_running_loop().time() + delay)
+            self.condition.notify_all()
+            self.changed.set()
+        if self.activate_reserve is not None:
+            await self.activate_reserve()
 
     async def rotate(
         self,
@@ -1829,6 +1838,10 @@ async def _collect_icp_from_queue(
         # Lanes become usable one by one as warmup finishes; queries no longer
         # wait for the slowest proxy before leaving the queue.
         wait_for_activation=ICP_WARMUP_ENABLED or egress_probe is not None,
+        route_latencies={
+            **{manual_proxy_url(row): row.get("latency_ms") or 999999 for row in runtime_config.get("manual_proxies", [])},
+            **{row["url"]: row.get("latency_ms") or 999999 for row in runtime_config.get("proxy_pool_nodes", [])},
+        },
     )
     # Probing is best effort and shares the PostgreSQL page budget. Without a
     # shared-budget pool it is skipped instead of sending unaccounted requests.
@@ -1853,12 +1866,14 @@ async def _collect_icp_from_queue(
         the JSON log is the only observability surface (the run statistics
         table has no lane column and adding one needs a migration).
         """
-        # Normal initial/TTL/use renewal is paid work, not evidence that fewer
+        # Normal initial/use renewal is paid work, not evidence that fewer
         # exits would help. Treating it as avoidable cold pressure collapsed a
         # healthy pool to one lane and made the remaining sessions expire.
         if page_kind in {"cold", "warm"}:
             observed_page_kinds.append(page_kind)
-        pressure_kind = "warm" if auth_reason in {"initial", "ttl", "uses"} else page_kind
+        # Unknown/slow/initial/normal use renewal is not avoidable TTL expiry.
+        # Only an explicit TTL reason can shrink a healthy pool.
+        pressure_kind = "cold" if auth_reason == "ttl" else "warm"
         adjustment = lane_controller.observe(
             pressure_kind,
             pending=pending(),
@@ -1876,6 +1891,7 @@ async def _collect_icp_from_queue(
             "from": adjustment.previous,
             "to": adjustment.current,
             "cold_ratio": adjustment.cold_ratio,
+            "avoidable_ttl_expiry_ratio": adjustment.cold_ratio,
             "window": adjustment.window,
             "pending": adjustment.pending,
             "ceiling": lane_controller.ceiling,
@@ -2006,6 +2022,11 @@ async def _collect_icp_from_queue(
                                 budget_started = asyncio.get_running_loop().time()
                             # Cold/warm evidence for the adaptive lane count.
                             diagnostics = chunk.get("diagnostics")
+                            if isinstance(diagnostics, dict) and request_route_index is not None:
+                                timing = diagnostics.get("timings_ms") or {}
+                                if (diagnostics.get("elapsed_seconds") or 0) > 20 or (timing.get("auth_ms") or 0) > 15000:
+                                    await proxy_pool_scheduler.defer(request_route_index, 60)
+                                    company_route_index = None
                             reason = (diagnostics or {}).get("auth_reason")
                             if reason in auth_reasons:
                                 auth_reasons[reason] += 1
@@ -2042,12 +2063,9 @@ async def _collect_icp_from_queue(
                                     _icp_cooldowns.get(loop, 0.0), loop.time() + exc.delay
                                 )
                                 if exc.upstream and request_route_index is not None:
-                                    # An upstream 429 is a throttle, not a
-                                    # broken exit: cool this egress down for
-                                    # the advertised Retry-After and let it
-                                    # return. Retiring it for the run let one
-                                    # 429 per exit empty a 70-exit pool.
-                                    await proxy_pool_scheduler.defer(
+                                    # Keep one-off throttles eligible after the
+                                    # full global wait; isolate repeat offenders.
+                                    await proxy_pool_scheduler.upstream_rate_limited(
                                         request_route_index, exc.delay
                                     )
                                 log.warning("icp_task_pause=%s", json.dumps({
@@ -2077,7 +2095,7 @@ async def _collect_icp_from_queue(
                                     request_route_index, request_generation,
                                     cooldown_seconds=(
                                         getattr(exc, "delay", settings.icp_batch_pause_seconds)
-                                        if waf_hit else 0.0
+                                        if waf_hit else 60.0 if timeout_hit else 0.0
                                     ),
                                     failed=True,
                                     deadly=deadly,
@@ -2552,6 +2570,7 @@ async def _collect_icp_from_queue(
                 "lanes": lane_gate.lanes,
                 "adjustments": lane_controller.adjustments,
                 "cold_ratio": round(sum(kind == "cold" for kind in observed_page_kinds) / len(observed_page_kinds), 4) if observed_page_kinds else 0,
+                "avoidable_ttl_expiry_ratio": round(lane_controller.cold_ratio, 4),
                 "window": len(lane_controller.samples),
                 "auth_reasons": auth_reasons,
             }, ensure_ascii=False))

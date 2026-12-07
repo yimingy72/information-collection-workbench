@@ -230,10 +230,10 @@ export const deleteManualProxy = (proxyId: string) =>
     method: "DELETE",
   });
 
-export const importManualProxies = (content: string) =>
+export const importManualProxies = (content: string, onlyHealthy = false) =>
   api<ManualProxyImport>("/api/v1/settings/manual-proxies/batch-import", {
     method: "POST",
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({ content, only_healthy: onlyHealthy }),
   });
 
 export const deleteManualProxies = (ids: string[]) =>
@@ -363,10 +363,10 @@ export const listProxyPool = (
   return api<ProxyPoolList>(`/api/v1/proxy-pool?${query.toString()}`);
 };
 
-export const addManualProxyPool = (content: string, probe = true) =>
+export const addManualProxyPool = (content: string, probe = true, onlyHealthy = false) =>
   api<ProxyPoolManualResult>("/api/v1/proxy-pool/manual", {
     method: "POST",
-    body: JSON.stringify({ content, probe }),
+    body: JSON.stringify({ content, probe, only_healthy: onlyHealthy }),
   });
 
 export const deleteProxyPoolNode = (nodeId: string) =>

@@ -57,7 +57,7 @@ async def test_healthy_exits_are_fair_on_success_and_each_physical_retry_is_paid
         assert max(counts.values()) - min(counts.values()) <= 1
         assert sum(map(len, tyc._invest_sent.values())) == len(sent) == 120
         assert budget[1] == []
-        assert source.investment_concurrency == min(size, tyc.settings.provider_request_concurrency)
+        assert source.investment_concurrency == min(max(16, size * 2), tyc.settings.provider_request_concurrency)
     finally:
         await source.close()
 
@@ -191,7 +191,7 @@ async def test_icp_first_tested_lane_consumes_and_cancels_unused_probes(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('reason', ['initial', 'ttl', 'uses'])
+@pytest.mark.parametrize('reason', ['initial', 'uses', None])
 async def test_normal_auth_renewals_do_not_collapse_healthy_capacity(monkeypatch, reason):
     from test_miit import CacheRepo
     captured = []

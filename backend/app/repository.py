@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid5, NAMESPACE_URL
 
 import asyncpg
 from app.scan_telemetry import ScanTelemetryRepository
@@ -937,6 +937,7 @@ class Repository(ScanTelemetryRepository):
             """
             UPDATE subdomain_runs
                SET status='cancelled', phase='completed', error=NULL,
+                   discovered=(SELECT count(*) FROM subdomain_results WHERE run_id=$1),
                    finished_at=now(), heartbeat_at=NULL, lease_id=NULL
              WHERE id=$1 AND status IN ('queued','running')
             RETURNING *
@@ -991,14 +992,16 @@ class Repository(ScanTelemetryRepository):
         self, run_id: UUID, status: str, warnings: list[str], error: str | None,
         *, lease_id: UUID,
     ) -> None:
+        discovered = await self.subdomain_result_count(run_id)
         result = await self.pool.execute(
             """
             UPDATE subdomain_runs
                SET status=$2, phase=CASE WHEN $2='failed' THEN 'failed' ELSE 'completed' END,
-                   warnings=$3::jsonb, error=$4, finished_at=now(), heartbeat_at=NULL
+                   warnings=$3::jsonb, error=$4, finished_at=now(), heartbeat_at=NULL,
+                   discovered=$6
              WHERE id=$1 AND status='running' AND lease_id=$5
             """,
-            run_id, status, json.dumps(warnings), error, lease_id,
+            run_id, status, json.dumps(warnings), error, lease_id, discovered,
         )
         if result == "UPDATE 0":
             raise LeaseLost(str(run_id))
@@ -1301,7 +1304,7 @@ class Repository(ScanTelemetryRepository):
                       END AS cooldown_seconds
                  FROM manual_proxy_nodes n
                  LEFT JOIN icp_egress_budgets b ON b.budget_key = 'proxy:' || n.id::text
-                ORDER BY n.created_at, n.id"""
+                ORDER BY n.latency_ms NULLS LAST, n.created_at, n.id"""
         )
         managed_proxies = await self.pool.fetch(
             """SELECT n.*, CASE
@@ -1309,7 +1312,7 @@ class Repository(ScanTelemetryRepository):
                       WHEN NOT isfinite(b.cooldown_until) THEN 3600
                       ELSE EXTRACT(EPOCH FROM b.cooldown_until-clock_timestamp()) END AS cooldown_seconds
                  FROM proxy_pool_nodes n LEFT JOIN icp_egress_budgets b ON b.budget_key='proxy:'||n.id::text
-                WHERE n.status='active' ORDER BY n.last_ok_at DESC NULLS LAST, n.created_at, n.id"""
+                WHERE n.status='active' ORDER BY n.latency_ms NULLS LAST, n.last_ok_at DESC NULLS LAST, n.created_at, n.id"""
         )
         from app.subdomain_sources import SubdomainSourceService
         subdomain_api = await SubdomainSourceService(self).legacy_settings()
@@ -1483,6 +1486,8 @@ class Repository(ScanTelemetryRepository):
                    egress_checked_at=CASE WHEN scheme=$2 AND host=$3 AND port=$4 AND username=$5
                                       AND ($6 IS NULL OR password=$6) THEN egress_checked_at ELSE NULL END,
                    enabled=$7,
+                   tyc_ok=CASE WHEN scheme=$2 AND host=$3 AND port=$4 AND username=$5
+                                      AND ($6 IS NULL OR password=$6) THEN tyc_ok ELSE FALSE END,
                    status=CASE WHEN NOT $7 THEN status
                                WHEN NOT (scheme=$2 AND host=$3 AND port=$4 AND username=$5
                                          AND ($6 IS NULL OR password=$6)) THEN 'configured'
@@ -1597,6 +1602,10 @@ class Repository(ScanTelemetryRepository):
             raise ValueError("代理区域标记无效")
         await self.pool.execute(
             "UPDATE manual_proxy_nodes SET region_hint=$2,updated_at=now() WHERE id=$1", proxy_id, region_hint)
+
+    async def set_manual_proxy_tyc_result(self, proxy_id, success, revision) -> None:
+        await self.pool.execute(
+            "UPDATE manual_proxy_nodes SET tyc_ok=$2,tyc_checked_at=now() WHERE id=$1 AND updated_at=$3", proxy_id, success, revision)
 
     async def migrate_legacy_subdomain_credentials(self, source_id: str):
         from app.subdomain_engine.catalog import get_spec
@@ -1808,7 +1817,7 @@ class Repository(ScanTelemetryRepository):
         rows = await self.pool.fetch(
             """SELECT n.*, ARRAY(SELECT DISTINCT s.source_id FROM proxy_node_sources s
                       WHERE s.node_id=n.id ORDER BY s.source_id) AS sources
-                 FROM proxy_pool_nodes n """ + where + " ORDER BY n.created_at DESC,n.id LIMIT $7 OFFSET $8",
+                 FROM proxy_pool_nodes n """ + where + " ORDER BY (n.status='active') DESC,n.latency_ms NULLS LAST,n.created_at DESC,n.id LIMIT $7 OFFSET $8",
             *args, limit, offset,
         )
         total = await self.pool.fetchval(
@@ -1872,7 +1881,7 @@ class Repository(ScanTelemetryRepository):
                  (url, scheme, endpoint_key, source, hunter_query, status, last_error, approved, capabilities)
                SELECT p.url, p.scheme, regexp_replace(p.url,'^socks5h:','socks5:'),
                       'manual', '', 'probing', '', TRUE,
-                      jsonb_build_object('global_ok',false,'icp_ok',p.scheme<>'socks4','tyc_ok',false)
+                      jsonb_build_object('global_ok',false,'icp_ok',false,'tyc_ok',false)
                  FROM jsonb_to_recordset($1::jsonb) AS p(url TEXT, scheme TEXT)
                ON CONFLICT (url) DO NOTHING
                RETURNING *""",
@@ -2066,6 +2075,78 @@ class Repository(ScanTelemetryRepository):
             json.dumps(values), source_id, query_id,
         )
 
+    async def proxy_candidate_id(self, endpoint: str) -> UUID:
+        existing = await self.pool.fetchval("SELECT id FROM proxy_pool_nodes WHERE endpoint_key=$1 LIMIT 1", endpoint)
+        return existing or uuid5(NAMESPACE_URL, "icw-proxy:" + endpoint)
+
+    async def link_verified_proxy_candidates(self, endpoints: list[str], source_id: str, query_id: str = "") -> None:
+        await self.pool.execute(
+            """INSERT INTO proxy_node_sources(node_id,source_id,query_id)
+               SELECT id,$2,$3 FROM proxy_pool_nodes WHERE endpoint_key=ANY($1::text[]) AND status='active'
+               ON CONFLICT(node_id,source_id,query_id) DO UPDATE SET last_seen=now()""", endpoints, source_id, query_id)
+
+    async def eligible_proxy_candidates(self, values: list[dict]) -> list[dict]:
+        return await self.pool.fetch(
+            """SELECT DISTINCT regexp_replace(p.url,'^socks5h:','socks5:') AS url,p.scheme
+               FROM jsonb_to_recordset($1::jsonb) p(url text,scheme text)
+               WHERE NOT EXISTS (SELECT 1 FROM proxy_dead_tombstones t
+                 WHERE t.endpoint_key=regexp_replace(p.url,'^socks5h:','socks5:') AND t.cooldown_until>now())
+               AND NOT EXISTS (SELECT 1 FROM proxy_pool_nodes n WHERE n.endpoint_key=regexp_replace(p.url,'^socks5h:','socks5:')
+                 AND n.status='active' AND n.capabilities->>'global_ok'='true' AND n.next_probe_at>now())""",
+            json.dumps(values))
+
+    async def verified_proxy_candidates(self, values: list[dict]) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            """SELECT *,false AS added,false AS cooldown_skipped FROM proxy_pool_nodes n
+               WHERE endpoint_key=ANY($1::text[]) AND status='active' AND capabilities->>'global_ok'='true'
+                 AND next_probe_at>now() AND NOT EXISTS(SELECT 1 FROM proxy_dead_tombstones t
+                   WHERE t.endpoint_key=n.endpoint_key AND t.cooldown_until>now())""", [row["url"].replace("socks5h:", "socks5:", 1) for row in values])
+
+    async def proxy_candidate_membership(self, values: list[dict]) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            """SELECT p.url AS endpoint_key,false AS added,COALESCE(t.cooldown_until>now(),false) AS cooldown_skipped,
+                      false AS rejected FROM jsonb_to_recordset($1::jsonb) p(url text)
+                LEFT JOIN proxy_dead_tombstones t ON t.endpoint_key=p.url""", json.dumps(values))
+
+    async def save_verified_proxy_candidates(self, values: list[dict], source_id: str, query_id: str = "",
+                                              *, run_id: UUID | None = None, token: UUID | None = None) -> list[asyncpg.Record]:
+        for row in values:
+            existing = await self.pool.fetchrow(
+                "SELECT id,url,scheme FROM proxy_pool_nodes WHERE endpoint_key=$1 ORDER BY created_at,id LIMIT 1", row["endpoint_key"])
+            if existing:
+                row.update(id=str(existing["id"]), url=existing["url"], scheme=existing["scheme"])
+            else:
+                row["id"] = str(await self.proxy_candidate_id(row["endpoint_key"]))
+        return await self.pool.fetch(
+            """WITH input AS (
+                 SELECT * FROM jsonb_to_recordset($1::jsonb) p(id uuid,url text,scheme text,endpoint_key text,
+                   global_ok bool,stage1_ok bool,tls_ok bool,capabilities jsonb,region text,latency_ms int,error text)
+                  WHERE $4::uuid IS NULL OR EXISTS(SELECT 1 FROM proxy_source_runs
+                    WHERE id=$4 AND worker_token=$5 AND lease_until>now())
+               ), failed AS (
+                 INSERT INTO proxy_dead_tombstones(endpoint_key,cooldown_until)
+                 SELECT endpoint_key,now()+interval '15 minutes' FROM input WHERE NOT global_ok
+                 ON CONFLICT(endpoint_key) DO UPDATE SET failures=proxy_dead_tombstones.failures+1,
+                   last_failed_at=now(),cooldown_until=now()+CASE proxy_dead_tombstones.failures
+                     WHEN 1 THEN interval '1 hour' WHEN 2 THEN interval '6 hours' ELSE interval '24 hours' END
+               ), removed AS (
+                 DELETE FROM proxy_pool_nodes n USING input p
+                  WHERE n.endpoint_key=p.endpoint_key AND NOT p.global_ok
+               ), saved AS (
+                 INSERT INTO proxy_pool_nodes(id,url,scheme,endpoint_key,source,hunter_query,status,approved,
+                   capabilities,region,latency_ms,stage1_ok,tls_ok,last_probe_at,last_ok_at,next_probe_at,success_count)
+                 SELECT id,url,scheme,endpoint_key,$2,$3,'active',true,capabilities,region,latency_ms,
+                   stage1_ok,tls_ok,now(),now(),now()+interval '30 minutes',1 FROM input WHERE global_ok
+                 ON CONFLICT(url) DO UPDATE SET status='active',approved=true,capabilities=EXCLUDED.capabilities,
+                   region=EXCLUDED.region,latency_ms=EXCLUDED.latency_ms,stage1_ok=true,tls_ok=true,
+                   last_seen=now(),last_probe_at=now(),last_ok_at=now(),next_probe_at=EXCLUDED.next_probe_at,
+                   success_count=proxy_pool_nodes.success_count+1,fail_count=0,disabled_at=NULL,last_error=''
+                 RETURNING *, (xmax=0) AS added
+               ), linked AS (
+                 INSERT INTO proxy_node_sources(node_id,source_id,query_id) SELECT id,$2,$3 FROM saved
+                 ON CONFLICT(node_id,source_id,query_id) DO UPDATE SET last_seen=now()
+               ) SELECT saved.*,false AS cooldown_skipped FROM saved""", json.dumps(values), source_id, query_id, run_id, token)
+
     async def list_proxy_sources(self) -> list[asyncpg.Record]:
         return await self.pool.fetch("SELECT * FROM proxy_sources ORDER BY id")
 
@@ -2150,18 +2231,20 @@ class Repository(ScanTelemetryRepository):
     async def record_proxy_run_endpoints(self, run_id: UUID, token: UUID, values: list[dict]) -> dict:
         if values:
             await self.pool.execute(
-                """INSERT INTO proxy_source_run_endpoints(run_id,endpoint_key,added,cooldown_skipped)
-                   SELECT $1,p.endpoint_key,p.added,p.cooldown_skipped
-                    FROM jsonb_to_recordset($3::jsonb) p(endpoint_key text,added bool,cooldown_skipped bool)
+                """INSERT INTO proxy_source_run_endpoints(run_id,endpoint_key,added,cooldown_skipped,rejected)
+                   SELECT $1,p.endpoint_key,p.added,p.cooldown_skipped,COALESCE(p.rejected,false)
+                    FROM jsonb_to_recordset($3::jsonb) p(endpoint_key text,added bool,cooldown_skipped bool,rejected bool)
                    WHERE EXISTS(SELECT 1 FROM proxy_source_runs WHERE id=$1 AND worker_token=$2 AND lease_until>now())
                    ON CONFLICT(run_id,endpoint_key) DO UPDATE SET
                      added=proxy_source_run_endpoints.added OR EXCLUDED.added,
-                     cooldown_skipped=proxy_source_run_endpoints.cooldown_skipped OR EXCLUDED.cooldown_skipped""",
+                     cooldown_skipped=proxy_source_run_endpoints.cooldown_skipped OR EXCLUDED.cooldown_skipped,
+                     rejected=proxy_source_run_endpoints.rejected OR EXCLUDED.rejected""",
                 run_id, token, json.dumps(values))
         row = await self.pool.fetchrow(
             """SELECT count(*) AS unique, count(*) FILTER(WHERE added) AS added,
-               count(*) FILTER(WHERE NOT added AND NOT cooldown_skipped) AS duplicate,
-               count(*) FILTER(WHERE cooldown_skipped AND NOT added) AS cooldown_skipped
+               count(*) FILTER(WHERE NOT added AND NOT cooldown_skipped AND NOT rejected) AS duplicate,
+               count(*) FILTER(WHERE cooldown_skipped AND NOT added AND NOT rejected) AS cooldown_skipped,
+               count(*) FILTER(WHERE rejected AND NOT added) AS rejected
                FROM proxy_source_run_endpoints WHERE run_id=$1""", run_id)
         return dict(row)
 
@@ -2191,7 +2274,6 @@ class Repository(ScanTelemetryRepository):
     async def due_generic_proxy_nodes(self, limit: int = 500) -> list[asyncpg.Record]:
         return await self.pool.fetch(
             """SELECT * FROM proxy_pool_nodes n WHERE (next_probe_at IS NULL OR next_probe_at<=now())
-                AND NOT (approved AND capabilities->>'icp_ok'='true' AND scheme<>'socks4')
                 AND (probe_lease_until IS NULL OR probe_lease_until<now())
                 AND NOT EXISTS (SELECT 1 FROM proxy_dead_tombstones t
                   WHERE t.endpoint_key=n.endpoint_key AND t.cooldown_until>now())
@@ -2204,7 +2286,7 @@ class Repository(ScanTelemetryRepository):
             """WITH updated AS (
                  UPDATE proxy_pool_nodes n SET
                    stage1_ok=p.stage1_ok,tls_ok=p.tls_ok,
-                   capabilities=jsonb_set(n.capabilities,'{global_ok}',to_jsonb(p.global_ok)),
+                   capabilities=COALESCE(p.capabilities,jsonb_set(n.capabilities,'{global_ok}',to_jsonb(p.global_ok))), approved=p.global_ok,
                    region=CASE WHEN p.global_ok THEN p.region ELSE n.region END,
                    latency_ms=CASE WHEN p.global_ok THEN p.latency_ms ELSE n.latency_ms END,
                    status=CASE WHEN p.global_ok THEN 'active'
@@ -2217,7 +2299,7 @@ class Repository(ScanTelemetryRepository):
                    disabled_at=CASE WHEN p.global_ok THEN NULL
                      WHEN n.status<>'active' OR n.fail_count>=2 THEN COALESCE(n.disabled_at,now()) ELSE n.disabled_at END
                  FROM jsonb_to_recordset($1::jsonb) p(endpoint_key text,stage1_ok bool,tls_ok bool,
-                       global_ok bool,region text,latency_ms int,error text)
+                       global_ok bool,region text,latency_ms int,error text,capabilities jsonb)
                  WHERE n.endpoint_key=p.endpoint_key AND n.probe_token=$2 AND n.probe_lease_until>now()
                  RETURNING n.endpoint_key,n.status
                ) INSERT INTO proxy_dead_tombstones(endpoint_key,cooldown_until)
@@ -2235,11 +2317,26 @@ class Repository(ScanTelemetryRepository):
                RETURNING GREATEST(0,EXTRACT(EPOCH FROM next_at-clock_timestamp())-$2)""", scope, interval)
         return float(delay or 0)
 
-    async def hunter_budget_observe(self, scope: str, remaining: int) -> None:
+    async def hunter_budget_checkpoint(self, scope: str) -> tuple[int, int]:
+        row = await self.pool.fetchrow(
+            """SELECT spent,in_flight FROM hunter_daily_budgets
+               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope)
+        return (row["spent"], row["in_flight"]) if row else (0, 0)
+
+    async def hunter_budget_observe(self, scope: str, remaining: int,
+                                    *, checkpoint: tuple[int, int] | None = None) -> None:
+        from app.settings import settings
+        # The remote snapshot is authoritative, including recovery from an
+        # old false zero. Deduct requests that were outstanding when it began
+        # and all reservations made since; balance refresh cannot double spend.
         await self.pool.execute(
-            """INSERT INTO hunter_daily_budgets(scope,remaining) VALUES($1,$2)
+            """INSERT INTO hunter_daily_budgets(scope,remaining) VALUES($1,LEAST($2::int,$5::int))
                ON CONFLICT(scope,budget_day) DO UPDATE SET
-                 remaining=LEAST(hunter_daily_budgets.remaining,EXCLUDED.remaining)""", scope, max(0, remaining))
+                 remaining=LEAST(GREATEST(0,$5-hunter_daily_budgets.spent), GREATEST(0,$2 - CASE WHEN $3::int IS NULL
+                   THEN hunter_daily_budgets.in_flight
+                   ELSE $4 + GREATEST(0,hunter_daily_budgets.spent-$3) END))""",
+            scope, max(0, remaining), checkpoint[0] if checkpoint else None, checkpoint[1] if checkpoint else 0,
+            settings.hunter_daily_max_points)
 
     async def hunter_budget_remaining(self, scope: str) -> int | None:
         return await self.pool.fetchval(
@@ -2248,10 +2345,15 @@ class Repository(ScanTelemetryRepository):
 
     async def reserve_hunter_budget(self, scope: str, points: int) -> bool:
         result = await self.pool.fetchval(
-            """UPDATE hunter_daily_budgets SET remaining=remaining-$2,reserved=reserved+$2,spent=spent+$2
+            """UPDATE hunter_daily_budgets SET remaining=remaining-$2,reserved=reserved+$2,spent=spent+$2,in_flight=in_flight+$2
                WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date AND remaining>=$2
                RETURNING TRUE""", scope, points)
         return bool(result)
+
+    async def settle_hunter_budget(self, scope: str, points: int) -> None:
+        await self.pool.execute(
+            """UPDATE hunter_daily_budgets SET in_flight=GREATEST(0,in_flight-$2)
+               WHERE scope=$1 AND budget_day=(now() AT TIME ZONE 'UTC')::date""", scope, points)
 
     async def cooldown_hunter(self, scope: str, seconds: float) -> None:
         await self.pool.execute(

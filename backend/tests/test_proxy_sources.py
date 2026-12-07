@@ -22,14 +22,10 @@ from app.repository import Repository
 
 def test_catalog_is_curated_and_standbys_are_disabled():
     sources = default_registry().sources
-    assert len(sources) == 17
-    assert all(sources[s].enabled for s in ("hunter", "maximilianfeix", "roosterkid_socks4", "vakhov_socks5"))
-    assert all(not sources[s].enabled for s in ("thespeedx", "proxifly", "geonode"))
+    assert set(sources) == {"hunter", "maximilianfeix"}
+    assert all(s.enabled for s in sources.values())
     assert not {"clarketm", "checkerproxy", "ErcinDedeoglu"} & sources.keys()
-    for protocol in ("http", "socks4", "socks5"):
-        assert f"proxyscrape_v4_{protocol}" in sources
-        assert f"monosans_{protocol}" in sources
-        assert f"zloi_{protocol}" in sources
+    assert sources["maximilianfeix"].label == "全网高产免费代理聚合"
 
 
 @pytest.mark.parametrize("value", ["127.0.0.1:80", "10.0.0.1:80", "169.254.169.254:80",
@@ -87,7 +83,8 @@ async def test_proxyscrape_fallback_never_bypasses_403_429_or_redirects(status, 
     def handler(request):
         requests.append(request)
         return httpx.Response(status) if len(requests) == 1 else httpx.Response(200, text="1.1.1.1:1080")
-    source = default_registry().get("proxyscrape_v4_socks5")
+    source = ListSource("fixture", "fixture", (("https://fixture.test/v4", "socks5"),),
+                        fallback="https://fixture.test/v3/list")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         if allowed:
             batch = await source.fetch(client, {})
@@ -116,7 +113,7 @@ async def test_list_size_and_hard_timeout_protection(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_geonode_explicitly_reports_partial_coverage():
-    source = default_registry().get("geonode")
+    source = ListSource("fixture", "fixture", (("https://fixture.test/list", "mixed"),), json_format=True)
     payload = {"total": 1000, "data": [{"ip": "1.1.1.1", "port": 8080, "protocols": ["https", "socks4"]}]}
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload))) as client:
         batch = await source.fetch(client, {})
@@ -298,7 +295,7 @@ async def test_socks4_transport_is_generic_only_and_public_nodes_need_approval()
     with pytest.raises(ProxyPoolError):
         require_proxy_urls(config, capability="global_ok")
     transport = ProxyPoolTransport(["socks4://1.1.1.1:1080"])
-    assert type(transport.transports[0]).__name__ == "AsyncProxyTransport"
+    assert type(transport.transports[0].ordinary).__name__ == "AsyncProxyTransport"
     await transport.aclose()
 
 

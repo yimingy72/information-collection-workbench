@@ -2,7 +2,7 @@
 """One-page Hunter verification for the built-in proxy syntaxes.
 
 This is a deliberately tiny, manual tool: one page of 10 records per syntax,
-no time range (free points), and no database writes. It requires a domestic
+no time range (billing is chosen by Hunter), and no database writes. It requires a domestic
 egress proxy unless --allow-direct is explicitly passed.
 """
 from __future__ import annotations
@@ -69,7 +69,7 @@ async def main() -> int:
             if index:
                 await asyncio.sleep(max(0.0, args.gap))
             if quota_exhausted:
-                row.update(total=None, returned=0, error="未验证：免费积分不足")
+                row.update(total=None, returned=0, error="未验证：上游权益积分不足，未继续请求")
                 results.append(row)
                 continue
             try:

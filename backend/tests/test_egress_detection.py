@@ -10,6 +10,14 @@ from app import main, miit, proxy_pool
 from app.icp_budget import IcpBudgetError, public_egress_ip, rate_limit_delay, stable_egress_ip, retry_after_seconds
 
 
+@pytest.fixture(autouse=True)
+def offline_tyc_admission(monkeypatch):
+    from app.proxy_sources import prober
+    async def verify(route):
+        return True
+    monkeypatch.setattr(prober, "verify_tianyancha", verify)
+
+
 def test_retry_after_keeps_long_upstream_cooldowns_and_rejects_nonfinite_values():
     assert retry_after_seconds('3600') == 3600
     assert miit.IcpRateLimited(3600).delay == 3600
@@ -83,6 +91,9 @@ async def test_manual_detection_records_health_without_touching_enabled(monkeypa
         async def set_manual_proxy_result(self, proxy_id, **kwargs):
             status_updates.append(kwargs)
             return {"updated_at": revision}
+        async def set_manual_proxy_tyc_result(self, proxy_id, success, revision):
+            assert isinstance(success, bool)
+
         async def record_manual_proxy_probe(self, proxy_id, **kwargs):
             outcomes.append(kwargs)
             return {"updated_at": revision,
@@ -138,6 +149,9 @@ async def test_reaching_failure_threshold_quarantines_without_disabling(monkeypa
                     "enabled": False, "status": "error", "failure_count": 4}
         async def set_manual_proxy_result(self, proxy_id, **kwargs):
             return {"updated_at": revision}
+        async def set_manual_proxy_tyc_result(self, proxy_id, success, revision):
+            assert isinstance(success, bool)
+
         async def record_manual_proxy_probe(self, proxy_id, **kwargs):
             assert kwargs["disable_after_failures"] == 5
             return {"updated_at": revision, "status": "dead", "failure_count": 5}
@@ -215,6 +229,9 @@ async def test_shared_429_keeps_status_and_enabled_unchanged(monkeypatch, limite
             if values['status'] != 'testing':
                 notes.append(values)
             return {'updated_at':revision}
+        async def set_manual_proxy_tyc_result(self, proxy_id, success, revision):
+            assert isinstance(success, bool)
+
         async def record_manual_proxy_probe(self, proxy_id, **values):
             outcomes.append(values)
             raise AssertionError("a shared 429 must not count as a proxy failure")
@@ -261,6 +278,9 @@ async def test_dead_entry_stays_out_of_routing_while_retested(monkeypatch):
         async def set_manual_proxy_result(self, proxy_id, **values):
             status_updates.append(values)
             return {'updated_at': revision}
+        async def set_manual_proxy_tyc_result(self, proxy_id, success, revision):
+            assert isinstance(success, bool)
+
         async def record_manual_proxy_probe(self, proxy_id, **values):
             outcomes.append(values)
             return {'updated_at': revision, 'status': 'ok', 'failure_count': 0}
@@ -306,6 +326,9 @@ async def test_entry_cooling_keeps_health_and_enabled(monkeypatch):
         async def set_manual_proxy_result(self, proxy_id, **values):
             notes.append(values)
             return {'updated_at': revision}
+        async def set_manual_proxy_tyc_result(self, proxy_id, success, revision):
+            assert isinstance(success, bool)
+
         async def record_manual_proxy_probe(self, proxy_id, **values):
             raise AssertionError('cooling must not count as a failure')
     class Limiter:

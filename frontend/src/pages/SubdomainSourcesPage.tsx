@@ -57,8 +57,6 @@ const testLabels: Record<string, string> = {
   unsupported: "不支持",
   unknown: "未知",
 };
-const retired = (source: SubdomainSource) =>
-  source.category === "retired" || source.availability !== "supported";
 const httpSource = (source: SubdomainSource) =>
   source.network_transport !== "system_dns";
 
@@ -476,17 +474,11 @@ export default function SubdomainSourcesPage() {
   const available = resource.data?.proxy_pools.pool?.available_count ?? 0;
   const supported = items.filter(
     (source) =>
-      !retired(source) && !["check", "brute"].includes(source.category),
+      !["check", "brute"].includes(source.category),
   );
   const filtered = useMemo(
     () =>
       items.filter((source) => {
-        if (
-          category === "retired"
-            ? !retired(source)
-            : retired(source) && category !== "all"
-        )
-          return false;
         if (category === "key" && source.auth_mode !== "required") return false;
         if (
           category === "free" &&
@@ -548,7 +540,7 @@ export default function SubdomainSourcesPage() {
   };
   const batch = async () => {
     const enabled = items.filter(
-      (source) => source.enabled && !retired(source),
+      (source) => source.enabled,
     );
     if (!enabled.length) return;
     setBatchBusy(true);
@@ -587,7 +579,7 @@ export default function SubdomainSourcesPage() {
             loading={batchBusy}
             disabled={
               !available ||
-              !items.some((source) => source.enabled && !retired(source))
+              !items.some((source) => source.enabled)
             }
             onClick={() => void batch()}
           >
@@ -654,7 +646,6 @@ export default function SubdomainSourcesPage() {
               { label: "需密钥测绘与情报", value: "key" },
               { label: "免密公开源", value: "free" },
               { label: "DNS 与站点轻探", value: "check" },
-              { label: "已退役失效源", value: "retired" },
             ]}
           />
           <Button
@@ -706,7 +697,6 @@ export default function SubdomainSourcesPage() {
           </div>
         ) : (
           filtered.map((source) => {
-            const isRetired = retired(source);
             const result = results[source.id] ?? source.last_test;
             const sourceAvailable =
               source.proxy_mode === "cn_pool"
@@ -718,7 +708,7 @@ export default function SubdomainSourcesPage() {
             const noProxy = httpSource(source) && sourceAvailable === 0;
             return (
               <div
-                className={`source-row${isRetired ? " retired-source" : ""}`}
+                className="source-row"
                 key={source.id}
               >
                 <span className="source-avatar">
@@ -731,26 +721,20 @@ export default function SubdomainSourcesPage() {
                 <div className="source-identity">
                   <strong>{source.name}</strong>
                   <p>
-                    {isRetired
-                      ? source.blocked_reason || source.description
-                      : source.description}
+                    {source.description}
                   </p>
                 </div>
                 <div className="source-auth">
                   <Pill
                     tone={
-                      isRetired
-                        ? "neutral"
-                        : source.auth_mode !== "required"
+                      source.auth_mode !== "required"
                           ? "neutral"
                           : source.configured
                             ? "success"
                             : "warning"
                     }
                   >
-                    {isRetired
-                      ? "已退役"
-                      : source.auth_mode !== "required"
+                    {source.auth_mode !== "required"
                         ? "免密"
                         : source.configured
                           ? "已配密钥"
@@ -785,14 +769,14 @@ export default function SubdomainSourcesPage() {
                     </>
                   ) : (
                     <span className="muted">
-                      {isRetired ? "已停止维护" : "未检测"}
+                      未检测
                     </span>
                   )}
                 </div>
                 <Switch
                   size="small"
-                  checked={source.enabled && !isRetired}
-                  disabled={isRetired || busyIds.has(source.id) || batchBusy}
+                  checked={source.enabled}
+                  disabled={busyIds.has(source.id) || batchBusy}
                   loading={busyIds.has(source.id)}
                   aria-label={`启用 ${source.name}`}
                   onChange={(enabled) =>
@@ -815,7 +799,6 @@ export default function SubdomainSourcesPage() {
                     <Button
                       size="small"
                       disabled={
-                        isRetired ||
                         noProxy ||
                         batchBusy ||
                         (source.auth_mode === "required" && !source.configured)
@@ -841,7 +824,6 @@ export default function SubdomainSourcesPage() {
                   </Popover>
                   <Button
                     size="small"
-                    disabled={isRetired}
                     onClick={() => setSelected(source)}
                   >
                     配置

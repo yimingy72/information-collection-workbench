@@ -16,6 +16,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from app.pinned_http import sni_extensions
 from .base import BaseSubdomainCollector, CandidateBatch, SourceFailure, SourceTestResult
 from .dns import system_resolver
 
@@ -162,12 +163,28 @@ class HTTPCollector(BaseSubdomainCollector):
                 records = require_records(data, "results")
                 total, size = int(data.get("size") or 0), 1000
             else:
-                from app.hunter import hunter_search
+                from app.hunter import (hunter_search, hunter_balance, hunter_key_scope,
+                                        available_hunter_points, HunterQuotaError)
                 # ctx has get(); all Hunter internal requests therefore share
                 # this source budget and use the strict cn_pool transport.
                 try:
-                    data = await hunter_search(ctx, key=creds["api_key"], syntax=f'domain="{root}"',
-                                               page=page, page_size=50)
+                    repo, scope = ctx.repo, hunter_key_scope(creds["api_key"])
+                    if repo is not None:
+                        if await repo.hunter_budget_remaining(scope) is None:
+                            checkpoint = await repo.hunter_budget_checkpoint(scope)
+                            points = await hunter_balance(ctx, key=creds["api_key"])
+                            available = available_hunter_points(points)
+                            if available is None:
+                                raise HunterQuotaError("Hunter 可用余额未知")
+                            await repo.hunter_budget_observe(scope, available, checkpoint=checkpoint)
+                        if not await repo.reserve_hunter_budget(scope, 50):
+                            raise HunterQuotaError("Hunter 当日共享采集预算不足")
+                    try:
+                        data = await hunter_search(ctx, key=creds["api_key"], syntax=f'domain="{root}"',
+                                                   page=page, page_size=50)
+                    finally:
+                        if repo is not None:
+                            await repo.settle_hunter_budget(scope, 50)
                 except SourceFailure:
                     raise
                 except Exception:
@@ -507,7 +524,7 @@ class HTTPCollector(BaseSubdomainCollector):
         original = getattr(ctx, "origin", None)
         for path in ("robots.txt", "sitemap.xml", "crossdomain.xml", ""):
             response = await ctx.get(f"https://{authority}/{path}", headers={"Host": root},
-                                     extensions={"sni_hostname": root.encode()})
+                                     extensions=sni_extensions(root))
             names = names_from(response.text, root) | names_from(response.headers.get("content-security-policy", ""), root)
             stream = response.extensions.get("network_stream")
             ssl_object = stream.get_extra_info("ssl_object") if stream else None

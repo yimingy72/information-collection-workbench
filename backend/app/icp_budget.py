@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -158,7 +159,12 @@ class SharedIcpLimiter:
         key = budget_key(scope)
         token = uuid4()
         while True:
-            row = await self.pool.fetchrow("SELECT * FROM claim_icp_budget($1::text, $2)", key, token)
+            try:
+                capacity = max(0, min(256, int(os.getenv("ICP_GLOBAL_MAX_INFLIGHT", "0"))))
+            except ValueError:
+                capacity = 0
+            row = await self.pool.fetchrow(
+                "SELECT * FROM claim_icp_budget($1::text, $2, 120, 0.4, 8, 5, $3::int)", key, token, capacity)
             if row["globally_limited"]:
                 raise IcpSharedRateLimited(row["wait_seconds"])
             if row["granted"]:

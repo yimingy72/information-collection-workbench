@@ -88,7 +88,7 @@ async def test_hunter_search_uses_free_points_and_urlsafe_query():
 
 
 @pytest.mark.asyncio
-async def test_hunter_quota_error_is_readable_and_mentions_free_fallback():
+async def test_hunter_quota_error_reports_equity_without_claiming_free_fallback():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={
             "code": 40204, "message": "大牛，权益积分用完了",
@@ -98,7 +98,9 @@ async def test_hunter_quota_error_is_readable_and_mentions_free_fallback():
         with pytest.raises(HunterQuotaError) as caught:
             await hunter_search(client, key="k", syntax='ip.country="CN"')
     assert "权益积分不足" in str(caught.value)
-    assert "免费额度" in str(caught.value)
+    assert "40204" in str(caught.value)
+    assert "未执行免费回退" in str(caught.value)
+    assert "已回退" not in str(caught.value)
 
 
 @pytest.mark.asyncio
@@ -162,7 +164,13 @@ class FakeRepo:
     async def reserve_hunter_slot(self, scope, interval):
         return 0
 
-    async def hunter_budget_observe(self, scope, remaining):
+    async def hunter_budget_observe(self, scope, remaining, **kwargs):
+        self.observed = remaining
+
+    async def hunter_budget_checkpoint(self, scope):
+        return (0, 0)
+
+    async def settle_hunter_budget(self, scope, points):
         pass
 
     async def hunter_budget_remaining(self, scope):
@@ -236,6 +244,12 @@ def node_row(status="probing", fail_count=0, scheme="socks5"):
 
 @pytest.fixture
 def budget(monkeypatch):
+    from app.proxy_sources.service import ProxySourceService
+    async def ingest(self, values, source_id, query_id="", **kwargs):
+        if not values:
+            return []
+        return await self.repo.upsert_hunter_proxy_nodes(values, query_id)
+    monkeypatch.setattr(ProxySourceService, "ingest_candidates", ingest)
     class Limiter:
         limited = False
         cooling = False
@@ -463,7 +477,7 @@ async def test_fetch_query_releases_lease_and_reports_quota(monkeypatch, budget)
         yield object()
 
     async def quota(client, **kwargs):
-        raise HunterQuotaError("Hunter 权益积分不足，已回退免费额度")
+        raise HunterQuotaError("Hunter 权益积分不足（40204）")
 
     monkeypatch.setattr(service, "_hunter_client", fake_client)
     monkeypatch.setattr(hpp, "hunter_search", quota)
@@ -471,6 +485,31 @@ async def test_fetch_query_releases_lease_and_reports_quota(monkeypatch, budget)
         await service.fetch_query(repo.query)
     assert repo.released[0] == 0 and repo.released[1] == 0
     assert "权益积分不足" in repo.released[2]
+    assert not hasattr(repo, "observed")  # An equity rejection is not a free-balance observation.
+
+
+@pytest.mark.asyncio
+async def test_hunter_failed_probe_is_rejected_not_a_cooldown_skip_or_a_dead_pool_row(monkeypatch, budget):
+    from app.proxy_sources.service import ProxySourceService
+    from app.proxy_sources.base import Candidate
+    from app.proxy_sources.prober import ProbeResult
+    repo = FetchRepo(hunter_key="key")
+    service = hpp.HunterProxyPoolService(repo)
+    @asynccontextmanager
+    async def client():
+        yield object()
+    async def search(*args, **kwargs):
+        return {"total": 1, "arr": [{"ip": "1.1.1.1", "port": 1080, "protocol": "socks5"}]}
+    async def ingest(self, values, source_id, query_id="", *, on_result):
+        await on_result(ProbeResult(Candidate("socks5", "1.1.1.1", 1080)))
+        return []
+    monkeypatch.setattr(service, "_hunter_client", client)
+    monkeypatch.setattr(hpp, "hunter_search", search)
+    monkeypatch.setattr(ProxySourceService, "ingest_candidates", ingest)
+    result = await service.fetch_query(repo.query, probe_inline=False, background_probe=False)
+    assert result["rejected"] == result["probe_stats"]["stage1_done"] == 1
+    assert result["added"] == result["duplicate"] == result["cooldown_skipped"] == 0
+    assert not result["nodes"]
 
 
 @pytest.mark.asyncio

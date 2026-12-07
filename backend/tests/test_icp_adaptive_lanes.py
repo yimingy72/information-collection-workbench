@@ -357,7 +357,7 @@ async def test_cold_pages_reduce_the_live_lane_count(monkeypatch, caplog):
         kind = pattern[calls % len(pattern)]
         calls += 1
         return {"rows": [], "pages": 1, "total": 0,
-                "diagnostics": {"page_kind": kind}}
+                "diagnostics": {"page_kind": kind, "auth_reason": "ttl" if kind == COLD else None}}
 
     monkeypatch.setattr(miit, "_fetch_page", fetch)
     caplog.set_level(logging.INFO, logger="app.miit")
@@ -398,7 +398,8 @@ async def test_cold_pages_reduce_the_live_lane_count(monkeypatch, caplog):
         # The window still holds the 4 cold pages of the repeating pattern.
         "cold_ratio": 0.4,
         "window": 10,
-        "auth_reasons": {"initial": 0, "ttl": 0, "uses": 0, "route_change": 0, "upstream_reject": 0},
+        "auth_reasons": {"initial": 0, "ttl": 12, "uses": 0, "route_change": 0, "upstream_reject": 0},
+        "avoidable_ttl_expiry_ratio": 0.4,
     }]
     # The ceiling is min(ICP_CONCURRENCY, lanes in the pool).
     controller = created[0]
@@ -423,7 +424,7 @@ async def test_warm_pages_grow_lanes_back_after_a_cold_stretch(monkeypatch, capl
         # "no idle lane" evidence the controller needs to grow again.
         await asyncio.sleep(0)
         return {"rows": [], "pages": 1, "total": 0,
-                "diagnostics": {"page_kind": kind}}
+                "diagnostics": {"page_kind": kind, "auth_reason": "ttl" if kind == COLD else None}}
 
     monkeypatch.setattr(miit, "_fetch_page", fetch)
     caplog.set_level(logging.INFO, logger="app.miit")

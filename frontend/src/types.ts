@@ -149,6 +149,8 @@ export type ManualProxy = {
   id: string;
   scheme: "http" | "https" | "socks5" | "socks5h";
   host: string;
+  tyc_ok?: boolean;
+  tyc_checked_at?: string | null;
   port: number;
   username: string;
   has_password: boolean;
@@ -177,6 +179,7 @@ export type ManualProxyImport = {
   duplicates: number;
   invalid: number;
   errors: { line: number; detail: string }[];
+  failed?: number;
 };
 
 export type SubdomainApiSettings = {
@@ -319,6 +322,7 @@ export type ProxyPoolManualResult = {
   invalid: number;
   errors: { line: number; detail: string }[];
   probing: number;
+  failed?: number;
 };
 
 export type ProxyPoolProbeItem = {
@@ -620,6 +624,7 @@ export type ProxySourceRun = {
   fetched?: number;
   unique?: number;
   added?: number;
+  rejected?: number;
   stage1_done?: number;
   stage1_ok?: number;
   stage2_done?: number;

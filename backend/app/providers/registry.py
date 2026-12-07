@@ -13,7 +13,7 @@ def build_providers(
     config: dict[str, Any] | None = None,
 ) -> list:
     runtime = config or {}
-    routes = require_proxy_urls(runtime)
+    routes = require_proxy_urls(runtime, capability="tyc_ok")
     providers = []
     for provider_id in normalize_providers(provider_ids):
         if provider_id == "tianyancha":

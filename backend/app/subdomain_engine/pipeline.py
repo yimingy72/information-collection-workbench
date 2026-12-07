@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import httpx
 
 from app.concurrency import gather_cancel_on_error, shared_semaphore, supervise
+from app.repository import LeaseLost
 from .base import SourceFailure
 from .catalog import get_spec
 from .collectors import candidate
@@ -178,8 +179,21 @@ class StreamingPipeline:
             host = await self.http_queue.get()
             try:
                 state = self.hosts[host]
-                async with semaphore:
-                    state.probe = await self.api.probe_http(self.probe_client, state.resolved, self.root)
+                try:
+                    async with semaphore:
+                        state.probe = await self.api.probe_http(self.probe_client, state.resolved, self.root)
+                except LeaseLost:
+                    raise
+                except Exception as exc:
+                    # HTTP enrichment must not cancel independent passive
+                    # sources or discard DNS-verified rows. Storage/lease
+                    # failures outside this boundary still fail the run.
+                    self.warnings.incomplete = True
+                    self.stats.setdefault("http_errors", 0)
+                    self.stats["http_errors"] += 1
+                    if self.stats["http_errors"] == 1:
+                        self.warnings.append(f"{self.root}：HTTP 探测失败（{type(exc).__name__}），DNS 结果已保留")
+                    continue
                 self.persist(host, state)
                 self.stats["http_done"] += 1
                 # Web extraction is explicitly opt-in; otherwise HTTP is only

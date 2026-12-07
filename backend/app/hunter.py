@@ -1,8 +1,8 @@
 """Hunter (qianxin) OpenAPI helpers for the managed proxy pool.
 
-Only the free-points search path is used: requests must not carry
-``start_time`` / ``end_time``, otherwise Hunter bills the paid equity points
-and free accounts get the ``40204`` error even though daily free points remain.
+Requests omit time ranges, but Hunter chooses the billing bucket: omission
+does not guarantee free billing. 40204 reports insufficient equity points,
+independently of the daily free balance returned by userInfo.
 """
 from __future__ import annotations
 
@@ -42,6 +42,13 @@ class HunterError(RuntimeError):
 
 class HunterQuotaError(HunterError):
     """Hunter reported 40204: the paid equity points are exhausted."""
+
+
+def available_hunter_points(points: dict) -> int | None:
+    free, equity = points.get("rest_free_point"), points.get("rest_equity_point")
+    if free is None and equity is None:
+        return None
+    return max(0, free or 0) + max(0, equity or 0)
 
 
 def hunter_key_scope(api_key: str) -> str:
@@ -90,8 +97,8 @@ def _check_code(payload: dict[str, Any]) -> None:
         return
     if code == 40204:
         raise HunterQuotaError(
-            "Hunter 权益积分不足，已回退免费额度：免费积分按日发放且本次请求未带时间范围；"
-            "请确认当日免费积分未用完，或等待次日重置"
+            "Hunter 权益积分不足（40204）：当前搜索被上游按权益积分计费；"
+            "每日免费余额不代表此请求可用，未执行免费回退，请核对账号 API 权益"
         )
     if code in {401, 403}:
         raise HunterError(

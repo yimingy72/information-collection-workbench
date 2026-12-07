@@ -23,6 +23,7 @@ import httpx
 import tldextract
 
 from app.concurrency import gather_cancel_on_error, shared_semaphore, supervise
+from app.pinned_http import sni_extensions
 from app.repository import LeaseLost, Repository
 from app.subdomain_engine.transport import cool_http_host, http_host_slot, retry_seconds
 
@@ -820,7 +821,7 @@ async def probe_http(
                 authority = f"[{address}]" if ":" in address else address
                 pinned_url = str(httpx.URL(current_url).copy_with(host=address))
                 async with http_host_slot(parsed.hostname), client.stream("GET", pinned_url, headers={"Host": parsed.hostname},
-                                         extensions={"sni_hostname": parsed.hostname.encode()}) as response:
+                                         extensions=sni_extensions(parsed.hostname)) as response:
                     if response.status_code == 429:
                         cool_http_host(parsed.hostname, retry_seconds(response))
                         return HttpProbe(url=current_url, status=429)

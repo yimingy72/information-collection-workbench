@@ -17,6 +17,7 @@ from app.hunter import (
     hunter_search,
     acquire_hunter_slot,
     hunter_key_scope,
+    available_hunter_points,
 )
 from app.icp_budget import (
     IcpProxyCooling,
@@ -132,9 +133,10 @@ class HunterProxyPoolService:
         try:
             async with self._hunter_client() as client:
                 await acquire_hunter_slot(self.repo, hunter_key_scope(key))
+                checkpoint = await self.repo.hunter_budget_checkpoint(hunter_key_scope(key))
                 points = await hunter_balance(client, key=key)
-                if points.get("rest_free_point") is not None:
-                    await self.repo.hunter_budget_observe(hunter_key_scope(key), points["rest_free_point"])
+                if (available := available_hunter_points(points)) is not None:
+                    await self.repo.hunter_budget_observe(hunter_key_scope(key), available, checkpoint=checkpoint)
         except HunterError as exc:
             raise HunterProxyPoolError(str(exc)) from exc
         except (httpx.HTTPError, OSError) as exc:
@@ -165,22 +167,39 @@ class HunterProxyPoolService:
         records: list[dict[str, Any]] = []
         total = 0
         quota_detail = ""
+        probe_stats = dict.fromkeys(("stage1_done", "stage1_ok", "stage2_done", "tls_ok", "global_ok", "cn_ok", "rejected"), 0)
+        rejected_endpoints = []
+        async def observed(probe):
+            probe_stats["stage1_done"] += 1
+            probe_stats["stage1_ok"] += probe.stage1_ok
+            probe_stats["stage2_done"] += probe.stage1_ok
+            probe_stats["tls_ok"] += probe.tls_ok
+            probe_stats["global_ok"] += probe.global_ok
+            probe_stats["cn_ok"] += probe.global_ok and probe.region == "cn"
+            if not probe.global_ok:
+                probe_stats["rejected"] += 1
+                rejected_endpoints.append(probe.candidate.endpoint_key)
         try:
             async with self._hunter_client() as client:
                 scope = hunter_key_scope(key)
                 if await self.repo.hunter_budget_remaining(scope) is None:
                     await acquire_hunter_slot(self.repo, scope)
+                    checkpoint = await self.repo.hunter_budget_checkpoint(scope)
                     points = await hunter_balance(client, key=key)
-                    if points.get("rest_free_point") is None:
-                        raise HunterQuotaError("Hunter 免费余额未知，已停止采集以保护积分")
-                    await self.repo.hunter_budget_observe(scope, points["rest_free_point"])
+                    available = available_hunter_points(points)
+                    if available is None:
+                        raise HunterQuotaError("Hunter 可用余额未知，已停止采集以保护积分")
+                    await self.repo.hunter_budget_observe(scope, available, checkpoint=checkpoint)
                 for page in range(1, pages + 1):
                     await acquire_hunter_slot(self.repo, scope)
                     if not await self.repo.reserve_hunter_budget(scope, page_size):
-                        raise HunterQuotaError("Hunter 当日共享免费额度不足，已停止采集")
-                    payload = await hunter_search(
-                        client, key=key, syntax=syntax, page=page, page_size=page_size
-                    )
+                        raise HunterQuotaError("Hunter 当日共享采集预算不足，已停止采集")
+                    try:
+                        payload = await hunter_search(
+                            client, key=key, syntax=syntax, page=page, page_size=page_size
+                        )
+                    finally:
+                        await self.repo.settle_hunter_budget(scope, page_size)
                     if page == 1:
                         total = int(payload.get("total") or 0)
                         if total > HUNTER_MAX_TOTAL:
@@ -195,14 +214,15 @@ class HunterProxyPoolService:
                     if total and len(records) >= total:
                         break
             proxies = hunter_proxies(records)
-            nodes = await self.repo.upsert_hunter_proxy_nodes(proxies, syntax)
+            from app.proxy_sources.service import ProxySourceService
+            nodes = await ProxySourceService(self.repo).ingest_candidates(
+                [p for p in proxies if seen_endpoints is None or p["url"] not in seen_endpoints], "hunter", syntax, on_result=observed)
         except asyncio.CancelledError:
             await self.repo.release_hunter_proxy_query(
                 query_id, hit_count=0, total=0, error="拉取被中断"
             )
             raise
         except HunterQuotaError as exc:
-            await self.repo.hunter_budget_observe(hunter_key_scope(key), 0)
             detail = _safe_error(exc)
             if not records:
                 await self.repo.release_hunter_proxy_query(
@@ -213,7 +233,9 @@ class HunterProxyPoolService:
             # candidates, while explicitly marking this fetch as quota-limited.
             quota_detail = detail
             proxies = hunter_proxies(records)
-            nodes = await self.repo.upsert_hunter_proxy_nodes(proxies, syntax)
+            from app.proxy_sources.service import ProxySourceService
+            nodes = await ProxySourceService(self.repo).ingest_candidates(
+                [p for p in proxies if seen_endpoints is None or p["url"] not in seen_endpoints], "hunter", syntax, on_result=observed)
         except Exception as exc:
             detail = _safe_error(exc)
             await self.repo.release_hunter_proxy_query(
@@ -237,7 +259,7 @@ class HunterProxyPoolService:
             if endpoint in new_endpoints:
                 unique_nodes.append(row)
         added = sum(bool(row.get("added", True)) for row in unique_nodes)
-        cooldown_skipped = len(new_endpoints) - len(unique_nodes) + sum(bool(row.get("cooldown_skipped")) for row in unique_nodes)
+        cooldown_skipped = len(new_endpoints) - len(unique_nodes) - probe_stats["rejected"] + sum(bool(row.get("cooldown_skipped")) for row in unique_nodes)
         pending = [row for row in unique_nodes if not row.get("cooldown_skipped")
                    and row.get("status") != "active"]
         result: dict[str, Any] = {
@@ -246,10 +268,13 @@ class HunterProxyPoolService:
             "records": len(records),
             "nodes": unique_nodes,
             "added": added,
-            "duplicate": len(new_endpoints) - added - cooldown_skipped,
+            "duplicate": len(new_endpoints) - added - cooldown_skipped - probe_stats["rejected"],
             "cooldown_skipped": cooldown_skipped,
             "pending_nodes": pending,
             "candidates": proxies,
+            "probe_stats": probe_stats,
+            "rejected": probe_stats["rejected"],
+            "rejected_endpoints": rejected_endpoints,
             "limited": bool(quota_detail),
             "error": quota_detail,
             "probed": None,
@@ -397,6 +422,8 @@ class HunterProxyPoolService:
         candidates: dict[str, dict] = {}
         seen: set[str] = set()
         added = duplicate = cooldown_skipped = 0
+        probe_stats: dict[str, int] = {}
+        rejected_endpoints = []
         quota_hit = False
         for query in enabled:
             try:
@@ -421,6 +448,9 @@ class HunterProxyPoolService:
             added += int(result.get("added") or 0)
             duplicate += int(result.get("duplicate") or 0)
             cooldown_skipped += int(result.get("cooldown_skipped") or 0)
+            for key, value in result.get("probe_stats", {}).items():
+                probe_stats[key] = probe_stats.get(key, 0) + value
+            rejected_endpoints.extend(result.get("rejected_endpoints", []))
             if result.get("limited"):
                 errors.append(result["error"])
                 quota_hit = True
@@ -432,6 +462,7 @@ class HunterProxyPoolService:
         if quota_hit and not records:
             raise HunterProxyPoolQuotaError("；".join(errors))
         return {"queries": len(enabled), "records": records,
+                **probe_stats, "rejected_endpoints": rejected_endpoints,
                 "nodes": len(seen), "added": added, "duplicate": duplicate,
                 "cooldown_skipped": cooldown_skipped, "pending_nodes": pending_nodes,
                 "all_nodes": all_nodes, "candidates": list(candidates.values()), "errors": errors,

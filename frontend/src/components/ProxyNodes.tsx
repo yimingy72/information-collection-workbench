@@ -240,16 +240,17 @@ function ProxyImport({
   const [content, setContent] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string>();
+  const [onlyHealthy, setOnlyHealthy] = useState(true);
   const preview = useMemo(() => parseProxyImport(content), [content]);
   const submit = async () => {
     setBusy(true);
     try {
       const result =
         origin === "manual"
-          ? await importManualProxies(content)
-          : await addManualProxyPool(content, true);
+          ? await importManualProxies(content, onlyHealthy)
+          : await addManualProxyPool(content, true, onlyHealthy);
       setFeedback(
-        `已添加 ${result.added}，已存在 ${result.duplicates}，无效 ${result.invalid}。${result.errors
+        `已添加 ${result.added}，已存在 ${result.duplicates}，无效 ${result.invalid}${"failed" in result ? `，测活未通过 ${result.failed ?? 0}` : ""}。${result.errors
           .map((item) => `第 ${item.line} 行：${item.detail}`)
           .slice(0, 5)
           .join("；")}`,
@@ -313,8 +314,9 @@ function ProxyImport({
         </div>
       )}
       <p className="field-help">
-        预览只检查格式；可用性以备案官网检测为准。凭证不写入浏览器存储。
+        预览只检查格式；测活通过后自动准入，失败候选进入冷却记录。凭证不写入浏览器存储。
       </p>
+      <Space><Switch checked={onlyHealthy} onChange={setOnlyHealthy} />仅保留测通节点</Space>
       <div className="drawer-sticky-actions">
         <Button onClick={onClose}>关闭</Button>
         <Button
@@ -365,12 +367,16 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
   );
   const manual = useResource(getSettings);
   const sourceCatalog = useResource(getProxySources);
-  const manualRows = (manual.data?.manual_proxies ?? []).filter(
-    (node) =>
+  const manualRows = (manual.data?.manual_proxies ?? [])
+    .filter((node) =>
       (!filters.protocol || node.scheme === filters.protocol) &&
       (!filters.status || node.status === filters.status) &&
-      `${node.host}:${node.port}`.includes(term),
-  );
+      `${node.host}:${node.port}`.includes(term))
+    .sort((a, b) =>
+      Number(!["ok", "ready"].includes(a.status)) - Number(!["ok", "ready"].includes(b.status)) ||
+      (a.latency_ms ?? Infinity) - (b.latency_ms ?? Infinity));
+  const failedManualIds = (manual.data?.manual_proxies ?? [])
+    .filter((node) => ["dead", "error"].includes(node.status)).map((node) => node.id);
   const rows: NodeRow[] =
     origin === "pool"
       ? (pool.data?.items ?? []).map((node) => ({
@@ -517,7 +523,12 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
             {!row.node.capabilities && <span className="muted">未提供</span>}
           </div>
         ) : (
-          <span className="muted">备案官网检测</span>
+          <div className="source-labels proxy-capabilities">
+            {["ok", "ready"].includes(row.node.status) && <span className="soft-label">ICP</span>}
+            {row.node.tyc_ok ? <span className="soft-label">天眼查</span> : (
+              <span className="muted">{row.node.tyc_checked_at ? "天眼查未通过" : "天眼查待验证"}</span>
+            )}
+          </div>
         ),
     },
     {
@@ -852,17 +863,27 @@ export function ProxyNodes({ onHealthChange }: { onHealthChange: () => void }) {
           )}
           {origin === "pool" && (
             <Popconfirm
-              title="按已保存策略清理过期失效节点？"
+              title="清理全部失败节点？"
               description="保留健康入口及共享预算记录。"
               onConfirm={() =>
                 operate(
                   "cleanup",
-                  () => cleanupProxyPool(),
-                  "过期失效节点已清理",
+                  () => cleanupProxyPool(0),
+                  "失败节点已清理",
                 )
               }
             >
-              <Button disabled={!!busy}>过期清理</Button>
+              <Button disabled={!!busy}>一键清理失败节点</Button>
+            </Popconfirm>
+          )}
+          {origin === "manual" && (
+            <Popconfirm
+              title="清理全部失败手动入口？"
+              onConfirm={() => operate("cleanup", () => deleteManualProxies(failedManualIds), "失败入口已清理")}
+            >
+              <Button disabled={!!busy || !failedManualIds.length}>
+                一键清理失败节点
+              </Button>
             </Popconfirm>
           )}
         </Space>

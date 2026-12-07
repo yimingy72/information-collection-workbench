@@ -18,11 +18,11 @@ from ymicp_icp_budget import close_budget, execute_with_budget, start_budget
 routes = web.RouteTableDef()
 PROXY_CONTROL_TOKEN = os.getenv("ICP_PROXY_CONTROL_TOKEN", "asset-workbench-local").strip()
 SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
-# Keep the YMICP handler just below the backend cold-page timeout (90s).
-# Cold proxy sessions need JSL + captcha + query; 48s still 504ed the first
-# handshake and forced every lane into a timeout/retry storm.
-QUERY_HARD_TIMEOUT_SECONDS = float(os.getenv("YMICP_QUERY_HARD_TIMEOUT_SECONDS", "88"))
-WARMUP_HARD_TIMEOUT_SECONDS = float(os.getenv("YMICP_WARMUP_HARD_TIMEOUT_SECONDS", "60"))
+# Bound the adapter too: a backend timeout must not leave a 90s handshake
+# holding the old entry lease while its company moves to a healthy route.
+_PAGE_TIMEOUT = max(1, float(os.getenv("ICP_PAGE_TIMEOUT_SECONDS", "30")) - 2)
+QUERY_HARD_TIMEOUT_SECONDS = min(_PAGE_TIMEOUT, float(os.getenv("YMICP_QUERY_HARD_TIMEOUT_SECONDS", "28")))
+WARMUP_HARD_TIMEOUT_SECONDS = min(_PAGE_TIMEOUT, float(os.getenv("YMICP_WARMUP_HARD_TIMEOUT_SECONDS", "28")))
 _INFLIGHT_QUERIES: dict[tuple[str, str, str, str, int], asyncio.Task] = {}
 _INFLIGHT_LOCK = asyncio.Lock()
 _INFLIGHT_WARMUPS: dict[tuple[str, str], asyncio.Task] = {}

@@ -22,10 +22,11 @@ class Candidate:
     scheme: str
     host: str
     port: int
+    proxy_url: str = ""  # Explicit operator configuration only; never set by a public-list parser.
 
     @property
     def url(self) -> str:
-        return manual_proxy_url({"scheme": self.scheme, "host": self.host, "port": self.port})
+        return self.proxy_url or manual_proxy_url({"scheme": self.scheme, "host": self.host, "port": self.port})
 
     @property
     def endpoint_key(self) -> str:

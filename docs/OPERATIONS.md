@@ -126,8 +126,8 @@ YMICP 侧（`/etc/default/ymicp`，改完 `systemctl restart ymicp`）：
 | --- | --- | --- |
 | `DATABASE_URL` | 本机 workbench | 共享预算数据库；必须与 API / worker 一致 |
 | `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | 内部令牌；必须与 API / worker 一致 |
-| `YMICP_QUERY_HARD_TIMEOUT_SECONDS` | 88 | 单页请求硬超时；应低于后端 `ICP_PAGE_TIMEOUT_SECONDS=90` |
-| `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 60 | `/internal/warmup` 硬超时；应不高于后端预热超时 |
+| `YMICP_QUERY_HARD_TIMEOUT_SECONDS` | 28 | 单页请求硬超时；被后端 `ICP_PAGE_TIMEOUT_SECONDS`（默认 30）减 2 秒钳制 |
+| `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 28 | `/internal/warmup` 硬超时；应不高于后端预热超时 |
 | `config.yml` `system.detail_concurrency` | 5 | 上游 APP / 小程序详情并发，最大 20；`/query/web` 单页不用它 |
 | `config.yml` `system.port` | 16181 | 监听端口；改后同步 API / worker 的 `MIIT_API_URL` |
 | `ymicp_icp_budget.py` asyncpg pool | min 1 / max 10 | 每 YMICP 进程的数据库连接池，当前硬编码 |
@@ -148,20 +148,20 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `ICP_PROBE_ENABLED` | true | 车道分配前是否做 TCP + 工信部首页存活探测；关闭后不探测、不隔离，但也不会因探测失败而降级 |
 | `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` | 3（1～15） | 探测第一步 TCP 连接超时 |
 | `ICP_PROBE_HTTP_TIMEOUT_SECONDS` | 8（1～60） | 探测第二步 `GET https://beian.miit.gov.cn/` 超时；只接受 200 / 521；失败立即重试一次，两次都失败才算本次探测失败 |
-| `ICP_CONCURRENCY` | 40（1～40） | 企业批次宽度，也是自适应车道数的上限（实际再与代理池车道数取较小值）；数据库全局仍最多 40 个 ICP 在途。调小会立刻变慢，除非冷页比例太高 |
-| `ICP_LANE_ADAPTIVE` | true | 按实测冷页比例自适应活跃车道数。开启时从 `ICP_CONCURRENCY`（与池内车道数取小）起步，只在实测变冷时收缩；关闭即退回固定车道数，行为与旧版本完全一致 |
-| `ICP_LANE_COLD_RATIO_HIGH` | 0.30（0.05～0.9） | 最近 `ICP_LANE_WINDOW` 页的冷页比例高于该值就收缩车道（×0.8，向下取整，最少 1 条） |
-| `ICP_LANE_COLD_RATIO_LOW` | 0.10（0.01～0.5） | 冷页比例低于该值、且队列入排队 > 当前车道、最近没有空闲车道时扩张车道（×1.25，不超过上限）。两个阈值必须 `LOW < HIGH`，否则只会单边调整 |
+| `ICP_CONCURRENCY` | 256（1～256） | 本地调度安全上限，实际随健康池宽度和 ICP_GLOBAL_MAX_INFLIGHT 收敛 |
+| `ICP_LANE_ADAPTIVE` | true | 按可避免 TTL 过期比例自适应活跃车道数。开启时从 `ICP_CONCURRENCY`（与池内车道数取小）起步，只在明确 TTL 过期比例偏高时收缩；关闭即退回固定车道数，行为与旧版本完全一致 |
+| `ICP_LANE_COLD_RATIO_HIGH` | 0.30（0.05～0.9） | 最近 `ICP_LANE_WINDOW` 页的可避免 TTL 过期比例高于该值就收缩车道（×0.8，向下取整，最少 1 条） |
+| `ICP_LANE_COLD_RATIO_LOW` | 0.10（0.01～0.5） | 可避免 TTL 过期比例低于该值、且队列入排队 > 当前车道、最近没有空闲车道时扩张车道（×1.25，不超过上限）。两个阈值必须 `LOW < HIGH`，否则只会单边调整 |
 | `ICP_LANE_ADJUST_INTERVAL_SECONDS` | 30（5～300） | 两次车道调整的最小间隔，防止抖动；未发生实际调整不会重置该计时 |
-| `ICP_LANE_WINDOW` | 50（10～500） | 统计冷页比例的滑动窗口页数；窗口未填满时不调整（避免少数冷启动就把池子压到 1 条） |
+| `ICP_LANE_WINDOW` | 50（10～500） | 统计可避免 TTL 过期比例的滑动窗口页数；窗口未填满时不调整（避免少数冷启动就把池子压到 1 条） |
 | `ICP_WARMUP_CONCURRENCY` | 4（1～32） | 并行预热的出口数；每条车道热完就立刻开始查询，其余入口后台继续 |
-| `ICP_WARMUP_TIMEOUT_SECONDS` | 60（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
+| `ICP_WARMUP_TIMEOUT_SECONDS` | 30（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
 | `ICP_PROBE_CONCURRENCY` | **20**（1～64） | 车道分配前存活探测的并发数，与预热预算完全分开。每个出口仍只探一次，失败仍按健康状态机降级。73 个出口：原 4 并发实测约 100 秒，20 并发预期约 20 秒探完，首条 ICP 查询不再被探测阻塞 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭。两轮后仍失败才计入 partial |
 | `WORKER_CONCURRENCY` | 2 | worker 任务协程数 |
 | `WORKER_SHUTDOWN_TIMEOUT_SECONDS` | 30（1～600） | 收到 SIGTERM / SIGINT 后停止领取新任务，等在途任务结束的上限；超时后取消并释放租约。必须小于 compose 的 `stop_grace_period`（40 秒） |
 | `WORKER_LOOP_MAX_FAILURES` / `WORKER_LOOP_RESTART_SECONDS` | 10 / 2 | 单个后台循环连续异常次数上限 / 重启退避基数（秒）；未到上限时只重启该循环，不退出进程 |
-| `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 20 / 4 | 企业数据源请求 / 分页并发，不是 ICP 预算 |
+| `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 80 / 12 | 企业数据源请求 / 分页并发，不是 ICP 预算 |
 | `TIANYANCHA_MAX_PAGES` | 50（1～500） | 单次投资穿透的绝对分页上限；到顶按“结果不完整”报错，不静默截断 |
 | `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；按 50 次预留余量，超预算主动等待 |
 | `TIANYANCHA_INVEST_QUOTA_RETRIES` | 3（1～10） | 单出口 302004 后，每个投资页额外换出口重试的次数；被冷却的出口不会复用，只有全部出口冷却才报“所有出口投资配额均已用尽，N 秒后重试” |
@@ -170,19 +170,19 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 
 投资接口的 `302004` 是出口级配额，不是账号登录失效：程序会冷却命中出口，并立刻换一个未被冷却的出口重试当前页，默认最多额外重试 3 次（`TIANYANCHA_INVEST_QUOTA_RETRIES`）。同一出口在恢复窗口后再次 `302004` 会按 51 / 102 / 204 … 秒加倍冷却，收到正常响应即清零连击；`state=mustlogin` 才是真正的登录墙，不重试也不换出口。只有所有出口同时处于冷却时才报“所有出口投资配额均已用尽，N 秒后重试”，此时任务会保留其余结果并标记 partial，待冷却结束后补查即可。
 
-`ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 是 API / worker 进程内的 lane 节流，不是数据库预算。把间隔或冷却调得比默认更小会更快发请求，但 PostgreSQL 仍按每入口 5 页 / 8 秒和完成后 0.4 秒放行，所以通常不会真正提速，反而更快撞协议层 429 / 创宇盾；调大则更保守。共享预算本身（`backend/app/icp_budget.py` + 迁移 034～041）不是环境变量：每入口 5 页 / 8 秒、完成后至少 0.4 秒、单入口一个页面租约、全局最多 40 在途、租约 120 秒且每 20 秒续租，429 按 8 / 16 / 24 秒递增冷却。改这些会同时影响 API、worker、YMICP 和所有副本，属于业务/迁移变更，需单独评审。
+`ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 是 API / worker 进程内的 lane 节流，不是数据库预算。把间隔或冷却调得比默认更小会更快发请求，但 PostgreSQL 仍按每入口 5 页 / 8 秒和完成后 0.4 秒放行，所以通常不会真正提速，反而更快撞协议层 429 / 创宇盾；调大则更保守。共享预算本身（`backend/app/icp_budget.py` + 迁移 034～041）不是环境变量：每入口 5 页 / 8 秒、完成后至少 0.4 秒、单入口一个页面租约、全局在途默认随健康入口数扩容（最高 256，可配置更小上限）、租约 120 秒且每 20 秒续租，429 按 8 / 16 / 24 秒递增冷却。改这些会同时影响 API、worker、YMICP 和所有副本，属于业务/迁移变更，需单独评审。
 
 出口健康是 API / worker 进程内的快速失败保护，和提速参数分开：同一出口（按 URL 去重，不是按 lane 槽位）**连续连接级失败** 3 次进入 `dead`，选路直接跳过；失败 1～2 次为 `suspect`，仍可选但排到队尾；成功一次即清零连续失败，连续成功 2 次恢复 `healthy`。**判死只看“这个出口根本连不上”**：TCP 连接失败 / `ConnectError` / `ConnectTimeout` / `ProxyError` 计入；HTTP 429（任意文案，包括“ICP 共享冷却中”）、HTTP 403 / 5xx、创宇盾 / WAF、页面超时、JSON / 字段异常全部只降级为 `suspect` 并立即换出口，不增加 `dead` 计数。2026-12 的真实事故就是这样整轮报废的：普通 429 不含“创宇盾”被判致命，9 分钟内 70 个出口全死，随后 2546 家企业连页都没请求就失败。连续失败还有 300 秒衰减（`ICP_EGRESS_FAILURE_DECAY_SECONDS`，30～3600）：距上一次失败超过该值后计数视为 0，上一轮留下的 `consecutive_failures=2` 不会让下一轮第一次失败就 dead。单次探测失败同样只是 `suspect`，探测内部会立即重试一次；只有两次都失败才记一次失败，且只有 TCP 段失败计入 `dead`，HTTP 层超时 / 非 200-521 不计。`dead` 后，选路需要恢复容量时首次探测在 60 秒（`ICP_EGRESS_PROBE_FIRST_SECONDS`），失败按 60 / 120 / 240 … 指数退避到 `ICP_EGRESS_RECOVERY_SECONDS`，探测成功立即恢复 `healthy` 并清零计数。状态只在本进程内、单次 run 的生命周期内有意义，进程重启或新 run 从 `healthy` 重新开始；同一出口的数据库预算和冷却仍跨任务 / 进程共享。
 
 车道分配前会对每个出口做存活探测：先 TCP 连接 3 秒，通过后再 `GET https://beian.miit.gov.cn/` 8 秒，只接受 200 / 521；失败立即重试一次，两次都失败才算本次探测失败。探测同样领取页面租约、计入每入口 5 页 / 8 秒的共享预算，重试也各自领取预算，并发不超过 `ICP_PROBE_CONCURRENCY`（默认 20，范围 1～64；与预热用的 `ICP_WARMUP_CONCURRENCY` 分开，73 个出口原 4 并发实测约 100 秒，预期约 20 秒探完）；探测失败只把出口降级为 `suspect`，不中断任务，只有 TCP 段失败才累加 `dead` 计数，连续达到 `ICP_EGRESS_FAILURE_THRESHOLD` 才标 `dead`。页面请求失败（含超时、429、403/5xx、创宇盾）会立即解绑该公司的会话（轮换代次、换新 YMICP 会话键），下一次重试重新选一个 `healthy` 出口，不等 `_page_sessions` 的 180 秒 TTL；除连接级失败外的页面失败都不增加 `dead` 计数。
 
-选路时若所有出口都不可路由（`dead`），`acquire` 不会立刻让排队企业各自失败：先由第一个等待者同步做一次**全量恢复探测**（每个出口一次 TCP + 首页，20 并发，70 个出口约 20 秒），探测出可用出口就直接继续本轮。**探活通过就是出口可达的最新证据，会把 `dead` 出口恢复为 `healthy`**；sweep 结束时再核对一次存活数，只有确实一个都不可路由才抛 `IcpEgressUnavailable`，错误信息写“连续失败达到阈值”（sweep 有通过项却因后续连接级失败没能留住时写“其中 M 个探活通过但没能留住”）。上游 429 不再把出口 `retire`：只把该出口冷却推后 `Retry-After` 秒，和全局共享冷却叠加，冷却结束自动回选路；因此不会再出现“一次 429 永久废掉一个出口、sweep 刚探活又被下一次 429 废掉”的情况。同一结果在探测周期内复用，2547 家企业不会各探一遍；不会死循环或静默返回空。企业级重试不再重复消耗。恢复探测通过 `SharedIcpLimiter.run(proxy:节点UUID)` 执行，数据库不可用或入口冷却时只跳过探测、保留原健康状态，不影响采集。
+选路时若所有出口都不可路由（`dead`），`acquire` 不会立刻让排队企业各自失败：先由第一个等待者同步做一次**全量恢复探测**（每个出口一次 TCP + 首页，20 并发，70 个出口约 20 秒），探测出可用出口就直接继续本轮。**探活通过就是出口可达的最新证据，会把 `dead` 出口恢复为 `healthy`**；sweep 结束时再核对一次存活数，只有确实一个都不可路由才抛 `IcpEgressUnavailable`，错误信息写“连续失败达到阈值”（sweep 有通过项却因后续连接级失败没能留住时写“其中 M 个探活通过但没能留住”）。一次真实 429 只冷却，第二次真实 429 将对应入口在本轮隔离；共享通知不计次数，所有健康入口也必须等全局冷却结束；因此不会再出现“一次 429 永久废掉一个出口、sweep 刚探活又被下一次 429 废掉”的情况。同一结果在探测周期内复用，2547 家企业不会各探一遍；不会死循环或静默返回空。企业级重试不再重复消耗。恢复探测通过 `SharedIcpLimiter.run(proxy:节点UUID)` 执行，数据库不可用或入口冷却时只跳过探测、保留原健康状态，不影响采集。
 
-本仓库没有 `ICP_PROXY_CONCURRENCY` 这个变量；历史文档里的全局上限现在是 `ICP_CONCURRENCY=40`。`ICP_PROXY_CONCURRENCY_PER_NODE` 才是每入口本地槽位。调并发时优先增加**独立出口**，不要把同一出口拆成多个“节点”，也不要指望调大 `ICP_PROXY_CONCURRENCY_PER_NODE` 突破 5 页 / 8 秒。
+本仓库没有 `ICP_PROXY_CONCURRENCY`。`ICP_GLOBAL_MAX_INFLIGHT=0` 在 PostgreSQL 中按已检测健康入口数动态计算全局容量（最高 256），正值设置更小共享上限；API、worker、YMICP 必须保持相同值。`ICP_CONCURRENCY` 默认 256，是本地任务调度安全上限，实际取池宽度与共享上限。每入口仍只持一页租约、5 次 / 8 秒、完成间隔至少 0.4 秒，不增加单入口额度。迁移 052 必须先由 API / worker 应用，再重启对应版本 YMICP。
 
-**车道数不是越多越好。** 验证码认证在 YMICP 侧只有 20 秒 / 5 次；70 个出口开满 40 条车道时，实测每条车道 19.3 秒才轮到下一页，恰好卡在认证过期边界，于是 38% 的页面轮到时要重走 JSL + 验证码（14～16 秒），把平均单页拖到 7.9 秒、总吞吐只有 2.1 次/秒。开启 `ICP_LANE_ADAPTIVE` 后，控制器用最近 `ICP_LANE_WINDOW`（默认 50）页的 `page_kind` 统计冷页比例：冷页比例 > `ICP_LANE_COLD_RATIO_HIGH`（默认 30%）就把活跃车道 ×0.8；冷页比例 < `ICP_LANE_COLD_RATIO_LOW`（默认 10%）且队列积压、最近没有空闲车道就 ×1.25；其余保持不变；两次调整至少间隔 `ICP_LANE_ADJUST_INTERVAL_SECONDS`（默认 30 秒），车道数始终夹在 `[1, min(ICP_CONCURRENCY, 池内车道数)]`。worker 数量固定为上限定值，调整只改动态 gate 的许可数（`_IcpLaneGate`），不会重建任务；没有空闲车道时排队的 worker 就是“队列积压”的证据。每次调整打一条 `icp_lane_adjust` 日志（`from` / `to` / `cold_ratio` / `window` / `pending` / `ceiling`），轮次结束时打 `icp_lane_summary`（最终车道数、调整次数、窗口内冷页比例）。`icp_company_retry_round` 日志额外带 `adaptive_lanes`；run 统计表没有车道列（需要迁移），所以车道数只出现在日志里。
+ICP 自适应车道仅以 `avoidable_ttl_expiry_ratio` 缩容：最近 50 页中明确 TTL 过期的比例 >30% 才 ×0.8；<10%、有积压且持续饱和才 ×1.25，至少间隔 30 秒。initial 和 uses 是正常认证成本，未知慢页也不能当成 TTL；原始 `cold_ratio` 仅用于诊断。查看 `icp_lane_adjust` 与 `icp_lane_summary` 的两个独立比例，勿再因正常 34% 冷页压缩健康池。
 
-排查时先看 `icp_lane_adjust` 是否持续向下：只有冷页比例真实偏高才会收缩。若 `from` 一路降到 20 以下而 `cold_ratio` 仍 > 0.3，说明瓶颈不是车道数（多半是出口质量、共享冷却或 429 退避），此时不要再调大 `ICP_CONCURRENCY`。若 `icp_lane_adjust` 显示车道数每隔一个调整间隔就反向（例如 25 ↔ 31 来回），说明 50 页窗口的采样噪声（冷页比例约 0.2 时标准差约 0.06）叠加 25% 步长造成了小幅振荡：把 `ICP_LANE_ADJUST_INTERVAL_SECONDS` 调到 60～120、把 `ICP_LANE_WINDOW` 调到 100～200，或把两个阈值拉开（例如 0.35 / 0.05）都能让它更稳，代价是收敛变慢。`ICP_LANE_COLD_RATIO_LOW` 必须小于 `HIGH`，否则控制器只会单边调整。关掉 `ICP_LANE_ADAPTIVE=false` 即完全回到旧的固定车道行为，用于对比或回滚。
+重复真实业务 429 按入口统计：第一次只冷却，第二次在本轮隔离该入口；共享冷却通知不算真实 429，不隔离无辜入口。全局等待仍严格执行，恢复默认允许 6 次（`ICP_RATE_LIMIT_MAX_PAUSES`），恢复后才允许健康入口继续。不能重启或刷新认证清预算。慢 / 超时入口延后 60 秒；有完整结果仍保留，不把超时当作零备案。
 
 生效方式：
 
@@ -286,8 +286,8 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 ```
 
 - 手动“立即拉取”占用该语法租约，失败原因写回语法行的 `last_error`；自动来源任务每分钟检查到期来源，Hunter 默认每天刷新。不要同时运行旧版独立补池进程。
-- `40204` 表示 Hunter 权益积分不足；请求本身不带 `start_time` / `end_time`，应使用每日免费积分。若仍频繁出现，确认 Key 的免费额度或降低页数。
-- 所有 Hunter 请求（含余额）使用按 Key 摘要持久化的至少 8 秒发送槽。收费页先原子预留免费预算；未知余额与不足均拒绝，不直连 / 不改用权益积分。余额刷新不会抬高当日 ledger，进程重启不清零；不带时间范围。049 的互斥语法替换旧重叠默认查询，新语法当日命中量未实测。
+- `40204` 表示本次搜索权益积分不足；每日免费 500 不是 API 免费调用保证，也没有自动免费回退。2026-12-07 经指定国内出口做两次受控对照：049 SOCKS5 常用口与 043 电信，page_size=10 / is_web=3 / 无时间范围，均 code=200、各返回 10 条，consume_quota 均为“消耗权益积分：10”，权益余量依次 2990 / 2980；由此确认错误根因是账号 API 计费桶而非 049 的 OR 语法，未继续搜索诊断。
+- 免费与权益余额可校准本地错误零值；在途预留和当日累计账本均保留。`HUNTER_DAILY_MAX_POINTS` 默认 500，可降低为 100 控制已充值账号花费；默认每语法仍 1 页 × 10 条。未知余额 / 预算不足停止，40204 不再写入假免费余额 0。
 - 单条语法第一页 `total` 超过 5000 会被拒绝并写“语法过宽，疑似未过滤代理特征”，不会入库。HTTP 代理必须用 `protocol.banner="HTTP/1.1 200 Connection established"` 过滤；`protocol=="http"` 单独使用会匹配普通网站。
 - 新采集节点先做协议预筛与通用可信 TLS 双目标检测，`active` 只表示当前通用健康，不自动授予 ICP / 天眼查。已准入的旧 ICP 节点继续使用共享预算下的备案官网检测；521 仅表示挑战页连通，429 遵守原共享冷却。
 - 清理只删除 `disabled_at` 超过 `cleanup_days` 的 dead 节点，不清理 `icp_egress_budgets` 历史。
@@ -295,11 +295,11 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 ### 精选来源与两级检测（迁移 049）
 
-`GET /api/v1/proxy-sources` 查看 17 个固定来源的配置、启用、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。TheSpeedX、proxifly、GeoNode 默认关闭。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
+`GET /api/v1/proxy-sources` 查看高产公开聚合与 Hunter 两个固定渠道的配置、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。超时 ProxyScrape 与低效备用渠道已移除，历史任务保留。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
 
 `POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时跳过解析；独立到期复检仍会进行。
 
-公开节点默认尚未准入。先 `GET /api/v1/proxy-pool?capability=global_ok&protocol=socks4&region=overseas&limit=50&offset=0` 按服务器分页检查，再 `PATCH /api/v1/proxy-pool/{id}` 提交 `{"approved":true}` 显式批准通用消费。`sources[]` 包含全部来源，`counts` 是兼容的全池统计，`filtered_counts` 是当前筛选口径。SOCKS4 不支持 ICP / YMICP，不应添加到手动 ICP 引导区；准入 API 也不会增加业务能力。
+测通公开节点自动准入，无须人工二次批准。可用 `GET /api/v1/proxy-pool?capability=global_ok&protocol=socks4&region=overseas&limit=50&offset=0` 按服务器分页检查；`PATCH /api/v1/proxy-pool/{id}` 仅用于操作人额外变更准入。`sources[]` 包含全部来源，`counts` 是兼容的全池统计，`filtered_counts` 是当前筛选口径。SOCKS4 不支持 ICP / YMICP，不应添加到手动 ICP 引导区；准入 API 也不会增加业务能力。
 
 测活健康与采集观察分开：再次看到 active / dead 不会降级健康、清错误或清冷却。墓碑按 endpoint 跨来源、跨进程保留，首次 15 分钟，再失败为 1 / 6 / 24 小时，30 天后清理摘要；源 / 节点清理都不清 ICP 历史或 Hunter ledger。通用探测使用 250 并发 S1（2 秒）和 30 并发 S2（每目标 5 秒），单 IP 最多 2 并发。S2 的 TLS 失败应排查证书 / 主机名 / 真隧道，禁止关闭验证来提高存活率。通用测活不会触发 ICP 冷却。
 
@@ -327,7 +327,7 @@ HUNTER_API_KEY=... HUNTER_PROXY=http://user:pass@host:port \
 
 普通业务 HTTP 请求按节点轮询，复用每入口最多 8 条连接、60 秒 keepalive；连接失败的入口短暂冷却 15 秒，并在池内尝试其余节点。每个来源仍共享原有请求预算，429 进入来源冷却，不通过换代理硬绕过。
 
-ICP 按 `proxy:节点UUID` 分别保持 5 页 / 8 秒、完成后至少 0.4 秒及单页租约，全局 40 在途。连续创宇盾拦截逐步冷却 8 / 16 / 24 / 32 秒起、每次增加 8 秒；成功清零连击，额度不重置。健康入口不额外叠加固定 3 秒或 1.6 秒等待，满额后只等剩余窗口。冷却返回后调度器立即改用其他就绪入口，避免等待耗尽页面超时。释放入口会主动唤醒等待任务；不会因另一个入口的长冷却固定休眠。TCP 连接保持复用，验证码认证沿用 20 秒期限、token 沿用上游期限，过期后在原入口预算内刷新。
+ICP 按 `proxy:节点UUID` 分别保持 5 页 / 8 秒、完成后至少 0.4 秒及单页租约，动态全局在途上限。连续创宇盾拦截逐步冷却 8 / 16 / 24 / 32 秒起、每次增加 8 秒；成功清零连击，额度不重置。健康入口不额外叠加固定 3 秒或 1.6 秒等待，满额后只等剩余窗口。冷却返回后调度器立即改用其他就绪入口，避免等待耗尽页面超时。释放入口会主动唤醒等待任务；不会因另一个入口的长冷却固定休眠。TCP 连接保持复用，验证码认证沿用 20 秒期限、token 沿用上游期限，过期后在原入口预算内刷新。
 
 `ICP_PROXY_CONCURRENCY_PER_NODE` 保持默认 1。多个入口可以并发，同入口增加本地槽位不会增加数据库额度：YMICP 的 `claim_icp_budget` 对每个 `proxy:<节点UUID>` 只发一个页面租约，第二条车道只能排队；而且同一出口的多条会话会各自过期（验证码认证 20 秒 / 5 次），反而增加冷启动。要提速只能增加**独立出口**。独立出口由用户确认；同出口只启用一个入口。所有副本共用数据库，企业来源不再被全局任务锁串行化。
 
@@ -350,7 +350,7 @@ FROM icp_egress_budgets
 ORDER BY budget_key;
 ```
 
-迁移 040 撤销 039 的统一 3 秒完成间距及默认统一平滑，恢复健康入口的 5 次 / 8 秒滚动窗口和 0.4 秒完成间隔；不清空请求历史、租约或冷却。冷却恢复最多 2 轮；查看 `icp_task_pause` 的次数与恢复标记。验证码认证最多复用 5 次；刷新认证不重置页面或 HTTP 历史。
+迁移 040 撤销 039 的统一 3 秒完成间距及默认统一平滑，恢复健康入口的 5 次 / 8 秒滚动窗口和 0.4 秒完成间隔；不清空请求历史、租约或冷却。冷却恢复默认最多 6 次共享恢复；查看 `icp_task_pause` 的次数与恢复标记。验证码认证最多复用 5 次；刷新认证不重置页面或 HTTP 历史。
 
 迁移 038 将限流补到每次上游 HTTP，包含认证与 JS 验证。定位 429 查看 `icp_rate_limit_detail` 的原始脱敏业务消息，以及 `icp_page_result` / `icp_page_fetch` 的 `page_kind`（cold/warm）、认证年龄、uses、续期标记和 `icp_http_request` 的实际请求时间；入口预热看 `icp_warmup_summary` / `icp_warmup_entry`；自适应车道看 `icp_lane_adjust`（每次调整）与 `icp_lane_summary`（本轮最终车道数、调整次数、窗口冷页比例）。日志不记录认证 Cookie、token 或代理密码。全量复测前确认共享冷却为零，运行中持续保存日志，完成后再重建 worker，避免丢失诊断。
 
@@ -534,7 +534,7 @@ API / worker 启动会应用尚未执行的迁移。按表行数与配置摘要�
 
 ### 部署核验
 
-048 随 API / worker 启动增量迁移，无预算清表或窗口重置。后端修改后用 `Dockerfile.local` 重建 api / worker（compose bake 失败时直接 `docker build -f Dockerfile.local`），再按已有 compose 项目 `asset-workbench` 更新服务；本修改同时涉及 `scripts/ymicp_patched.py` 与 `scripts/ymicp_icp_budget.py`，需同步更新独立 YMICP 运行产物并重启其服务，不能只换 API 镜像。`ICP_PROXY_REQUEST_GAP_SECONDS` 的 compose fallback 已与 `.env.example` 对齐为 1.0 秒；数据库至少 0.4 秒、每入口单页与全局 40 租约均未放宽。
+048 随 API / worker 启动增量迁移，无预算清表或窗口重置。后端修改后用 `Dockerfile.local` 重建 api / worker（compose bake 失败时直接 `docker build -f Dockerfile.local`），再按已有 compose 项目 `asset-workbench` 更新服务；本修改同时涉及 `scripts/ymicp_patched.py` 与 `scripts/ymicp_icp_budget.py`，需同步更新独立 YMICP 运行产物并重启其服务，不能只换 API 镜像。`ICP_PROXY_REQUEST_GAP_SECONDS` 的 compose fallback 已与 `.env.example` 对齐为 1.0 秒；数据库至少 0.4 秒、每入口单页不变，全局容量由迁移 052 按健康入口数动态计算。
 
 只读检查 `/api/v1/proxy-pool/settings`（不应再 404/405）、`/api/v1/settings` 的 `proxy_summary`、`/api/v1/overview` 与两个 `/progress` 接口。预算库故障应暂停投资查询，不能出现“回退到进程内预算”；ICP 未验证手动入口会被拒绝，active 持久池则能通过 YMICP 准入。遥测未知总量为 null 是正常状态；子域内部队列尚未暴露时只显示持久化结果的计数。查看 `icp_lane_summary.auth_reasons` 及 YMICP diagnostics 中原因分组，区分正常认证续期和出口变更。
 
@@ -573,3 +573,6 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 ```
 
 单独子域流式基准从 git 对象 34f8585 加载旧实现，输入 13 来源、20% 跨源重复与 50 ms HTTP 夹具，核对结果和 sources 并集；新引擎按其夹具中的健康入口数伸缩，不再是两侧固定 20 槽对照，不承诺所有负载达到 10 倍。DNS 记录 / SRV 回放单独核验旧 26 HTTP / 根、新 0 HTTP / 根。整体闸门请使用上面的 benchmark_10x_replay，隔离库全量验证同时设置 WORKBENCH_TEST_DATABASE_URL 与 PROXY_SOURCES_TEST_DATABASE_URL，均指向临时 *_test 库，完成后停止并清理自建临时集群。
+
+
+升级本次热修需应用 051 / 052，重建 `Dockerfile.local` 的 api / worker 及 `Dockerfile.ymicp` 的 YMICP，前端重新构建。同步设置所有进程 `ICP_GLOBAL_MAX_INFLIGHT`、`ICP_PAGE_TIMEOUT_SECONDS`；旧 88/60 秒 YMICP 硬超时会被新页面上限钳制。已验证健康池自动准入，旧手动入口由后台每 30 分钟补做天眼查地域验证，未通过不参与企业查询；ICP 继续按独立能力选路。无须重建数据库或清预算。

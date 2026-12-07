@@ -191,7 +191,7 @@ def routable_manual_proxy_rows(config: dict[str, Any]) -> list[dict[str, Any]]:
     ]
     # Healthy entries first, then untested, then entries with consecutive
     # failures (still routable, but at the tail). Stable for equal ranks.
-    rows.sort(key=lambda row: _HEALTH_RANK.get(_proxy_status(row), 2))
+    rows.sort(key=lambda row: (_HEALTH_RANK.get(_proxy_status(row), 2), row.get("latency_ms") or 999999))
     return rows
 
 
@@ -211,7 +211,7 @@ def proxy_region(row: dict[str, Any]) -> str:
 def managed_proxy_urls(config: dict[str, Any], capability: str = "icp_ok") -> list[str]:
     """Active nodes from the persisted Hunter/manual proxy pool."""
     return list(dict.fromkeys(
-        url for row in config.get("proxy_pool_nodes") or []
+        url for row in sorted(config.get("proxy_pool_nodes") or [], key=lambda r: r.get("latency_ms") or 999999)
         if row.get("status", "active") == "active"
         if not row.get("disabled_at")
         if row.get("approved", True)
@@ -268,6 +268,9 @@ def requires_generic_probe(row: dict[str, Any]) -> bool:
 
 
 def require_proxy_urls(config: dict[str, Any], capability: str = "icp_ok") -> list[str]:
+    if capability == "tyc_ok":
+        config = {**config, "manual_proxies": [row for row in config.get("manual_proxies") or []
+                    if row.get("tyc_ok", False)]}
     if capability == "global_ok":
         config = {**config, "manual_proxies": [row for row in config.get("manual_proxies") or []
                     if _proxy_status(row) in {"ok", "ready"} and not _cooldown_seconds(row)]}
@@ -275,11 +278,15 @@ def require_proxy_urls(config: dict[str, Any], capability: str = "icp_ok") -> li
     if capability != "global_ok":
         urls = [url for url in urls if not url.startswith("socks4:")]
     if not urls:
+        if capability == "tyc_ok":
+            raise ProxyPoolError("没有通过天眼查大陆地域验证的代理，请重新检测入口；ICP 官网可达不代表天眼查可用")
         raise ProxyPoolError(
             proxy_pool_notice(config)
             or "没有可用代理，请在基础配置中添加并检测 HTTP / SOCKS5 代理"
         )
-    return urls
+    latency = {manual_proxy_url(row): row.get("latency_ms") or 999999 for row in config.get("manual_proxies", [])}
+    latency.update({row.get("url"): row.get("latency_ms") or 999999 for row in config.get("proxy_pool_nodes", [])})
+    return sorted(urls, key=lambda url: latency.get(url, 999999))
 
 
 def redact_proxy_url(url: str) -> str:
@@ -469,10 +476,13 @@ def proxy_tls_context() -> ssl.SSLContext:
 
 def proxy_http_transport(route: str, **kwargs: Any) -> httpx.AsyncBaseTransport:
     """Generic transport; certificates and hostnames are always verified."""
+    from app.pinned_http import PinnedProxyTransport
     if route.startswith("socks4://"):
         from httpx_socks import AsyncProxyTransport
-        return AsyncProxyTransport.from_url(route, verify=proxy_tls_context(), trust_env=False, **kwargs)
-    return httpx.AsyncHTTPTransport(proxy=route, verify=proxy_tls_context(), trust_env=False, **kwargs)
+        ordinary = AsyncProxyTransport.from_url(route, verify=proxy_tls_context(), trust_env=False, **kwargs)
+    else:
+        ordinary = httpx.AsyncHTTPTransport(proxy=route, verify=proxy_tls_context(), trust_env=False, **kwargs)
+    return PinnedProxyTransport(route, ordinary, proxy_tls_context())
 
 
 class _PermitStream(httpx.AsyncByteStream):

@@ -2,22 +2,43 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Iterable
+from urllib.parse import urlsplit, unquote
 
 import httpx
 from python_socks.async_.asyncio import Proxy
 
 from app.proxy_pool import proxy_http_transport, proxy_tls_context
 from app.proxy_sources.base import Candidate
+from app.settings import settings
 
 S1_TARGET = ("1.1.1.1", 443)  # numeric IPv4, including for SOCKS4 (not SOCKS4a)
 GENERIC_TARGETS = ("https://www.cloudflare.com/cdn-cgi/trace", "https://example.com/")
 S1_TIMEOUT = 2.0
 S2_TIMEOUT = 5.0
+TYC_PROBE_URL = "https://capi.tianyancha.com/cloud-tempest/web/searchCompanyV4?key=workbench-egress-validation&pageNum=1&pageSize=1"
+
+
+async def verify_tianyancha(route: str) -> bool:
+    """One bounded regional admission request, never a company tree crawl."""
+    try:
+        async with httpx.AsyncClient(transport=proxy_http_transport(route), timeout=5,
+                                     trust_env=False, follow_redirects=False) as client:
+            response = await client.get(TYC_PROBE_URL)
+        if response.status_code != 200:
+            return False
+        data = response.json()
+        return (isinstance(data, dict) and data.get("state") == "ok"
+                and data.get("errorCode") in (None, 0, "0", "")
+                and "bannedlocation" not in response.text.casefold()
+                and isinstance(data.get("data"), dict))
+    except (httpx.HTTPError, ValueError, OSError):
+        return False
 
 
 @dataclass
@@ -42,9 +63,10 @@ async def protocol_handshake(candidate: Candidate) -> None:
     """Check the actual unauthenticated proxy protocol, never just TCP/SYN."""
     # Defense in depth: callers cannot send a crafted hostname/private target
     # past the list parser by constructing a Candidate directly.
-    address = ipaddress.ip_address(candidate.host)
-    if not address.is_global or address.is_multicast or "%" in candidate.host:
-        raise ValueError("候选必须为公网 IP")
+    if not candidate.proxy_url:
+        address = ipaddress.ip_address(candidate.host)
+        if not address.is_global or address.is_multicast or "%" in candidate.host:
+            raise ValueError("候选必须为公网 IP")
     async with asyncio.timeout(S1_TIMEOUT):
         if candidate.scheme in {"socks4", "socks5"}:
             sock = await Proxy.from_url(candidate.url, rdns=False).connect(
@@ -59,7 +81,12 @@ async def protocol_handshake(candidate: Candidate) -> None:
                 candidate.host, candidate.port, limit=8192,
                 ssl=proxy_tls_context() if candidate.scheme == "https" else None)
             authority = f"{S1_TARGET[0]}:{S1_TARGET[1]}"
-            writer.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
+            auth = ""
+            parsed = urlsplit(candidate.url)
+            if parsed.username:
+                credentials = f"{unquote(parsed.username)}:{unquote(parsed.password or '')}"
+                auth = "Proxy-Authorization: Basic " + base64.b64encode(credentials.encode()).decode() + "\r\n"
+            writer.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n".encode("ascii"))
             await writer.drain()
             header = await reader.readuntil(b"\r\n\r\n")
             line = header.split(b"\r\n", 1)[0]
@@ -113,6 +140,9 @@ async def verified_https(candidate: Candidate) -> ProbeResult:
             result.global_ok = True
             result.capabilities["global_ok"] = True
             result.latency_ms = round((asyncio.get_running_loop().time() - started) * 1000)
+            if result.latency_ms > settings.proxy_max_latency_ms:
+                result.global_ok = result.capabilities["global_ok"] = False
+                result.error = "代理延迟超过主池准入上限"
     except Exception:
         # Never persist upstream URLs, credentials or reflected response bodies.
         result.error = "可信 TLS 或双目标 HTTPS 验真失败"
