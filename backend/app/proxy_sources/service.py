@@ -9,16 +9,24 @@ from uuid import uuid4
 
 import httpx
 
-from app.icp_budget import retry_after_seconds
-from app.proxy_pool import ProxyPoolTransport, redact_proxy_error, require_proxy_urls
-from app.proxy_sources.base import SourceHttpError, parse_candidate
+from app.icp_budget import SharedIcpLimiter, IcpSharedRateLimited, icp_http_request, retry_after_seconds
+from app.proxy_pool import ICP_PROBE_URL, ProxyPoolTransport, parse_proxy_url, probe_icp_proxy, redact_proxy_error, require_proxy_urls
+from app.proxy_sources.base import Candidate, SourceHttpError, parse_candidate
 from app.proxy_sources.catalog import ProxySourceRegistry, default_registry
-from app.proxy_sources.prober import ProbeResult, probe_candidates
+from app.proxy_sources.prober import ProbeResult, probe_candidates, verify_tianyancha
 
 
 def counters() -> dict[str, Any]:
     return dict.fromkeys(("raw", "fetched", "unique", "added", "duplicate", "cooldown_skipped",
-                          "stage1_done", "stage1_ok", "stage2_done", "tls_ok", "global_ok", "cn_ok", "errors"), 0)
+                          "stage1_done", "stage1_ok", "stage2_done", "tls_ok", "global_ok", "cn_ok", "errors", "rejected"), 0)
+
+
+def candidate_for_node(row, source_id):
+    candidate = parse_candidate(row["url"])
+    if candidate is None and source_id == "manual":
+        parsed = parse_proxy_url(row["url"])
+        candidate = Candidate(parsed["scheme"], parsed["host"], parsed["port"], row["url"])
+    return candidate
 
 
 def run_view(row: Any) -> dict:
@@ -34,6 +42,42 @@ class ProxySourceService:
     def __init__(self, repo, registry: ProxySourceRegistry | None = None) -> None:
         self.repo = repo
         self.registry = registry or default_registry()
+
+    async def admit_business(self, result: ProbeResult) -> None:
+        if not result.global_ok or result.region != "cn" or result.candidate.scheme == "socks4":
+            return
+        # Candidate identity remains the same after admission, so ICP probes,
+        # authentication and pages share this entry's database lease/budget.
+        node_id = await self.repo.proxy_candidate_id(result.candidate.endpoint_key)
+        limiter = SharedIcpLimiter(self.repo.pool)
+        async def operation():
+            async with icp_http_request("GET", ICP_PROBE_URL):
+                return await probe_icp_proxy(result.candidate.url)
+        try:
+            await limiter.run(f"proxy:{node_id}", operation)
+            result.capabilities["icp_ok"] = True
+        except IcpSharedRateLimited as exc:
+            if exc.upstream:
+                await limiter.cooldown(None, exc.delay)
+        except Exception:
+            pass
+        result.capabilities["tyc_ok"] = await verify_tianyancha(result.candidate.url)
+
+    async def ingest_candidates(self, values: list[dict], source_id: str, query_id: str = "",
+                                *, on_result=None, run_id=None, token=None) -> list[dict]:
+        eligible = await self.repo.eligible_proxy_candidates(values)
+        candidates = [c for row in eligible if (c := candidate_for_node(row, source_id))]
+        saved = [dict(row) for row in await self.repo.verified_proxy_candidates(values)]
+        if saved:
+            await self.repo.link_verified_proxy_candidates([row["endpoint_key"] for row in saved], source_id, query_id)
+        async def observed(result):
+            await self.admit_business(result)
+            rows = await self.repo.save_verified_proxy_candidates([result.row()], source_id, query_id, run_id=run_id, token=token)
+            saved.extend(dict(row) for row in rows)
+            if on_result:
+                await on_result(result)
+        await probe_candidates(candidates, on_result=observed)
+        return saved
 
     async def sources(self) -> list[dict]:
         settings = await self.repo.get_proxy_pool_settings()
@@ -64,12 +108,13 @@ class ProxySourceService:
         token = token or uuid4()
         claimed = await self.repo.claim_source_probe_nodes([n["id"] for n in nodes], token, force=force)
         by_endpoint = {n["endpoint_key"]: n for n in claimed}
-        candidates = [c for n in claimed if (c := parse_candidate(n["url"])) is not None]
+        candidates = [c for n in claimed if (c := candidate_for_node(n, n["source"])) is not None]
         pending: list[dict] = []
         last_flush = asyncio.get_running_loop().time()
 
         async def save(result: ProbeResult) -> None:
             nonlocal last_flush
+            await self.admit_business(result)
             pending.append(result.row())
             if len(pending) >= 100 or asyncio.get_running_loop().time() - last_flush >= .5:
                 batch, pending[:] = list(pending), []
@@ -123,17 +168,21 @@ class ProxySourceService:
                 latencies = []
                 error = ""
                 retry = 0
+                values = []
+                union_counts = {}
                 try:
                     await snapshot("fetching")
                     if source.kind == "hunter":
                         from app.hunter_proxy_pool import HunterProxyPoolService
                         fetched = await HunterProxyPoolService(self.repo).fetch_enabled_queries(probe_inline=False)
-                        local.update({k: fetched.get(k, 0) for k in ("records", "added", "duplicate", "cooldown_skipped")})
+                        local.update({k: fetched.get(k, 0) for k in counters() if k != "errors"})
                         local["raw"] = local["fetched"] = fetched.get("records", 0)
                         local["unique"] = fetched.get("nodes", 0)
                         nodes = fetched.get("pending_nodes", [])
                         membership = {p["url"]: {"endpoint_key": p["url"], "added": False, "cooldown_skipped": True}
                                       for p in fetched.get("candidates", [])}
+                        for endpoint in fetched.get("rejected_endpoints", []):
+                            membership[endpoint].update(rejected=True, cooldown_skipped=False)
                         for node in fetched.get("all_nodes", []):
                             endpoint = node.get("endpoint_key") or node["url"]
                             membership[endpoint] = {"endpoint_key": endpoint, "added": bool(node.get("added")),
@@ -159,24 +208,10 @@ class ProxySourceService:
                         local["coverage_note"] = batch.coverage_note
                         cache = batch.cache
                         nodes = []
-                        membership = {c.endpoint_key: {"endpoint_key": c.endpoint_key, "added": False,
-                                                       "cooldown_skipped": True} for c in batch.candidates}
-                        for offset in range(0, len(batch.candidates), 500):
-                            values = [c.row() for c in batch.candidates[offset:offset + 500]]
-                            saved = await self.repo.upsert_source_proxy_nodes(values, source_id)
-                            local["cooldown_skipped"] += len(values) - len(saved)
-                            for node in saved:
-                                row = dict(node)
-                                membership[row["endpoint_key"]] = {
-                                    "endpoint_key": row["endpoint_key"], "added": bool(row["added"]),
-                                    "cooldown_skipped": bool(row["cooldown_skipped"])}
-                                local["added"] += bool(row["added"])
-                                if row["cooldown_skipped"]:
-                                    local["cooldown_skipped"] += 1
-                                else:
-                                    local["duplicate"] += not row["added"]
-                                    if not (row["approved"] and row["capabilities"].get("icp_ok")):
-                                        nodes.append(row)
+                        membership = {row["endpoint_key"]: dict(row) for row in
+                                      await self.repo.proxy_candidate_membership([c.row() for c in batch.candidates])}
+                        values = [c.row() for c in batch.candidates if c.endpoint_key not in seen]
+                        seen.update(c.endpoint_key for c in batch.candidates)
 
                     # A repeated endpoint in another source still gains its
                     # provenance relation, but never another probe in this run.
@@ -186,8 +221,6 @@ class ProxySourceService:
                         if endpoint not in seen:
                             seen.add(endpoint)
                             unique_nodes.append(node)
-                    union_counts = await self.repo.record_proxy_run_endpoints(run_id, token, list(membership.values()))
-                    stats.update(union_counts)
 
                     async def observed(result: ProbeResult):
                         nonlocal last_save
@@ -197,6 +230,9 @@ class ProxySourceService:
                         local["tls_ok"] += result.tls_ok
                         local["global_ok"] += result.global_ok
                         local["cn_ok"] += result.global_ok and result.region == "cn"
+                        if not result.global_ok:
+                            membership[result.candidate.endpoint_key]["rejected"] = True
+                            local["rejected"] += 1
                         if result.latency_ms is not None:
                             latencies.append(result.latency_ms)
                         now = asyncio.get_running_loop().time()
@@ -209,7 +245,21 @@ class ProxySourceService:
                                             stats[key] = sum(v.get(key, 0) for v in per_source.values())
                                     await snapshot()
 
-                    await self.probe_nodes(unique_nodes, token=token, on_result=observed)
+                    if values:
+                        admitted = await self.ingest_candidates(values, source_id, on_result=observed, run_id=run_id, token=token)
+                        for row in admitted:
+                            membership[row["endpoint_key"]] = {"endpoint_key": row["endpoint_key"],
+                                "added": row["added"], "cooldown_skipped": False}
+                        local["added"] = sum(row["added"] for row in admitted)
+                        local["duplicate"] = sum(not row["added"] for row in admitted)
+                    local["cooldown_skipped"] = sum(row["cooldown_skipped"] for row in membership.values())
+                    # Include already verified duplicates in provenance without
+                    # a second network probe, even across aggregate channels.
+                    await self.repo.link_verified_proxy_candidates(list(membership), source_id)
+                    union_counts = await self.repo.record_proxy_run_endpoints(run_id, token, list(membership.values()))
+                    stats.update(union_counts)
+                    if unique_nodes:
+                        await self.probe_nodes(unique_nodes, token=token, on_result=observed)
                     local["status"] = "partial" if error else "succeeded"
                 except asyncio.CancelledError:
                     raise
@@ -223,7 +273,7 @@ class ProxySourceService:
                 local["p50_ms"] = int(statistics.median(latencies)) if latencies else None
                 local["survival_rate"] = local["global_ok"] / local["stage1_done"] if local["stage1_done"] else 0
                 for key in counters():
-                    if key not in {"unique", "added", "duplicate", "cooldown_skipped"}:
+                    if key not in {"unique", "added", "duplicate", "cooldown_skipped", "rejected"}:
                         stats[key] = sum(v.get(key, 0) for v in per_source.values())
                 await self.repo.finish_proxy_source(source_id, run_id, token, stats=local, cache=cache,
                                                      error=error, retry_seconds=retry)
@@ -241,7 +291,21 @@ class ProxySourceService:
 
     async def tick(self) -> None:
         await self.repo.cleanup_proxy_source_runs()
+        await self.repo.delete_dead_proxy_pool_nodes(0)
         now = datetime.now(timezone.utc)
+        # Legacy manual entries must also prove mainland access before the
+        # provider can use them; successful ICP tests alone are insufficient.
+        config = await self.repo.get_runtime_config()
+        pending = [row for row in config.get("manual_proxies", [])
+                   if row.get("enabled") and row.get("status") in {"ok", "ready"}
+                   and (not row.get("tyc_checked_at") or (now-row["tyc_checked_at"]).total_seconds() >= 1800)]
+        semaphore = asyncio.Semaphore(8)
+        async def admit_manual(row):
+            from app.proxy_pool import manual_proxy_url
+            async with semaphore:
+                ok = await verify_tianyancha(manual_proxy_url(row))
+                await self.repo.set_manual_proxy_tyc_result(row["id"], ok, row["updated_at"])
+        await asyncio.gather(*(admit_manual(row) for row in pending))
         settings = await self.repo.get_proxy_pool_settings()
         due = [r["id"] for r in await self.repo.list_proxy_sources()
                if r["enabled"] and not r["running_run_id"] and r["next_due_at"] <= now
@@ -254,3 +318,4 @@ class ProxySourceService:
         rows = await self.repo.due_generic_proxy_nodes()
         if rows:
             await self.probe_nodes([dict(row) for row in rows])
+        await self.repo.delete_dead_proxy_pool_nodes(0)

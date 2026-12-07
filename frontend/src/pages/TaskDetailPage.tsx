@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { App, Button, Popconfirm, Skeleton, Space } from "antd";
+import { App, Button, Popconfirm, Skeleton, Space, Typography } from "antd";
 import {
   ArrowLeftOutlined,
   DownloadOutlined,
@@ -176,7 +176,13 @@ export default function TaskDetailPage({
           {run.error && (
             <div className="task-issue">
               <Pill tone="warning">任务说明</Pill>
-              <p>{run.error}</p>
+              <Typography.Paragraph key={id} style={{ marginBottom: 0 }} ellipsis={{
+                rows: 2,
+                expandable: "collapsible",
+                symbol: (expanded) => expanded ? "收起" : "展开全部",
+              }}>
+                {run.error}
+              </Typography.Paragraph>
             </div>
           )}
           <PipelineMonitor

@@ -224,12 +224,14 @@ async def test_investment_mustlogin_is_not_retried_or_rotated(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_http_419_cools_and_rotates_the_exit_without_retry(monkeypatch):
+async def test_http_419_cools_and_retries_the_same_page_on_a_healthy_exit(monkeypatch):
     seen = []
     rotations = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        if len(seen) > 1:
+            return httpx.Response(200, json={"state": "ok", "data": {"companyList": [{"id": "1", "name": "目标公司"}]}})
         return httpx.Response(419, json={
             "errorCode": 301000,
             "state": "error",
@@ -248,11 +250,9 @@ async def test_http_419_cools_and_rotates_the_exit_without_retry(monkeypatch):
     monkeypatch.setattr(provider, "_rotate_proxy", tracking_rotate)
 
     try:
-        with pytest.raises(EgressBanned) as error:
-            await provider.search("目标公司")
-        assert "419" in str(error.value)
-        assert error.value.route == "http://ban.test:8080"
-        assert len(seen) == 1
+        assert (await provider.search("目标公司"))[0].name == "目标公司"
+        assert len(seen) == 2
+        assert seen[0].url == seen[1].url
         assert rotations == ["http://ban.test:8080"]
         assert provider.current_proxy == "http://ok.test:8080"
         assert tianyancha.egress_cooldown_remaining("http://ban.test:8080") > 0

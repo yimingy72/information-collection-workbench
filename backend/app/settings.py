@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     # One enterprise may be pushed back into the queue this many times within
     # the same round before the deferred attempt is reported as a real failure.
     icp_cooldown_max_requeues: int = Field(default=3, ge=0, le=10)
+    icp_rate_limit_max_pauses: int = Field(default=6, ge=0, le=30)
+    # 0 follows the verified pool width; a positive value is an operator cap.
+    icp_global_max_inflight: int = Field(default=0, ge=0, le=256)
+    icp_page_timeout_seconds: float = Field(default=30.0, ge=10.0, le=90.0)
+    proxy_max_latency_ms: int = Field(default=8000, ge=500, le=30000)
+    hunter_daily_max_points: int = Field(default=500, ge=10, le=5000)
     icp_cache_enabled: bool = True
     icp_cache_ttl_hours: int = 24
     icp_zero_cache_ttl_hours: int = 6
@@ -85,8 +91,8 @@ class Settings(BaseSettings):
     # many consecutive crashes make the process give up and exit.
     worker_loop_max_failures: int = Field(default=10, ge=1, le=100)
     worker_loop_restart_seconds: float = Field(default=2.0, ge=0.1, le=60.0)
-    provider_request_concurrency: int = Field(default=20, ge=1, le=64)
-    provider_page_concurrency: int = Field(default=4, ge=1, le=8)
+    provider_request_concurrency: int = Field(default=80, ge=1, le=128)
+    provider_page_concurrency: int = Field(default=12, ge=1, le=16)
     # Absolute page ceiling for one Tianyancha traversal; hitting it is
     # reported as an explicitly incomplete result.
     tianyancha_max_pages: int = Field(default=50, ge=1, le=500)

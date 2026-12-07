@@ -158,7 +158,7 @@ async def test_new_routes_validation_revision_catalog_and_telemetry(repo):
         catalog = await client.get("/api/v1/settings/subdomain-sources")
         assert catalog.status_code == 200
         data = catalog.json()
-        assert data["catalog_version"] == "2026.12.1"
+        assert data["catalog_version"] == "2026.12.7"
         assert data["policy"]["secret_readback"] == "configured_only"
         assert set(CATALOG) == {s["id"] for s in data["items"]}
         base = "/api/v1/settings/subdomain-sources/hunter"
@@ -184,7 +184,7 @@ async def test_new_routes_validation_revision_catalog_and_telemetry(repo):
         assert (await client.get(f"/api/v1/subdomain-runs/{repo.run_id}/sources")).json()["items"] == []
         assert (await client.get(f"/api/v1/subdomain-runs/{uuid4()}/sources")).status_code == 404
         response = await client.patch("/api/v1/settings/subdomain-sources/anubis", json={"enabled": True})
-        assert response.status_code == 409
+        assert response.status_code == 404
         assert (await client.patch("/api/v1/settings/subdomain-sources/no-such-source", json={})).status_code == 404
         repo.rows["hunter"]["credentials_ciphertext"] = b"damaged"
         response = await client.get("/api/v1/settings/subdomain-sources")

@@ -96,7 +96,7 @@ async def test_two_stage_results_are_fenced_and_tombstones_escalate(pg_repo):
         "global_ok": True, "region": "overseas", "latency_ms": 30, "error": ""}], token)
     saved = await repo.get_proxy_pool_node(row["id"])
     assert saved["status"] == "active" and saved["capabilities"] == {"global_ok": True, "icp_ok": False, "tyc_ok": False}
-    assert not saved["approved"]
+    assert saved["approved"]
     assert await repo.due_proxy_pool_nodes(1) == []  # never enter legacy ICP probes
     token = uuid4()
     await repo.claim_source_probe_nodes([row["id"]], token, force=True)
@@ -155,8 +155,10 @@ async def test_hunter_budget_and_slots_shared_across_callers_and_persisted(pg_re
     await repo.hunter_budget_observe(scope, 50)
     reserved = await asyncio.gather(*(repo.reserve_hunter_budget(scope, 10) for _ in range(8)))
     assert sum(reserved) == 5
-    await repo.hunter_budget_observe(scope, 500)
-    assert not await repo.reserve_hunter_budget(scope, 1)  # refresh cannot reset ledger
+    checkpoint = await repo.hunter_budget_checkpoint(scope)
+    await repo.hunter_budget_observe(scope, 500, checkpoint=checkpoint)
+    assert await repo.hunter_budget_remaining(scope) == 450  # 50 outstanding still protected
+    assert (await repo.hunter_budget_checkpoint(scope)) == (50, 50)
     await repo.cooldown_hunter(scope, 60)
     assert await repo.reserve_hunter_slot(scope, 8) >= 59
 
@@ -171,8 +173,7 @@ async def test_precision_query_partitions_and_standby_source_seeds(pg_repo):
     assert all("ip.port!=" in r["syntax"] for r in enabled if "长尾" in r["label"])
     assert all("HTTP/1.0 200 Connection established" in r["syntax"] for r in enabled if "HTTP" in r["label"])
     sources = await pg_repo.list_proxy_sources()
-    assert len(sources) == 17
-    assert {r["id"] for r in sources if not r["enabled"]} == {"thespeedx", "proxifly", "geonode"}
+    assert {r["id"] for r in sources} == {"hunter", "maximilianfeix"}
 
 
 @pytest.mark.asyncio
@@ -186,6 +187,7 @@ async def test_multi_source_pipeline_unions_counts_probes_once_and_never_uses_ic
     icp_budget_before = await repo.pool.fetch("SELECT * FROM icp_egress_budgets")
     existing = (await repo.upsert_source_proxy_nodes([candidates[3].row()], "zloi_socks5"))[0]
     await repo.pool.execute("""UPDATE proxy_pool_nodes SET status='active',next_probe_at=now()+interval '1 hour',
+           capabilities='{"global_ok":true,"icp_ok":false,"tyc_ok":false}',
            success_count=8,last_error='preserve me' WHERE id=$1""", existing["id"])
     await repo.pool.execute("INSERT INTO proxy_dead_tombstones(endpoint_key,cooldown_until) VALUES($1,now()+interval '1 hour')", candidates[2].endpoint_key)
     registry = ProxySourceRegistry()
@@ -194,6 +196,9 @@ async def test_multi_source_pipeline_unions_counts_probes_once_and_never_uses_ic
             rows = candidates if self.id == "maximilianfeix" else candidates[:2]
             return SourceBatch(candidates=rows, raw=len(rows))
     for source_id in ("maximilianfeix", "monosans_socks5"):
+        if source_id == "monosans_socks5":
+            await repo.pool.execute("""INSERT INTO proxy_sources(id,kind,label,protocols,tier,refresh_seconds)
+                VALUES($1,'public_list',$1,'["socks5"]','A',1800)""", source_id)
         registry.register(Source(source_id, source_id, (("https://list.test/", "socks5"),)))
     async def runtime():
         return {"manual_proxies": [{"enabled": True, "status": "ok", "scheme": "http",
@@ -214,7 +219,8 @@ async def test_multi_source_pipeline_unions_counts_probes_once_and_never_uses_ic
     assert await module.ProxySourceService(repo, registry).execute_one()
     result = await repo.get_proxy_source_run(run["id"])
     assert result["status"] == "succeeded" and result["phase"] == "done"
-    assert result["stats"]["unique"] == 4 and result["stats"]["added"] == 2
+    assert result["stats"]["unique"] == 4 and result["stats"]["added"] == 1
+    assert result["stats"]["rejected"] == 1
     assert result["stats"]["duplicate"] == result["stats"]["cooldown_skipped"] == 1
     assert result["stats"]["stage1_done"] == 2 and result["stats"]["global_ok"] == 1
     assert len(probed) == len(set(probed)) == 2

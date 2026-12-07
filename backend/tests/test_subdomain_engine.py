@@ -188,7 +188,7 @@ async def test_chaos_dataset_only_matching_project_and_web_metadata_pins_ip(monk
     def web_handler(request):
         assert request.url.host == "93.184.216.34"
         assert request.headers["Host"] == "example.com"
-        assert request.extensions["sni_hostname"] == b"example.com"
+        assert request.extensions["sni_hostname"] == "example.com"
         return httpx.Response(200, text="api.example.com", headers={"content-security-policy": "img-src cdn.example.com"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(web_handler)) as client:
         ctx = CollectorContext(replace(get_spec("web_metadata"), min_interval_seconds=0), client, resolver=Resolver())

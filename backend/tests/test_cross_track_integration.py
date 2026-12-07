@@ -57,15 +57,15 @@ def test_general_pool_feeds_subdomains_but_never_icp_or_domestic_hunter():
 @pytest.mark.asyncio
 async def test_all_fifty_migrations_run_in_order_and_are_idempotent(pg_repo):
     files = sorted(p.name for p in pg_repo.migration_dir.glob("*.sql"))
-    assert [int(name[:3]) for name in files] == list(range(1, 51))
+    assert [int(name[:3]) for name in files] == list(range(1, 53))
     applied = await pg_repo.pool.fetch("SELECT filename FROM schema_migrations ORDER BY filename")
     assert [r["filename"] for r in applied] == files
     await pg_repo.migrate()
-    assert await pg_repo.pool.fetchval("SELECT count(*) FROM schema_migrations") == 50
+    assert await pg_repo.pool.fetchval("SELECT count(*) FROM schema_migrations") == 52
     assert await pg_repo.pool.fetchval("SELECT column_default FROM information_schema.columns "
                                       "WHERE table_schema=current_schema() AND table_name='manual_proxy_nodes' "
                                       "AND column_name='region_hint'") == "'unknown'::text"
-    assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_sources") == 17
+    assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_sources") == 2
 
 
 async def add_node(repo, host, *, status="active", approved=True, region="overseas", global_ok=True, icp_ok=False):
@@ -176,8 +176,8 @@ async def test_hunter_collectors_and_pool_share_key_slot_and_urlsafe_query(pg_re
         monkeypatch.setattr(service, "_hunter_client", pool_client)
         await service.balance()
     assert batches[0].names == ("api.example.test",)
-    assert scopes == [hunter.hunter_key_scope(key)] * 2
-    request = sent[0]
+    assert scopes == [hunter.hunter_key_scope(key)] * 3
+    request = next(req for req in sent if req.url.path.endswith("/search"))
     assert base64.urlsafe_b64decode(request.url.params["search"]).decode() == 'domain="example.test"'
     assert "start_time" not in request.url.params and "end_time" not in request.url.params
     assert request.url.params["is_web"] == "3"

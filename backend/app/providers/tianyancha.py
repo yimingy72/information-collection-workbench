@@ -572,8 +572,11 @@ class AnonymousTianyancha:
     def investment_concurrency(self) -> int:
         # Retain the configured small page window for high-latency single
         # exits, then grow with healthy pool capacity to the resource ceiling.
-        return max(1, min(settings.provider_request_concurrency,
-                          max(settings.provider_page_concurrency, len(self._usable_invest_routes()))))
+        return min(settings.provider_request_concurrency, max(16, len(self._usable_invest_routes()) * 2))
+
+    @property
+    def page_concurrency(self) -> int:
+        return min(settings.provider_page_concurrency, max(4, len(self._usable_invest_routes()) // 3))
 
     async def _reserve_invest_route(self, *, wait: bool = True) -> str:
         while True:
@@ -664,7 +667,13 @@ class AnonymousTianyancha:
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if path == INVEST_URL:
             return await self._request_investment(method, path, **kwargs)
-        return await self._send(method, path, **kwargs)
+        attempts = min(max(1, len(self._proxy_routes)), settings.tianyancha_invest_quota_retries + 1)
+        for attempt in range(attempts):
+            try:
+                return await self._send(method, path, **kwargs)
+            except EgressBanned:
+                if attempt + 1 == attempts:
+                    raise
 
     async def _request_investment(
         self, method: str, path: str, **kwargs: Any
@@ -680,6 +689,7 @@ class AnonymousTianyancha:
         configured = max(1, min(10, int(settings.tianyancha_invest_quota_retries)))
         available = self._usable_invest_routes()
         attempts = min(len(available), configured + 1)
+        last_block = None
         for _ in range(attempts):
             # Pin the route once and hand it to _send, which fetches the client
             # pinned to that same route. The ticket and the request therefore
@@ -689,7 +699,12 @@ class AnonymousTianyancha:
             except TianyanchaInvestQuotaLimited:
                 # _send already cooled this exit; try the next uncooled one.
                 continue
+            except EgressBanned as exc:
+                last_block = exc
+                continue
             return data
+        if last_block is not None:
+            raise last_block
         raise self._invest_quota_exhausted()
 
     async def _send(
@@ -716,7 +731,7 @@ class AnonymousTianyancha:
                 else:
                     route = self.current_proxy if explicit_route is None else explicit_route
                     response = await self._physical_request(self._client_for(route), method, path, **kwargs)
-                if response.status_code == 419:
+                if response.status_code == 419 or "bannedLocation" in response.text[:2048]:
                     raise EgressBanned(
                         f"天眼查出口被地域封禁（HTTP 419）：{_response_detail(response)}",
                         route=route,
@@ -742,7 +757,7 @@ class AnonymousTianyancha:
             except (EgressBanned, WafBlocked) as exc:
                 # Do not retry and do not pause: repeat the same request
                 # elsewhere right away, but remember the bad exit.
-                cooldown_egress(exc.route, EGRESS_BLOCK_COOLDOWN_SECONDS)
+                cooldown_egress(exc.route, 3600 if isinstance(exc, EgressBanned) else EGRESS_BLOCK_COOLDOWN_SECONDS)
                 if path != INVEST_URL or len(self._proxy_routes) <= 1:
                     await self._rotate_proxy()
                 raise
@@ -922,7 +937,7 @@ class AnonymousTianyancha:
         # result, not as an endless or silently truncated run.
         limit = settings.tianyancha_max_pages if max_pages is None else max_pages
         return await all_pages(fetch, label=self.label, page_size=page_size, max_pages=limit,
-                               concurrency=self.investment_concurrency)
+                               concurrency=self.page_concurrency)
 
 
 

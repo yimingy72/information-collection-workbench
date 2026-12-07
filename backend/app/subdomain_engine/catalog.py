@@ -4,12 +4,11 @@ from pathlib import Path
 
 from .base import CollectorSpec, SourceFailure
 
-CATALOG_VERSION = "2026.12.1"
+CATALOG_VERSION = "2026.12.7"
 GROUPS = [{"id": key, "label": label} for key, label in (
     ("certificates", "证书透明度"), ("datasets", "被动 DNS 与公开数据集"),
     ("intelligence", "威胁情报"), ("search", "空间测绘与搜索"),
     ("check", "DNS 与站点轻探"), ("brute", "本地 DNS 字典"),
-    ("retired", "已退役 / 失效历史源"),
 )]
 CATALOG = {}
 for _row in json.loads(Path(__file__).with_name("catalog.json").read_text()):

@@ -387,6 +387,8 @@ class ManualProxyView(BaseModel):
     scheme: Literal["http", "https", "socks5", "socks5h"]
     host: str
     region_hint: Literal["cn", "overseas", "unknown"] = "unknown"
+    tyc_ok: bool = False
+    tyc_checked_at: datetime | None = None
     port: int
     username: str
     has_password: bool
@@ -455,6 +457,7 @@ class ManualProxyImportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     content: str = Field(min_length=1, max_length=1_000_000)
     enabled: bool = True
+    only_healthy: bool = False
 
 
 class ManualProxyImportError(BaseModel):
@@ -467,6 +470,7 @@ class ManualProxyImportResponse(BaseModel):
     duplicates: int
     invalid: int
     errors: list[ManualProxyImportError]
+    failed: int = 0
 
 
 class ManualProxyDeleteRequest(BaseModel):
@@ -563,6 +567,7 @@ class ProxyPoolManualRequest(BaseModel):
 
     content: str = Field(min_length=1, max_length=1_000_000)
     probe: bool = True
+    only_healthy: bool = False
 
     @field_validator("content")
     @classmethod
@@ -576,6 +581,7 @@ class ProxyPoolManualResponse(BaseModel):
     invalid: int
     errors: list[ManualProxyImportError] = Field(default_factory=list)
     probing: int = 0
+    failed: int = 0
 
 
 class ProxyPoolProbeRequest(BaseModel):
@@ -663,6 +669,7 @@ class HunterQueryRunResponse(BaseModel):
     added: int = 0
     duplicate: int = 0
     cooldown_skipped: int = 0
+    rejected: int = 0
     probing: int = 0
     message: str = ""
 

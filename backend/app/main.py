@@ -150,6 +150,8 @@ def _manual_proxy_view(row: dict) -> ManualProxyView:
         scheme=str(row.get("scheme") or "http"),
         host=str(row.get("host") or ""),
         region_hint=str(row.get("region_hint") or "unknown"),
+        tyc_ok=bool(row.get("tyc_ok")),
+        tyc_checked_at=row.get("tyc_checked_at"),
         port=int(row.get("port") or 0),
         username=str(row.get("username") or ""),
         has_password=bool(str(row.get("password") or "")),
@@ -1093,9 +1095,29 @@ async def import_manual_proxies(request: ManualProxyImportRequest) -> ManualProx
             raise ValueError("SOCKS4 请添加到通用代理池，不支持 ICP/YMICP 手动入口")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    added = await current_repo().import_manual_proxies(values, request.enabled)
+    store = current_repo()
+    before = {row["id"] for row in await store.list_manual_proxies()} if request.only_healthy else set()
+    added = await store.import_manual_proxies(values, request.enabled)
+    duplicates, failed_count = len(values) - added, 0
+    if request.only_healthy:
+        urls = {manual_proxy_url(row) for row in values}
+        rows = [row for row in await store.list_manual_proxies() if manual_proxy_url(dict(row)) in urls]
+        semaphore = asyncio.Semaphore(8)
+        async def verify(row):
+            async with semaphore:
+                try:
+                    await test_manual_proxy(row["id"])
+                    return None
+                except HTTPException:
+                    # Only verified new imports survive. An inconclusive test
+                    # never removes or overwrites an existing operator entry.
+                    return row["id"] if row["id"] not in before else None
+        failed = [node_id for node_id in await asyncio.gather(*(verify(row) for row in rows)) if node_id]
+        await store.delete_manual_proxies(failed)
+        failed_count = len(failed)
+        added = max(0, added - len(failed))
     return ManualProxyImportResponse(
-        added=added, duplicates=len(values)-added, invalid=len(errors), errors=errors,
+        added=added, duplicates=duplicates, invalid=len(errors), errors=errors, failed=failed_count,
     )
 
 
@@ -1233,6 +1255,9 @@ async def test_manual_proxy(proxy_id: UUID) -> ManualProxyTestResponse:
     )
     if saved is None:
         raise HTTPException(409, "检测期间代理配置已变更，请重新检测")
+    from app.proxy_sources.prober import verify_tianyancha
+    tyc_ok = await verify_tianyancha(proxy)
+    await store.set_manual_proxy_tyc_result(proxy_id, tyc_ok, saved["updated_at"])
     return ManualProxyTestResponse(
         proxy_id=proxy_id, latency_ms=elapsed, target=ICP_PROBE_URL,
     )
@@ -1300,6 +1325,12 @@ async def add_manual_proxy_pool_nodes(request: ProxyPoolManualRequest) -> ProxyP
         url = manual_proxy_url(values)
         if url:
             normalized[url] = {"url": url, "scheme": str(values["scheme"])}
+    if request.only_healthy:
+        from app.proxy_sources.service import ProxySourceService
+        rows = await ProxySourceService(current_repo()).ingest_candidates(list(normalized.values()), "manual")
+        return ProxyPoolManualResponse(added=sum(row["added"] for row in rows),
+            duplicates=sum(not row["added"] for row in rows), invalid=len(errors), errors=errors,
+            failed=len(normalized)-len(rows))
     rows = await current_repo().insert_manual_proxy_pool_nodes(list(normalized.values()))
     if request.probe and rows:
         service = HunterProxyPoolService(current_repo())
@@ -1407,11 +1438,12 @@ async def run_hunter_query(query_id: UUID) -> HunterQueryRunResponse:
     if not result.get("records"):
         message = "该语法本次未返回结果"
     elif not nodes:
-        message = f"返回 {result['records']} 条，但没有解析出可用的 ip:port"
+        message = (f"返回 {result['records']} 条；测活未通过 {result.get('rejected', 0)} 个，"
+                   f"冷却跳过 {result.get('cooldown_skipped', 0)} 个；没有可准入候选")
     else:
         message = (f"新增 {result.get('added', 0)} 个，重复 {result.get('duplicate', 0)} 个，"
-                   f"冷却跳过 {result.get('cooldown_skipped', 0)} 个；"
-                   f"后台检测 {len(result.get('pending_nodes') or [])} 个")
+                   f"冷却跳过 {result.get('cooldown_skipped', 0)} 个，未通过 {result.get('rejected', 0)} 个；"
+                   "测通节点已自动准入")
     return HunterQueryRunResponse(
         query=_hunter_query_view(result["query"]),
         total=int(result.get("total") or 0),
@@ -1419,6 +1451,7 @@ async def run_hunter_query(query_id: UUID) -> HunterQueryRunResponse:
         added=int(result.get("added") or 0),
         duplicate=int(result.get("duplicate") or 0),
         cooldown_skipped=int(result.get("cooldown_skipped") or 0),
+        rejected=int(result.get("rejected") or 0),
         probing=len(result.get("pending_nodes") or []),
         message=message,
     )

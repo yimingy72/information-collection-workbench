@@ -33,6 +33,7 @@ async def database():
     await pool.execute((Path(__file__).parents[1] / "migrations/038_icp_http_budget.sql").read_text())
     await pool.execute((Path(__file__).parents[1] / "migrations/039_icp_sustained_pacing.sql").read_text())
     await pool.execute((Path(__file__).parents[1] / "migrations/040_icp_restore_window_rhythm.sql").read_text())
+    await pool.execute((Path(__file__).parents[1] / "migrations/052_dynamic_icp_global_capacity.sql").read_text())
     try:
         yield pool, url, schema
     finally:
