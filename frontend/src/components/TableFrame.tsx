@@ -1,14 +1,14 @@
-import type { ReactNode } from 'react'
-import { Pagination } from 'antd'
-import type { PaginationProps } from 'antd'
-import { tablePagination } from '../pagination'
+import type { ReactNode } from "react";
+import { Pagination } from "antd";
+import type { PaginationProps } from "antd";
+import { tablePagination } from "../pagination";
 
 export function TableFrame({
   pagination = false,
   children,
 }: {
-  pagination?: PaginationProps | false
-  children: ReactNode
+  pagination?: PaginationProps | false;
+  children: ReactNode;
 }) {
   return (
     <div className="table-frame">
@@ -19,5 +19,5 @@ export function TableFrame({
         </div>
       ) : null}
     </div>
-  )
+  );
 }
