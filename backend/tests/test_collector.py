@@ -73,12 +73,13 @@ async def test_partial_provider_pages_are_kept_and_their_children_are_traversed(
             return root, [root]
 
         async def all_pages(self, fetch):
-            return await fetch(1)
+            rows, _ = await fetch(1)
+            return rows
 
         async def investments(self, company, page):
             if company == "root":
                 raise IncompletePagination("missing page", [Investment("child", "child", 100, {})])
-            return [Investment("leaf", "leaf", 100, {})]
+            return [Investment("leaf", "leaf", 100, {})], 1
 
     repo = TraversalRepo()
     errors = await collector._collect_one(repo, Provider(), collector.RunSpec(uuid4(), "root", 2, 100, ["invest"]))

@@ -140,7 +140,7 @@ async def test_investment_traversal_visits_siblings_concurrently(monkeypatch):
 
     monkeypatch.setattr(collector, "collect_icp", _no_icp)
     monkeypatch.setattr(collector, "collect_icp_from_queue", _no_icp)
-    monkeypatch.setattr(collector, "INVEST_CONCURRENCY", 4)
+    monkeypatch.setattr(collector.settings, "provider_request_concurrency", 4)
     started = {"2": asyncio.Event(), "3": asyncio.Event()}
     overlap = False
 
@@ -1420,6 +1420,7 @@ async def test_icp_pool_timeout_reacquires_lane_with_new_session(monkeypatch):
             pass
 
         lane_slots = [0]
+        active_lanes = 1
 
     class Repo(ProxyRepo):
         async def get_runtime_config(self):

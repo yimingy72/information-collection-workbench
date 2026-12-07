@@ -391,7 +391,7 @@ async def test_bulk_import_preserves_existing_credentials_and_bulk_delete_keeps_
     row = await pool.fetchrow("UPDATE manual_proxy_nodes SET status='ok' WHERE host='proxy.test' RETURNING *")
     assert await repo.import_manual_proxies([{**first,'password':'replacement'}],False) == 0
     unchanged = await repo.get_manual_proxy(row['id'])
-    assert unchanged['password'] == 'test-only-secret' and unchanged['enabled'] and unchanged['status'] == 'ready'
+    assert unchanged['password'] == 'test-only-secret' and unchanged['enabled'] and unchanged['status'] == 'ok'
     scope = f"proxy:{row['id']}"
     await pool.execute('INSERT INTO icp_egress_budgets(budget_key) VALUES($1)',scope)
     assert await repo.delete_manual_proxies([row['id'],row['id'],uuid4()]) == 1
@@ -433,6 +433,8 @@ async def test_proxy_health_degrades_to_dead_only_after_threshold_and_revives(da
     await pool.execute((migrations/'022_manual_proxy_nodes.sql').read_text())
     await pool.execute((migrations/'033_manual_proxy_pool.sql').read_text().split('-- Retain')[0])
     await pool.execute((migrations/'046_proxy_health_semantics.sql').read_text())
+    # Minimal health fixture also includes the additive 048 success evidence.
+    await pool.execute('ALTER TABLE manual_proxy_nodes ADD COLUMN last_ok_at TIMESTAMPTZ')
     repo = Repository(pool, migrations)
     await repo.create_manual_proxy(
         scheme='http', host='proxy.test', port=8080, username='', password='', enabled=True,

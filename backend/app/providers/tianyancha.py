@@ -305,13 +305,18 @@ def clear_investment_quota_strikes(route: str) -> None:
     _invest_quota_strikes.pop(_invest_key(route), None)
 
 
-async def reserve_investment_slot(route: str, *, limit: int | None = None) -> float:
+class InvestmentBudgetDeferred(Exception):
+    def __init__(self, delay: float) -> None:
+        self.delay = max(0.05, delay)
+
+
+async def reserve_investment_slot(route: str, *, limit: int | None = None, wait: bool = True) -> float:
     """Wait for a free slot in the exit's 60 s window, then spend it.
 
     Returns the seconds spent waiting, which makes the behavior observable in
     tests and logs. The cross-process budget is authoritative when configured;
-    a database failure logs a warning and falls back to the process-local
-    sliding window so collection never fails just because the DB is unstable.
+    With wait=False a denied claim returns control to the pool allocator.
+    A configured database is authoritative: failure must never reset quotas.
     """
     key = _invest_key(route)
     budget = investment_budget() if limit is None else max(1, min(60, int(limit)))
@@ -322,6 +327,8 @@ async def reserve_investment_slot(route: str, *, limit: int | None = None) -> fl
             while True:
                 cooldown = _invest_cooldown_until.get(key, 0.0) - _invest_clock()
                 if cooldown > 0:
+                    if not wait:
+                        raise InvestmentBudgetDeferred(cooldown)
                     await _invest_sleep(cooldown)
                     waited += cooldown
                     continue
@@ -329,17 +336,20 @@ async def reserve_investment_slot(route: str, *, limit: int | None = None) -> fl
                 if granted:
                     return waited
                 delay = max(0.05, delay)
+                if not wait:
+                    raise InvestmentBudgetDeferred(delay)
                 await _invest_sleep(delay)
                 waited += delay
-        except Exception:  # noqa: BLE001 - never fail collection on a DB blip
-            logger.warning(
-                "天眼查共享投资预算不可用，回退到进程内预算（route_scope=%s）",
-                investment_scope(route), exc_info=True,
-            )
+        except InvestmentBudgetDeferred:
+            raise
+        except Exception as exc:
+            raise ProviderError("天眼查共享投资预算不可用，查询已暂停") from exc
 
     while True:
         cooldown = _invest_cooldown_until.get(key, 0.0) - _invest_clock()
         if cooldown > 0:
+            if not wait:
+                raise InvestmentBudgetDeferred(cooldown)
             await _invest_sleep(cooldown)
             waited += cooldown
             continue
@@ -356,6 +366,8 @@ async def reserve_investment_slot(route: str, *, limit: int | None = None) -> fl
             _invest_sent[key] = stamps
             return waited
         delay = max(0.05, INVEST_WINDOW_SECONDS - (now - stamps[0]))
+        if not wait:
+            raise InvestmentBudgetDeferred(delay)
         await _invest_sleep(delay)
         waited += delay
 
@@ -437,6 +449,7 @@ class AnonymousTianyancha:
             "Referer": "https://www.tianyancha.com/",
         }
         self._client_lock = asyncio.Lock()
+        self._allocation_lock = asyncio.Lock()
         self._retired_clients: list[httpx.AsyncClient] = []
         self._client_users: dict[httpx.AsyncClient, int] = {}
         self.retries = max(0, retries)
@@ -555,6 +568,42 @@ class AnonymousTianyancha:
             if self._route_is_usable(index, investment=True)
         ]
 
+    @property
+    def investment_concurrency(self) -> int:
+        # Retain the configured small page window for high-latency single
+        # exits, then grow with healthy pool capacity to the resource ceiling.
+        return max(1, min(settings.provider_request_concurrency,
+                          max(settings.provider_page_concurrency, len(self._usable_invest_routes()))))
+
+    async def _reserve_invest_route(self, *, wait: bool = True) -> str:
+        while True:
+            waits: list[float] = []
+            cooling: list[float] = []
+            async with self._allocation_lock:
+                routes = self._proxy_routes or [""]
+                for offset in range(len(routes)):
+                    index = (self._proxy_index + offset) % len(routes)
+                    route = routes[index]
+                    remaining = max(egress_cooldown_remaining(route), investment_cooldown_remaining(route))
+                    if remaining:
+                        cooling.append(remaining)
+                        continue
+                    try:
+                        await reserve_investment_slot(route, wait=False)
+                    except InvestmentBudgetDeferred as exc:
+                        waits.append(exc.delay)
+                        continue
+                    # Advance on every paid physical attempt, including success.
+                    self._proxy_index = (index + 1) % len(routes)
+                    return route
+                if not waits:
+                    raise self._invest_quota_exhausted()
+            # No connection, allocation lock or HTTP semaphore while waiting.
+            delay = min([*waits, *cooling])
+            if not wait:
+                raise InvestmentBudgetDeferred(delay)
+            await _invest_sleep(delay)
+
     def _investment_wait_seconds(self) -> float:
         routes = self._proxy_routes or [""]
         waits = [investment_cooldown_remaining(route) for route in routes]
@@ -635,22 +684,14 @@ class AnonymousTianyancha:
             # Pin the route once and hand it to _send, which fetches the client
             # pinned to that same route. The ticket and the request therefore
             # always belong to the exit that really pays.
-            route = self._select_uncooled_invest_route()
-            if route is None:
-                break
-            # Spend the per-exit minute budget before the HTTP call: a 302004
-            # must never be provoked on purpose.
-            await reserve_investment_slot(route)
             try:
-                data = await self._send(method, path, route=route, **kwargs)
+                data = await self._send(method, path, **kwargs)
             except TianyanchaInvestQuotaLimited:
                 # _send already cooled this exit; try the next uncooled one.
                 continue
-            clear_investment_quota_strikes(route)
             return data
         raise self._invest_quota_exhausted()
 
-    @bounded_request
     async def _send(
         self, method: str, path: str, *, route: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
@@ -659,23 +700,22 @@ class AnonymousTianyancha:
         # A caller that supplied a route keeps it for every retry of this
         # request. Only a direct _send call without a pinned route may read the
         # mutable current_proxy.
-        pinned_route = self.current_proxy if route is None else route
+        explicit_route = route
         for attempt in range(attempts):
-            client = self._client_for(pinned_route)
-            route = pinned_route
             try:
-                self._client_users[client] = self._client_users.get(client, 0) + 1
-                try:
-                    response = await client.request(method, path, **kwargs)
-                finally:
-                    self._client_users[client] -= 1
-                    if not self._client_users[client]:
-                        del self._client_users[client]
-                        if client in self._retired_clients:
-                            self._retired_clients.remove(client)
-                            await client.aclose()
-                if response.status_code == 429:
-                    raise ProviderRateLimited("天眼查请求频率受限 (HTTP 429)", response.headers.get("retry-after", "60"))
+                if path == INVEST_URL:
+                    while True:
+                        try:
+                            response, route = await self._investment_packet(method, path, **kwargs)
+                            break
+                        except InvestmentBudgetDeferred as exc:
+                            # The decorated packet call has released its HTTP
+                            # semaphore before this wait. No early-paid ticket
+                            # can sit in a connection queue past its window.
+                            await _invest_sleep(exc.delay)
+                else:
+                    route = self.current_proxy if explicit_route is None else explicit_route
+                    response = await self._physical_request(self._client_for(route), method, path, **kwargs)
                 if response.status_code == 419:
                     raise EgressBanned(
                         f"天眼查出口被地域封禁（HTTP 419）：{_response_detail(response)}",
@@ -696,12 +736,15 @@ class AnonymousTianyancha:
                 if not isinstance(data, dict):
                     raise ProviderError("Tianyancha returned an invalid response")
                 _validate_envelope(data, investment=path == INVEST_URL)
+                if path == INVEST_URL:
+                    clear_investment_quota_strikes(route)
                 return data
             except (EgressBanned, WafBlocked) as exc:
                 # Do not retry and do not pause: repeat the same request
                 # elsewhere right away, but remember the bad exit.
                 cooldown_egress(exc.route, EGRESS_BLOCK_COOLDOWN_SECONDS)
-                await self._rotate_proxy()
+                if path != INVEST_URL or len(self._proxy_routes) <= 1:
+                    await self._rotate_proxy()
                 raise
             except TianyanchaInvestQuotaLimited:
                 if path == INVEST_URL:
@@ -709,7 +752,7 @@ class AnonymousTianyancha:
                     # _request_investment chooses the next exit.
                     record_investment_quota_strike(route)
                 raise
-            except TianyanchaLoginRequired:
+            except (TianyanchaLoginRequired, TianyanchaInvestQuotaExhausted):
                 # state=mustlogin is a real login wall; retrying or rotating
                 # cannot help.
                 raise
@@ -719,10 +762,37 @@ class AnonymousTianyancha:
                 last_error = exc if isinstance(exc, ProviderError) else ProviderError(str(exc))
                 if attempt >= attempts - 1:
                     break
-                await self._rotate_proxy()
+                if path != INVEST_URL or len(self._proxy_routes) <= 1:
+                    await self._rotate_proxy()
                 await asyncio.sleep(min(3.0, 0.25 * (2 ** min(attempt, 3))))
         detail = str(last_error or "unknown error")
         raise ProviderError(f"Tianyancha request failed after {attempts} attempts: {detail}") from last_error
+
+    @bounded_request
+    async def _physical_request(self, client, method, path, **kwargs):
+        return await self._raw_request(client, method, path, **kwargs)
+
+    @bounded_request
+    async def _investment_packet(self, method, path, **kwargs):
+        route = await self._reserve_invest_route(wait=False)
+        response = await self._raw_request(self._client_for(route), method, path, **kwargs)
+        return response, route
+
+    async def _raw_request(self, client, method, path, **kwargs):
+        # Redirects would send unbudgeted packets; surface them for recovery.
+        self._client_users[client] = self._client_users.get(client, 0) + 1
+        try:
+            response = await client.request(method, path, follow_redirects=False, **kwargs)
+        finally:
+            self._client_users[client] -= 1
+            if not self._client_users[client]:
+                del self._client_users[client]
+                if client in self._retired_clients:
+                    self._retired_clients.remove(client)
+                    await client.aclose()
+        if response.status_code == 429:
+            raise ProviderRateLimited("天眼查请求频率受限 (HTTP 429)", response.headers.get("retry-after", "60"))
+        return response
 
     async def search(self, keyword: str) -> tuple[Company, list[Company]]:
         data = await self._request(
@@ -851,7 +921,8 @@ class AnonymousTianyancha:
         # answering "full page" forever must end as an explicitly incomplete
         # result, not as an endless or silently truncated run.
         limit = settings.tianyancha_max_pages if max_pages is None else max_pages
-        return await all_pages(fetch, label=self.label, page_size=page_size, max_pages=limit)
+        return await all_pages(fetch, label=self.label, page_size=page_size, max_pages=limit,
+                               concurrency=self.investment_concurrency)
 
 
 

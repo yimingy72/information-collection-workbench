@@ -570,9 +570,15 @@ async def test_a_429_storm_over_70_exits_never_empties_the_pool(monkeypatch, vir
     """Acceptance 2: a throttled pool keeps every exit live and routable."""
     created = _capture_schedulers(monkeypatch)
     calls = []
+    sent_routes = set()
+    sent_at = {}
 
     async def page(client, name, pageno, **kwargs):
         calls.append(name)
+        sent_routes.add(kwargs['route_proxy'])
+        route = kwargs['route_proxy']
+        assert virtual_time.time() >= sent_at.get(route, 0) + 8
+        sent_at[route] = virtual_time.time()
         raise miit.IcpRateLimited(8, upstream=True)
 
     _configure_fast_icp_run(monkeypatch, concurrency=10, attempts=1)
@@ -592,7 +598,9 @@ async def test_a_429_storm_over_70_exits_never_empties_the_pool(monkeypatch, vir
     assert all(health.state != "dead" for health in scheduler.health)
     assert all(health.consecutive_failures == 0 for health in scheduler.health)
     cooled = [until for until in scheduler.cooldown_until if until > 0]
-    assert len(cooled) == len(names)
+    # The hot session set may legally reuse an entrance after its cooldown;
+    # it no longer walks sixty different cold entrances for sixty companies.
+    assert len(cooled) == len(sent_routes)
     assert all(until >= 108 for until in cooled)
     # No run-level retirement state survives the 429 wave.
     assert not hasattr(scheduler, "disabled")

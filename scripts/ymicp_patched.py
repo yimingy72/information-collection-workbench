@@ -144,7 +144,20 @@ def _auth_should_renew(auth, now=None, *, mode=None):
     return False
 
 
-def _auth_diagnostics(auth, *, page_kind, renewed, timings_ms=None):
+def _auth_renew_reason(auth, now=None, *, mode=None):
+    now = time.time() if now is None else now
+    if not auth:
+        return "initial"
+    if mode is not None and auth.get("mode") != mode:
+        return "route_change"
+    if auth.get("expires_at", 0) <= now + AUTH_RENEW_LEAD_SECONDS:
+        return "ttl"
+    if auth.get("uses", 0) >= AUTH_RENEW_USE_THRESHOLD:
+        return "uses"
+    return None
+
+
+def _auth_diagnostics(auth, *, page_kind, renewed, timings_ms=None, auth_reason=None):
     now = time.time()
     payload = {
         "mode": auth.get("mode"),
@@ -153,6 +166,7 @@ def _auth_diagnostics(auth, *, page_kind, renewed, timings_ms=None):
         "uses": auth.get("uses", 0),
         "page_kind": page_kind,
         "renewed": bool(renewed),
+        "auth_reason": auth_reason,
     }
     if timings_ms:
         payload["timings_ms"] = timings_ms
@@ -397,12 +411,15 @@ class beian:
         proxy = _proxy_with_lane(proxy, session_key)
         now = time.monotonic()
         stale = []
+        auth_reason = "initial"
         async with self._page_sessions_lock:
             for key, state in list(self._page_sessions.items()):
                 expired = now - state["last_used"] > self._page_session_ttl
                 proxy_changed = key == session_key and state["proxy"] != proxy
                 if (expired or proxy_changed) and not state["lock"].locked():
                     stale.append(self._page_sessions.pop(key))
+                    if key == session_key:
+                        auth_reason = "route_change" if proxy_changed else "ttl"
 
             state = self._page_sessions.get(session_key)
             if state is None:
@@ -415,6 +432,7 @@ class beian:
                     "lock": asyncio.Lock(),
                     "last_used": now,
                     "auth": None,
+                    "auth_reason": auth_reason,
                 }
                 self._page_sessions[session_key] = state
 
@@ -828,6 +846,9 @@ class beian:
                 # Another warmup/query may have filled auth while we waited.
                 cached = state.get("auth")
                 now = time.time()
+                auth_reason = _auth_renew_reason(cached, now, mode=mode)
+                if not cached:
+                    auth_reason = state.pop("auth_reason", auth_reason)
                 if not _auth_should_renew(cached, now, mode=mode):
                     auth = cached
                     renewed = False
@@ -855,6 +876,7 @@ class beian:
             auth,
             page_kind="cold" if renewed else "warm",
             renewed=renewed,
+            auth_reason=auth_reason,
             timings_ms={"auth_ms": auth_ms, "total_ms": round(elapsed * 1000, 3)},
         )
         logger.info("icp_warmup_result=%s", ujson.dumps({
@@ -887,6 +909,9 @@ class beian:
         async def query_with_session(session, cached_auth=None):
             auth_ms = 0.0
             now = time.time()
+            page_meta["auth_reason"] = _auth_renew_reason(cached_auth, now, mode="captcha" if use_captcha else "token")
+            if not cached_auth and state is not None:
+                page_meta["auth_reason"] = state.pop("auth_reason", page_meta["auth_reason"])
             if use_captcha:
                 renew = _auth_should_renew(cached_auth, now, mode="captcha")
                 auth = None if renew else cached_auth
@@ -1002,6 +1027,11 @@ class beian:
                 return False, "当前访问已被创宇盾拦截"
 
             result = ujson.loads(res)
+            if state is not None and result.get("code") not in (None, 0, 200):
+                message = str(result.get("message") or result.get("msg") or "").lower()
+                if any(word in message for word in ("验证码", "captcha", "token", "认证失效")):
+                    state["auth"] = None
+                    state["auth_reason"] = "upstream_reject"
             timings = dict(page_meta.get("timings_ms") or {})
             timings.setdefault("total_ms", round(
                 (timings.get("auth_ms") or 0) + (timings.get("query_ms") or 0), 3
@@ -1010,6 +1040,7 @@ class beian:
                 auth,
                 page_kind=page_meta["page_kind"],
                 renewed=page_meta["renewed"],
+                auth_reason=page_meta.get("auth_reason"),
                 timings_ms=timings,
             )
         except asyncio.CancelledError:

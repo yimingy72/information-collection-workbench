@@ -511,6 +511,12 @@ API / worker 启动会应用尚未执行的迁移。按表行数与配置摘要�
 
 ### 部署核验
 
+048 随 API / worker 启动增量迁移，无预算清表或窗口重置。后端修改后用 `Dockerfile.local` 重建 api / worker（compose bake 失败时直接 `docker build -f Dockerfile.local`），再按已有 compose 项目 `asset-workbench` 更新服务；本修改同时涉及 `scripts/ymicp_patched.py` 与 `scripts/ymicp_icp_budget.py`，需同步更新独立 YMICP 运行产物并重启其服务，不能只换 API 镜像。`ICP_PROXY_REQUEST_GAP_SECONDS` 的 compose fallback 已与 `.env.example` 对齐为 1.0 秒；数据库至少 0.4 秒、每入口单页与全局 40 租约均未放宽。
+
+只读检查 `/api/v1/proxy-pool/settings`（不应再 404/405）、`/api/v1/settings` 的 `proxy_summary`、`/api/v1/overview` 与两个 `/progress` 接口。预算库故障应暂停投资查询，不能出现“回退到进程内预算”；ICP 未验证手动入口会被拒绝，active 持久池则能通过 YMICP 准入。遥测未知总量为 null 是正常状态；子域内部队列尚未暴露时只显示持久化结果的计数。查看 `icp_lane_summary.auth_reasons` 及 YMICP diagnostics 中原因分组，区分正常认证续期和出口变更。
+
+离线基准使用 `python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`，JSON 保存固定夹具、基线 SHA、候选 SHA/dirty、逐次完整性集合 hash、实际模拟请求数与中位数。它验证核心代码在确定性 I/O 下的调度收益，并单列未修改子域容量的整体模型及 2546 页纯 ICP 冷缓存；真实 PostgreSQL 约束另用 `WORKBENCH_TEST_DATABASE_URL=..._test python -m pytest backend/tests -q` 验证。不得把模型倍数作为生产实测，仍需在点名授权目标与原数据库预算下验收。
+
 ```bash
 cd /opt/asset-workbench
 docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server.yml ps

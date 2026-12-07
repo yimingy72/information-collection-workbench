@@ -386,6 +386,7 @@ class SettingsResponse(BaseModel):
     proxy_pool: Literal["manual"] = "manual"
     proxy_pool_notice: str = ""
     subdomain_api: SubdomainApiSettingsView = Field(default_factory=SubdomainApiSettingsView)
+    proxy_summary: dict[str, int] | None = None
 
 
 class ManualProxyRequest(BaseModel):
@@ -646,3 +647,107 @@ class ProxyPoolSettingsRequest(BaseModel):
         if value is None:
             return None
         return str(value).strip()
+
+
+class PipelineStage(BaseModel):
+    id: Literal['discovery', 'investment', 'icp', 'subdomain_sources', 'dns', 'http', 'persist']
+    label: str
+    status: str
+    unit: str
+    discovered: int = 0
+    completed: int = 0
+    succeeded: int = 0
+    zero: int = 0
+    failed: int = 0
+    queued: int = 0
+    inflight: int = 0
+    total: int | None = None
+    total_known: bool = False
+    rate_per_sec: float = 0
+    elapsed_ms: int = 0
+    wait_reason: str | None = None
+    retry_at: datetime | None = None
+
+
+class PipelineCompleteness(BaseModel):
+    complete: bool
+    pending_items: int
+    incomplete_items: int
+
+
+class PipelinePool(BaseModel):
+    routable: int
+    healthy: int
+    cooling: int
+    dead: int
+    active_lanes: int
+
+
+class PipelineProgress(BaseModel):
+    schema_version: Literal[1] = 1
+    run_id: UUID
+    run_kind: Literal['collection', 'subdomain']
+    status: str
+    observed_at: datetime
+    elapsed_ms: int
+    producer_sealed: bool
+    stages: list[PipelineStage]
+    completeness: PipelineCompleteness
+    pool: PipelinePool
+
+
+class OverviewRuns(BaseModel):
+    running: int
+    queued: int
+    succeeded_today: int
+    partial_today: int
+    failed_today: int
+    total_companies_verified: int
+    total_subdomains_discovered: int
+
+
+class OverviewProxies(BaseModel):
+    total: int
+    routable: int
+    ready: int
+    cooling: int
+    probing: int
+    dead: int
+    disabled: int
+    cn_ready: int
+    global_ready: int
+    global_cooldown_until: datetime | None = None
+    last_probe_at: datetime | None = None
+
+
+class OverviewActiveRun(BaseModel):
+    id: UUID
+    kind: Literal['collection', 'subdomain']
+    title: str
+    status: str
+    phase: str
+    progress: int
+    total: int | None
+    elapsed_ms: int
+    rate_per_min: float
+    started_at: datetime | None
+
+
+class OverviewRecentRun(BaseModel):
+    id: UUID
+    kind: Literal['collection', 'subdomain']
+    title: str
+    status: str
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    summary: dict = Field(default_factory=dict)
+
+
+class OverviewResponse(BaseModel):
+    schema_version: Literal[1] = 1
+    server_time: datetime
+    runs: OverviewRuns
+    proxies: OverviewProxies
+    active_runs: list[OverviewActiveRun]
+    recent_runs: list[OverviewRecentRun]
