@@ -36,6 +36,7 @@ import type {
   ProxySourceRun,
   ProxyInventoryMode,
   ProxyInventoryResult,
+  ProxyInventoryStatus,
   SourceCatalog,
   SourceExecution,
   SourceTest,
@@ -579,8 +580,11 @@ export const getProxySourceRun = (id: string) =>
 export const listProxySourceRuns = () =>
   api<{ items: ProxySourceRun[]; total: number }>("/api/v1/proxy-source-runs?limit=10");
 
-export const syncProxyInventory = (mode: ProxyInventoryMode, manifest: { nodes: unknown[] }) =>
+export const getProxyInventoryStatus = () =>
+  api<ProxyInventoryStatus>("/api/v1/proxy-pool/inventory");
+
+export const syncProxyInventory = (mode: ProxyInventoryMode) =>
   api<ProxyInventoryResult>("/api/v1/proxy-pool/sync", {
     method: "POST",
-    body: JSON.stringify({ mode, nodes: manifest.nodes }),
+    body: JSON.stringify({ mode }),
   });

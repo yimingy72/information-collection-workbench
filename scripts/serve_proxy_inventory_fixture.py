@@ -4,7 +4,10 @@ Run only on loopback: .venv/bin/python scripts/serve_proxy_inventory_fixture.py
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -13,40 +16,66 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend/tests")]
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import main
-from app.proxy_inventory import sync_inventory
+from app import proxy_inventory
+from app.proxy_inventory import parse_inventory, sync_inventory
+from app.proxy_inventory_access import UnixAdminApp
+from app.proxy_inventory_admin import management_socket
 from app.proxy_sources import service
 from app.routes_proxy_sources import router
+from app.settings import settings as runtime_settings
 from proxy_inventory_fixture import InventoryRepo, inventory_node
 
 repo = InventoryRepo()
 main.repo = repo
 service.probe_candidates = repo.probe_candidates
+# Explicit local fixture simulation of a read-only bind mount; this script is
+# not copied into the production image. No production bypass flag is added.
+private = Path(tempfile.mkdtemp(prefix="proxy-inventory-secure-fixture-"))
+inventory_file = private / "authorized.json"
+socket_file = private / "admin.sock"
+runtime_settings.proxy_inventory_file = str(inventory_file)
+proxy_inventory.readonly_mount = lambda fd: True
+
+
+def install_inventory(nodes):
+    if inventory_file.exists():
+        inventory_file.chmod(0o600)
+    inventory_file.write_text(json.dumps({"nodes": nodes}))
+    inventory_file.chmod(0o400)
+
+
+install_inventory([inventory_node(), inventory_node()])
 app = FastAPI()
 app.include_router(router)
 
 
 @app.post("/fixture/reset")
 async def reset(request: Request):
+    data = await request.json()
     repo.nodes.clear()
     repo.probed.clear()
     repo.runs.clear()
     repo.cooling.clear()
     repo.broken = False
-    if (await request.json()).get("seed"):
-        await sync_inventory(repo, {"mode": "add", "nodes": [inventory_node("http://192.0.2.99:8080", ["legacy-source"])]})
+    if data.get("seed"):
+        await sync_inventory(repo, "add", parse_inventory({"nodes": [inventory_node("http://192.0.2.99:8080", ["legacy-source"])]}))
         repo.probed.clear()
         repo.runs.append({"id": uuid4(), "source_ids": ["hunter"], "phase": "done", "status": "failed",
                           "started_at": datetime.now(timezone.utc), "stats": {"errors": 1, "fetched": 0}})
+    install_inventory(data.get("nodes", [inventory_node(), inventory_node()]))
+    repo.broken = data.get("broken", False)
+    repo.reads = repo.writes = 0
     return {"reset": True}
 
 
 @app.get("/fixture/state")
 async def state():
-    return {"probed": repo.probed, "nodes": list(repo.nodes), "sources": {k: v["sources"] for k, v in repo.nodes.items()}}
+    return {"probed": repo.probed, "nodes": list(repo.nodes), "sources": {k: v["sources"] for k, v in repo.nodes.items()},
+            "reads": repo.reads, "writes": repo.writes, "socket": str(socket_file)}
 
 
 @app.get("/api/v1/overview")
@@ -87,6 +116,29 @@ async def unsupported(path: str):
 app.mount("/", StaticFiles(directory=ROOT / "frontend/dist", html=True), name="fixture-ui")
 
 
-if __name__ == "__main__":
+async def serve():
+    import httpx
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=18871, log_level="warning")
+    gateway = FastAPI()
+    @gateway.api_route("/{path:path}", methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"])
+    async def forward(request: Request, path: str):
+        # Loopback-only fixture of an SSH stream forward. Authentication at
+        # the destination is still the real kernel UDS, not a forwarded header.
+        async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(socket_file)), trust_env=False) as client:
+            response = await client.request(request.method, "http://127.0.0.1/" + path,
+                params=request.query_params, headers=dict(request.headers), content=await request.body())
+            return Response(response.content, response.status_code, headers={k: v for k, v in response.headers.items()
+                if k.lower() not in {"content-length", "transfer-encoding", "connection", "content-encoding"}})
+    sock = management_socket(socket_file)
+    admin = uvicorn.Server(uvicorn.Config(UnixAdminApp(app), lifespan="off", proxy_headers=False, log_level="warning"))
+    web = uvicorn.Server(uvicorn.Config(gateway, host="127.0.0.1", port=18871, log_level="warning"))
+    public = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=18872, log_level="warning", lifespan="off"))
+    try:
+        await asyncio.gather(admin.serve(sockets=[sock]), web.serve(), public.serve())
+    finally:
+        sock.close()
+        socket_file.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(serve())

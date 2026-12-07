@@ -3,6 +3,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    # Opt-in only. No HTTP token or browser secret enables inventory writes.
+    proxy_inventory_file: str = ""
+    proxy_inventory_admin_socket: str = "/run/asset-workbench/proxy-inventory-admin.sock"
     database_url: str = "postgresql://workbench:workbench@localhost:5432/workbench"
     tianyancha_base_url: str = "https://capi.tianyancha.com"
     miit_api_url: str = "http://127.0.0.1:16181"

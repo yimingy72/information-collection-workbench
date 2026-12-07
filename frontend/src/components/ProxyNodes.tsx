@@ -322,10 +322,12 @@ export function ProxyNodes({
   onHealthChange,
   onInventory,
   refreshKey,
+  inventoryEnabled,
 }: {
   onHealthChange: () => void;
   onInventory: (mode: ProxyInventoryMode) => void;
   refreshKey: number;
+  inventoryEnabled: boolean;
 }) {
   const { message } = App.useApp();
   const [origin, setOrigin] = useState<"pool" | "manual">("pool");
@@ -714,19 +716,21 @@ export function ProxyNodes({
           ) : (
             <>
               <Button
-                aria-label="复查授权清单内已有节点"
+                aria-label="复查服务端清单已有节点"
+                disabled={!inventoryEnabled}
                 icon={<ExperimentOutlined />}
                 onClick={() => onInventory("recheck")}
               >
-                复查授权清单内已有节点
+                复查服务端清单已有节点
               </Button>
               <Button
-                aria-label="新增授权清单内节点"
+                aria-label="新增服务端清单节点"
+                disabled={!inventoryEnabled}
                 type="primary"
                 icon={<PlusOutlined />}
                 onClick={() => onInventory("add")}
               >
-                新增授权清单内节点
+                新增服务端清单节点
               </Button>
             </>
           )}
@@ -962,7 +966,7 @@ export function ProxyNodes({
       </TableFrame>
       <p className="table-inline-note">
         {origin === "pool"
-          ? "清单新增 / 复查沿用已有两级检测与能力验证，仅处理本次逐节点授权范围。冷却、租约与预算继续生效。"
+          ? "新增 / 复查仅处理运维预配置的服务端授权范围。客户端不能提交地址或改变探测目的地；冷却、租约与预算继续生效。"
           : "手动引导入口检测不做出口 IP 回显，ICP 检测使用共享预算；启停意图与检测健康分开。"}
       </p>
       {editing && (

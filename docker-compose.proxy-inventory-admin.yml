@@ -1,0 +1,34 @@
+# Explicit opt-in management channel. It publishes no TCP port.
+# Use with docker-compose.yml; prepare the root/admin-owned input and 0700
+# socket directory first. The ordinary api/worker services are unchanged.
+services:
+  proxy-inventory-admin:
+    profiles: [proxy-inventory-admin]
+    image: asset-workbench-api:latest
+    user: "${PROXY_INVENTORY_ADMIN_UID:-0}:${PROXY_INVENTORY_ADMIN_GID:-0}"
+    read_only: true
+    env_file: [.env]
+    command: [python, -m, app.proxy_inventory_admin]
+    environment:
+      DATABASE_URL: postgresql://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
+      PROXY_INVENTORY_FILE: /run/proxy-inventory/authorized.json
+      PROXY_INVENTORY_ADMIN_SOCKET: /run/asset-workbench/proxy-inventory-admin.sock
+      MIIT_API_URL: ${MIIT_API_URL:-http://host.docker.internal:16181}
+      ICP_PROXY_CONTROL_TOKEN: ${ICP_PROXY_CONTROL_TOKEN:-asset-workbench-local}
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    volumes:
+    - type: bind
+      source: ${PROXY_INVENTORY_HOST_FILE:-/etc/asset-workbench/authorized-proxies.json}
+      target: /run/proxy-inventory/authorized.json
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${PROXY_INVENTORY_RUN_DIR:-/run/asset-workbench}
+      target: /run/asset-workbench
+      bind:
+        create_host_path: false
+    depends_on:
+      postgres:
+        condition: service_healthy

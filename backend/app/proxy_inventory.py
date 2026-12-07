@@ -7,10 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
+import os
 import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
 
 from app.proxy_pool import manual_proxy_url, parse_proxy_url
 from app.proxy_sources.service import ProxySourceService
+from app.settings import settings
 
 MAX_INVENTORY_BYTES = 1_000_000
 
@@ -19,12 +25,16 @@ class InvalidInventory(ValueError):
     """Only locally generated validation messages may reach an API response."""
 
 
-def parse_inventory(data: object) -> tuple[str, list[dict], int]:
-    if not isinstance(data, dict) or set(data) != {"mode", "nodes"}:
-        raise InvalidInventory("仅允许 mode 与 nodes 字段；必须提供逐节点授权清单")
-    mode = data["mode"]
-    if mode not in ("add", "recheck"):
-        raise InvalidInventory("mode 须为 add（仅新增）或 recheck（仅复查已有节点）")
+@dataclass(frozen=True)
+class AuthorizedInventory:
+    nodes: tuple[dict, ...]
+    duplicates: int
+
+
+def parse_inventory(data: object) -> AuthorizedInventory:
+    """Parse the operator-installed file, never an HTTP request body."""
+    if not isinstance(data, dict) or set(data) != {"nodes"}:
+        raise InvalidInventory("服务端授权清单顶层仅允许 nodes 字段")
     nodes = data["nodes"]
     if not isinstance(nodes, list) or len(nodes) > 1000:
         raise InvalidInventory("nodes 须为最多 1000 条的数组")
@@ -60,14 +70,47 @@ def parse_inventory(data: object) -> tuple[str, list[dict], int]:
         if url not in unique:
             unique[url] = {"url": url, "scheme": parsed["scheme"], "endpoint_key": url, "sources": []}
         unique[url]["sources"] = sorted(set(unique[url]["sources"]) | set(sources))
-    return mode, list(unique.values()), len(nodes) - len(unique)
+    return AuthorizedInventory(tuple(unique.values()), len(nodes) - len(unique))
 
 
-async def sync_inventory(repo, data: object) -> dict:
-    mode, nodes, duplicates = parse_inventory(data)
+def readonly_mount(fd: int) -> bool:
+    return bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+
+
+def load_inventory() -> AuthorizedInventory:
+    """Fail closed unless ops supplied a trusted, read-only mounted file."""
+    path = Path(settings.proxy_inventory_file)
+    if not settings.proxy_inventory_file or not path.is_absolute():
+        raise InvalidInventory("未配置服务端只读授权清单，同步默认关闭")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+                    or info.st_size > MAX_INVENTORY_BYTES or not readonly_mount(stream.fileno())):
+                raise InvalidInventory("授权清单须为运维所有、只读挂载的普通文件，且不超过 1 MB")
+            raw = stream.read(MAX_INVENTORY_BYTES + 1)
+        if len(raw) > MAX_INVENTORY_BYTES:
+            raise InvalidInventory("服务端授权清单超过 1 MB")
+        return parse_inventory(json.loads(raw))
+    except InvalidInventory:
+        raise
+    except (OSError, ValueError, UnicodeError):
+        raise InvalidInventory("服务端只读授权清单不可用或 JSON 无效，同步已关闭") from None
+
+
+async def sync_inventory(repo, mode: str, inventory: AuthorizedInventory) -> dict:
+    if mode not in ("add", "recheck"):
+        raise InvalidInventory("mode 须为 add 或 recheck")
+    nodes, duplicates = inventory.nodes, inventory.duplicates
     summary = {"mode": mode, "requested": len(nodes) + duplicates, "unique": len(nodes),
                "duplicate": duplicates, "added": 0, "existing": 0, "checked": 0,
                "ok": 0, "failed": 0, "skipped": 0, "missing": 0, "errors": []}
+    if not nodes:
+        # An empty configured inventory must not even read the pool or write
+        # a history row, let alone expand into a full-pool probe.
+        return {**summary, "status": "succeeded", "run_id": None,
+                "message": "服务端授权清单为空：未读库、写库或发出探测"}
     service = ProxySourceService(repo)
     try:
         # The lookup is by exact canonical endpoints, never by source label,
@@ -94,8 +137,7 @@ async def sync_inventory(repo, data: object) -> dict:
                 summary.update(ok=result["ok"], failed=result["failed"], skipped=result["skipped"],
                                checked=result["ok"] + result["failed"])
         # Provenance is additive; keep existing health, credentials and tags.
-        if nodes:
-            await repo.link_proxy_inventory_sources(nodes)
+        await repo.link_proxy_inventory_sources(list(nodes))
         summary["status"] = "partial" if summary["failed"] or summary["missing"] else "succeeded"
     except asyncio.CancelledError:
         raise

@@ -644,8 +644,14 @@ export type ProxySourceRun = {
 
 export type ProxyInventoryMode = "add" | "recheck";
 
+export type ProxyInventoryStatus = {
+  enabled: boolean;
+  count: number | null;
+  message: string;
+};
+
 export type ProxyInventoryResult = {
-  run_id: string;
+  run_id: string | null;
   status: string;
   mode: ProxyInventoryMode;
   requested: number;

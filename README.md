@@ -12,7 +12,7 @@
 | 主体查询状态 | 完整分页列出未查到的主体，区分待查询、待补查、明确无备案和历史状态待核验；逐条、跨页勾选或一键补查 |
 | 子域名查询 | 手动输入主域名或从 ICP 结果选择，被动来源、DNS 字典、智能变体、泛解析识别和可选 HTTP 探测 |
 | 历史查询 | 服务端分页与筛选，当前页打开详情，停止任务保留已有结果，支持 Excel 导出 |
-| 代理池 | 节点与近期更新结果；逐节点授权清单新增 / 复查；来源、Hunter 规则与调度收进设置；保留手动入口管理 |
+| 代理池 | 节点与近期更新结果；服务端只读授权清单新增 / 复查（仅本地管理通道）；来源、Hunter 规则与调度收进设置；保留手动入口管理 |
 | 基础配置 | 可选 FOFA / Hunter 配置与系统设置 |
 
 前端采用 React 19、TypeScript、Ant Design 6 和 Vite；后端采用 FastAPI、asyncio worker、PostgreSQL 16 和 YMICP。生产环境由 API 提供前端静态文件。YMICP 默认作为宿主机 systemd 进程运行，也可用 Compose 的 `container-icp` profile 回到容器方案。
@@ -90,30 +90,37 @@ http://[2001:db8::1]:8080
 
 普通业务 HTTP 复用每入口连接池；连接失败的入口短暂冷却 15 秒，只在已配置池内恢复。天眼查按出口各持一个客户端，投资预算票与 302004 / 419 / 418 冷却都以真实出包出口为键，已冷却出口会被后续请求跳过；不会出现“记在 A 出口、从 B 出口发包”的情况。投资接口的 302004 是单出口配额而不是登录墙：命中后冷却该出口并换未冷却出口重试，连续命中会加倍冷却；只有所有出口都在冷却时才报“所有出口投资配额均已用尽”。增加本地槽位或 worker 数量不会增加同一入口的 ICP 数据库额度。API、worker 和 YMICP 必须使用同一数据库及相同的内部控制令牌。
 
-### 授权清单更新：按钮与命令共用入口
+### 服务端授权清单更新：受保护的本地管理通道
 
-`#proxies` 默认显示节点和最近 10 次更新结果；`#proxy-settings` 继续可用。“来源与调度设置”收纳免费渠道 / Hunter 的启用、配置状态、最近结果、计费提示、既有规则与调度。打开设置只读取本地状态，不查询 Hunter 余额。启用开关仍影响既有后台调度，配置 Key 且启用 Hunter 后可能按原计划消耗额度。
+`#proxies` 默认显示节点和最近 10 次结果，兼容 `#proxy-settings`。来源 / Hunter 规则 / 调度收入设置；打开页面、刷新列表和状态不请求 Hunter。既有来源与预算、采集逻辑不变。
 
-- **刷新列表**只读取已保存节点，不检测、不拉取来源。
-- **新增授权清单内节点**只检测并新增本次清单中缺失的持久池节点；已有节点不重复检测，来源标签合并保留。
-- **复查授权清单内已有节点**只复查清单与持久池的交集；不新增缺失节点，不把手动入口表或已导入节点自动视为获授权。
+本地夹具截图：[管理页面](docs/screenshots/proxy-inventory-admin.png) · [普通 HTTP 禁用态](docs/screenshots/proxy-inventory-public-disabled.png)。
 
-两种写操作统一调用 `POST /api/v1/proxy-pool/sync`，每次必须提供逐节点 `authorization.basis`（`owned` 或 `permission`）和权属 / 明确授权记录 `reference`。来源标签不是授权证据，不能以 `manual` / `hunter` 等标签绕过校验。输入是本地 JSON，不接受在线清单地址、搜索语法、网段或发现来源；最多 1 MB / 1000 项。下面仅为格式示例，实际须替换为操作者拥有或明确获授权的节点及记录，保存为私密文件：
+新同步入口默认关闭。授权来源只允许运维预先配置、只读挂载的 JSON 文件（`PROXY_INVENTORY_FILE`），进程校验绝对路径、普通文件、root / 管理进程所有权、只读挂载、大小与逐项格式，不接受客户端自填地址、reference、清单路径或探测目标。清单格式如下，示例地址必须由运维替换为明确获授权资产，文件不提交仓库：
 
 ```json
 {"nodes":[{"proxy_url":"http://proxy.example:8080","sources":["team-inventory"],"authorization":{"basis":"owned","reference":"CMDB record / change ticket"}}]}
 ```
 
-在仓库根目录执行，和页面按钮覆盖同一范围：
+日常无需重复填写清单。按钮和 CLI 都只提交 `{"mode":"add"}` 或 `{"mode":"recheck"}`；add 仅新增服务端清单内缺失持久池节点，recheck 仅复查清单内已有节点。来源标签不授予权限，重复项去重并保留标签；不删除清单外节点、不清冷却 / 租约 / 预算，空清单连数据库和历史记录都不访问、不写入，且不发探测。
+
+普通 HTTP API（包括 loopback、代理头、Cookie 或自称管理员的 Authorization）不允许触发此写操作。管理服务仅用 `python -m app.proxy_inventory_admin` 启动：socket 所在目录必须是进程所有的 0700 目录，socket 创建即为 0600，没有 TCP 端口、Bearer 密钥或浏览器长期密钥；另校验 loopback Host、同源 Origin 与 Fetch-Site，防 CSRF 和 DNS rebinding。认证先于读清单、取库或检测。未配置 / 文件可写 / 非只读挂载时保持关闭。
+
+运维一次性部署见 `docs/OPERATIONS.md` 和可选 `docker-compose.proxy-inventory-admin.yml`。配置完成后，管理员在 socket 所在主机的仓库目录直接执行：
 
 ```bash
-python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json --mode add --api-base http://127.0.0.1:8000
-# 仅复查清单中已有持久池节点：将 --mode add 改为 --mode recheck
+python3 scripts/sync_proxy_inventory.py --mode add
 ```
 
-空 `nodes: []` 是无节点操作，绝不解释为全池；不删除清单外节点，不覆盖既有凭证，不清冷却、租约或预算。重复地址与 SOCKS5 别名去重，复查继续遵守既有到期间隔、墓碑冷却与探测租约。返回新增 / 已有 / 重复 / 检测 / 失败 / 跳过 / 缺失计数；CLI 完整成功退出 0，部分完成、清单内容错误或服务失败退出 1，命令参数错误退出 2。同步为有界请求，连接超时或服务失败时先刷新列表再重试同一清单，已保存结果保留。
+容器部署的一条命令为：
 
-此入口不抓取互联网公开节点，不调用 Hunter、不新增或扩大搜索 / 公网探测范围；仅复用原检测方法处理显式清单。页面不再提供全渠道采集或 Hunter 立即拉取按钮。既有来源 API / 后台调度保留兼容，但不作为清单更新的一部分，不由该按钮或命令串联触发。无新增生产环境变量或数据库迁移。
+```bash
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.proxy-inventory-admin.yml exec -T proxy-inventory-admin python -m app.proxy_inventory_cli --mode add
+```
+
+复查将 `--mode add` 改为 `--mode recheck`；自定义本地 socket 可用 `--socket`，不再支持 `--manifest` 或 `--api-base`。浏览器由已认证 SSH 管理员通过 `ssh -N -L 127.0.0.1:18873:/run/asset-workbench/proxy-inventory-admin.sock admin@server` 转发后，访问 `http://127.0.0.1:18873/#proxies`；SSH 账号须拥有 socket 访问权限。普通 HTTP 页面展示关闭状态，管理页面显示运维清单数量，按钮只需确认触发，没有节点输入表单。远程传输经 SSH 加密，不开放公网明文管理接口。
+
+完整成功退出 0，部分完成或清单 / 通道失败退出 1，命令参数错误退出 2。超时时先刷新列表再重试，已保存结果保留。该功能不搜索免费节点、不调用 Hunter、不新增或扩大公网探测目的地；只沿用既有方法验证清单内显式授权资产。
 
 ### Hunter 既有自动代理池
 
@@ -151,7 +158,8 @@ Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用
 
 | 方法与路由 | 用途 |
 | --- | --- |
-| `POST /api/v1/proxy-pool/sync` | `{mode: "add" / "recheck", nodes: [...]}`；仅本次显式授权清单内同步，200 完成 / 部分完成，422 无效输入，503 服务失败；不运行来源采集 |
+| `GET /api/v1/proxy-pool/inventory` | 安全管理通道状态；普通 HTTP 只返回关闭状态，不回清单或凭证 |
+| `POST /api/v1/proxy-pool/sync` | 仅受保护本地 Unix 管理通道，body 只含 mode=add / recheck；服务端只读清单限定范围，403 未授权、422 非法触发字段、503 配置不可用 |
 | `GET /api/v1/proxy-sources` | 来源配置状态、最近产出与下次刷新 |
 | `PATCH /api/v1/proxy-sources/{id}` | `enabled` / `refresh_seconds`（300–604800） |
 | `POST /api/v1/proxy-sources/{id}/refresh`、`POST /api/v1/proxy-sources/refresh-all` | 202 返回持久任务；worker 领取执行 |

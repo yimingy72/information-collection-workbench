@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Collapse, Drawer, Space, Table } from "antd";
+import { Alert, Button, Collapse, Drawer, Space, Table } from "antd";
 import { SettingOutlined } from "@ant-design/icons";
 import {
   HealthBar,
@@ -13,7 +13,7 @@ import { ProxyChannels } from "../components/ProxyChannels";
 import { HunterRules } from "../components/HunterRules";
 import { ProxyPolicy } from "../components/ProxyPolicy";
 import { ProxyInventory } from "../components/ProxyInventory";
-import { listProxySourceRuns } from "../api";
+import { getProxyInventoryStatus, listProxySourceRuns } from "../api";
 import { formatDate } from "../formatters";
 import { useResource } from "../hooks/useResource";
 import type { ProxyHealth, ProxyInventoryMode, ProxySourceRun } from "../types";
@@ -41,6 +41,7 @@ export default function ProxySettingsPage({
   const [mode, setMode] = useState<ProxyInventoryMode>();
   const [revision, setRevision] = useState(0);
   const runs = useResource(listProxySourceRuns);
+  const inventory = useResource(getProxyInventoryStatus);
   useEffect(() => {
     const section = settingsSection(route);
     if (section) {
@@ -63,7 +64,7 @@ export default function ProxySettingsPage({
       <PageHeading
         eyebrow="NETWORK INFRASTRUCTURE"
         title="代理池"
-        description="查看节点与近期更新，按明确授权清单新增或复查。"
+        description="查看节点与近期更新，按运维预配置的服务端授权清单同步。"
       />
       <section className="panel proxy-health-panel">
         <HealthBar health={health} compact />
@@ -73,14 +74,21 @@ export default function ProxySettingsPage({
           <div>
             <h2 className="inline-heading">代理节点</h2>
             <p className="muted">
-              刷新列表只读取已保存数据；新增与复查分别提交逐节点授权清单。
+              刷新列表只读取已保存数据；同步只处理服务端只读授权清单，无需重复填写节点。
             </p>
           </div>
           <Button icon={<SettingOutlined />} onClick={() => setSettings(true)}>
             来源与调度设置
           </Button>
         </div>
+        <Alert
+          type={inventory.data?.enabled ? "success" : "info"}
+          showIcon
+          title={inventory.data?.enabled ? `服务端授权清单 · ${inventory.data.count ?? 0} 个节点` : "清单同步默认关闭 / 仅限本地管理通道"}
+          description={inventory.error ?? inventory.data?.message ?? "正在读取管理通道状态"}
+        />
         <ProxyNodes
+          inventoryEnabled={inventory.data?.enabled === true}
           refreshKey={revision}
           onHealthChange={changed}
           onInventory={setMode}
@@ -213,6 +221,7 @@ export default function ProxySettingsPage({
         <ProxyInventory
           key={mode}
           mode={mode}
+          count={inventory.data?.count ?? 0}
           onClose={() => setMode(undefined)}
           onSaved={() => {
             setRevision((n) => n + 1);

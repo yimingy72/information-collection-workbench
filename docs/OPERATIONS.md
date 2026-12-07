@@ -28,36 +28,49 @@ curl http://127.0.0.1:8000/api/health
 
 YMICP 会应用 `ymicp_jsl.py`、`ymicp_patched.py`、`query_routes_patched.py`、`batch_routes_patched.py`；依赖统一在 `requirements-ymicp.txt`（上游 requirements + quickjs / aiohttp-socks / asyncpg），裸进程和镜像构建共用。安装脚本和镜像构建都会把 `config.yml` 的 `retry_times` 从 10 调到 3。API、worker 和 YMICP 必须使用同一 `DATABASE_URL`，控制令牌 `ICP_PROXY_CONTROL_TOKEN` 也须一致。裸进程更新用安装脚本；容器回滚才需要重建 YMICP 镜像。
 
-## 授权节点清单：按钮、命令与本地验收
+## 服务端授权清单：一次性运维配置与日常操作
 
-代理池主页面的“刷新列表”只读，“新增授权清单内节点”和“复查授权清单内已有节点”要求逐项提交 `owned / permission` 与权属 / 明确授权记录 `reference`，格式见 README。命令和按钮调用同一 `/api/v1/proxy-pool/sync`，不搜索互联网节点或调用 Hunter：
+原客户端提交 nodes / reference 的触发方式已删除。普通 API 的新同步写入口始终关闭；只允许受 Unix socket 文件权限保护的本地管理通道，未配置时默认关闭。运维先核验资产授权，将清单文件安装为管理进程 / root 所有，仅绑定明确获授权节点；JSON 格式见 README，来源标签不能代替授权记录。
+
+一次性准备（由管理员执行，不是日常同步命令）：
+
+- 为管理进程创建专用 0700 socket 目录，目录 owner 必须与管理进程 UID 相同；不要使用共享的 0755 或可写目录。
+- 将授权 JSON 安装为私密文件（建议 0400），通过只读 bind mount 映射到进程。运行时强制检查 OS 的 ST_RDONLY 标志；只 chmod 文件而未只读挂载也不能启用同步。客户端无法替换文件路径、增加地址或改变固定探测目的地。
+- 裸进程设置 `PROXY_INVENTORY_FILE` 与 `PROXY_INVENTORY_ADMIN_SOCKET` 后运行 `PYTHONPATH=backend python3 -m app.proxy_inventory_admin`；它只监听 Unix socket，不提供 TCP 模式。
+- Compose 可叠加 `docker-compose.proxy-inventory-admin.yml` 并显式启用 profile。配置 `PROXY_INVENTORY_HOST_FILE`、`PROXY_INVENTORY_RUN_DIR` 与需要的管理 UID/GID；文件 / 目录必须预先存在，运行目录 0700 并由该 UID 所有，输入文件只读挂载。该服务没有 ports，不改变普通 api / worker 配置及来源、预算、采集逻辑。
+- Compose 默认 UID/GID 为 root。若通过非 root SSH 账号访问 socket，运维须将管理 UID/GID 和目录 owner 配成该账号；不通过放宽 socket / 目录权限解决。进程退出会移除自己创建的 socket，异常中止后的旧 socket 仅在确认进程已停后由运维清理，不自动 unlink 活跃文件。
+
+部署启用命令（在文件 / 目录准备好后）：
 
 ```bash
-python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json --mode add --api-base http://127.0.0.1:8000
-# 仅复查清单中已存在的持久池节点（遵守到期间隔、冷却与租约）
-python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json --mode recheck --api-base http://127.0.0.1:8000
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.proxy-inventory-admin.yml --profile proxy-inventory-admin up -d proxy-inventory-admin
 ```
 
-空清单不操作任何节点；复查的缺失项不新增，清单外不删除，不依据历史导入 / 来源标签视为获授权。完整成功退出 0，部分完成或清单 / 服务失败退出 1，命令参数错误退出 2。`skipped` 表示未到期、冷却、已有租约等未发检测项；`missing` 表示复查清单中的缺失节点。503 / 超时时可能已有部分结果，先刷新列表再重试同一清单；不要清预算或冷却来重试。近期结果在既有 `proxy_source_runs` 中，`phase` 为 `inventory_add / inventory_recheck`，不保存原清单、凭证或授权记录原文。
+日常可直接复制的一条命令，仅新增运维清单内缺失的持久池节点：
 
-来源设置中的开关仍控制既有后台调度，Hunter 已启用且配置 Key 后会按原计划消耗额度；页面不再提供全渠道采集或立即拉取按钮。打开来源 / 规则 / 调度设置和刷新状态不查询余额。本次无需新迁移或环境变量；交付只在本机 fixtures 验证，没有部署生产。
+```bash
+docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.proxy-inventory-admin.yml exec -T proxy-inventory-admin python -m app.proxy_inventory_cli --mode add
+```
 
-本地 fixtures 和真实 UI / CLI 一致性验证（Python 3.12+、Node 22；不启动生产 compose）：
+宿主机 / 仓库运行时的一条命令为 `python3 scripts/sync_proxy_inventory.py --mode add`。仅复查已有交集时改成 `--mode recheck`，自定义本地 socket 使用 `--socket /absolute/path/admin.sock`；不接受客户端清单或远程 API URL。命令完整成功退出 0，部分完成 / 服务或配置错误退出 1，参数错误退出 2。
+
+浏览器管理：`ssh -N -L 127.0.0.1:18873:/run/asset-workbench/proxy-inventory-admin.sock admin@server` 后访问 `http://127.0.0.1:18873/#proxies`，SSH 账号必须有 socket 文件权限。浏览器不持有任何长期管理密钥，公网不开放明文管理端口；请求的 Host 必须为 literal loopback，Origin 必须与 Host 相同，跨站请求拒绝。不要把 SSH 本地转发绑定到 0.0.0.0。
+
+按钮无需再填逐节点表单，仅触发服务端清单范围的新增 / 复查。空清单不出站、不读写数据库、也不写运行记录；清单外不增删，已有凭证与全部来源标签、冷却、租约和额度保持原样。403 表示未通过管理通道；503 表示清单未配置、非只读挂载或不可用。失败可能保留部分已保存结果，先刷新列表再重试，不清额度。
+
+本地验证只用内存夹具、文档保留地址和本机 Chromium，不触及生产，不消耗 Hunter。fixture 在测试进程中模拟只读 mount 的 OS 标志；生产没有 bypass 环境变量或 API 字段。真实 Unix socket / 0700 目录 / 0600 socket 权限、TCP 伪造身份拒绝、清单外字段 / 目标拒绝、CSRF、空清单零数据库访问 / 零出站，以及按钮和 CLI 一致性均有测试：
 
 ```bash
 PYTHONPATH=backend python3 -m pytest backend/tests/test_proxy_inventory.py -q
-cd frontend
-npm ci
-npm run build
-npm test
+cd frontend && npm run build && npm test
 cd ..
-# 测试环境安装 playwright Python 包即可，使用本机 Chromium，不需下载浏览器。
+# 测试虚拟环境需有 playwright 包，使用本机 Chromium
 python3 scripts/serve_proxy_inventory_fixture.py
-# 另一个终端：
-python3 scripts/check_proxy_inventory_render.py --chromium /opt/google/chrome/chrome --output /tmp/proxy-inventory-render
+# 另一个终端：18871 为 UDS 转发夹具，18872 为未授权普通 HTTP 夹具
+python3 scripts/check_proxy_inventory_render.py --chromium /opt/google/chrome/chrome --output /tmp/proxy-inventory-secure-render
 ```
 
-fixture 仅监听 `127.0.0.1:18871`，使用内存库和确定性模拟检测，无数据库连接、来源搜索或外网探测。渲染脚本验证默认节点 / 近期结果、设置、深链接、移动视口、刷新只读、重复操作、空清单、失败反馈和真实按钮 / 命令返回一致，并拦截任何非本地请求。生产后端变更仍按上面的 `Dockerfile.local` 步骤重建 api / worker；本地验收不执行该部署步骤。
+本次仅完成代码和本地夹具验收，不执行上述运维启用或任何生产部署。后端镜像仍按 Dockerfile.local 构建，无新数据库迁移。
 
 ## 裸进程部署 ymicp
 

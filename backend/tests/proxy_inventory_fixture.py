@@ -13,9 +13,12 @@ class InventoryRepo:
         self.probed = []
         self.cooling = set()
         self.broken = False
+        self.reads = 0
+        self.writes = 0
         self.enabled = {"maximilianfeix": False, "hunter": False}
 
     async def proxy_inventory_nodes(self, endpoints):
+        self.reads += 1
         if self.broken:
             raise RuntimeError("do not expose http://secret:password@fixture.test:80")
         return [deepcopy(row) for key, row in self.nodes.items() if key in endpoints]
@@ -32,6 +35,7 @@ class InventoryRepo:
                 self.nodes[key]["sources"] = sorted(set(self.nodes[key]["sources"]) | {source_id})
 
     async def save_verified_proxy_candidates(self, values, source_id, query_id="", **kwargs):
+        self.writes += 1
         saved = []
         for value in values:
             if not value["global_ok"]:
@@ -49,10 +53,12 @@ class InventoryRepo:
         return saved
 
     async def claim_source_probe_nodes(self, ids, token, force=False):
+        self.writes += 1
         return [row for key, row in self.nodes.items() if row["id"] in ids and key not in self.cooling
                 and row["next_probe_at"] <= datetime.now(timezone.utc)]
 
     async def save_generic_probe_results(self, values, token):
+        self.writes += bool(values)
         for value in values:
             row = self.nodes[value["endpoint_key"]]
             row.update(value, last_probe_at=datetime.now(timezone.utc),
@@ -62,12 +68,14 @@ class InventoryRepo:
         return [row for row in self.nodes.values() if row["id"] in ids]
 
     async def link_proxy_inventory_sources(self, nodes):
+        self.writes += 1
         for node in nodes:
             if node["url"] in self.nodes:
                 row = self.nodes[node["url"]]
                 row["sources"] = sorted(set(row["sources"]) | set(node["sources"]))
 
     async def record_proxy_inventory_run(self, summary):
+        self.writes += 1
         row = {"id": uuid4(), "source_ids": ["authorized_inventory"], "status": summary["status"],
                "phase": "inventory_" + summary["mode"], "stats": deepcopy(summary),
                "started_at": datetime.now(timezone.utc), "finished_at": datetime.now(timezone.utc)}
