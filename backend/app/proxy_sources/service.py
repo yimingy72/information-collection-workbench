@@ -13,7 +13,7 @@ from app.icp_budget import SharedIcpLimiter, IcpSharedRateLimited, icp_http_requ
 from app.proxy_pool import ICP_PROBE_URL, ProxyPoolTransport, parse_proxy_url, probe_icp_proxy, redact_proxy_error, require_proxy_urls
 from app.proxy_sources.base import Candidate, SourceHttpError, parse_candidate
 from app.proxy_sources.catalog import ProxySourceRegistry, default_registry
-from app.proxy_sources.prober import ProbeResult, probe_candidates, verify_tianyancha
+from app.proxy_sources.prober import ProbeResult, TianyanchaCapabilityError, probe_candidates, verify_tianyancha
 
 
 def counters() -> dict[str, Any]:
@@ -296,16 +296,23 @@ class ProxySourceService:
         # Legacy manual entries must also prove mainland access before the
         # provider can use them; successful ICP tests alone are insufficient.
         config = await self.repo.get_runtime_config()
+        # A restricted or inconclusive check requires explicit operator action.
+        # Do not repeatedly test the remaining connections or public candidates.
+        if any(row.get("enabled") and str(row.get("last_error") or "").startswith(("天眼查能力未知：", "天眼查能力未通过："))
+               for row in config.get("manual_proxies", [])):
+            return
         pending = [row for row in config.get("manual_proxies", [])
                    if row.get("enabled") and row.get("status") in {"ok", "ready"}
                    and (not row.get("tyc_checked_at") or (now-row["tyc_checked_at"]).total_seconds() >= 1800)]
-        semaphore = asyncio.Semaphore(8)
-        async def admit_manual(row):
-            from app.proxy_pool import manual_proxy_url
-            async with semaphore:
+        from app.proxy_pool import manual_proxy_url
+        for row in pending:
+            try:
                 ok = await verify_tianyancha(manual_proxy_url(row))
-                await self.repo.set_manual_proxy_tyc_result(row["id"], ok, row["updated_at"])
-        await asyncio.gather(*(admit_manual(row) for row in pending))
+            except TianyanchaCapabilityError as exc:
+                await self.repo.set_manual_proxy_tyc_result(
+                    row["id"], exc.available, row["updated_at"], error=str(exc))
+                return
+            await self.repo.set_manual_proxy_tyc_result(row["id"], ok, row["updated_at"])
         settings = await self.repo.get_proxy_pool_settings()
         due = [r["id"] for r in await self.repo.list_proxy_sources()
                if r["enabled"] and not r["running_run_id"] and r["next_due_at"] <= now

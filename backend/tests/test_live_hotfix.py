@@ -136,7 +136,12 @@ async def test_tyc_admission_rejects_geoblocks_and_interception(monkeypatch, sta
         assert request.url.params["key"] == "workbench-egress-validation"
         return httpx.Response(status, json=body)
     monkeypatch.setattr(prober, "proxy_http_transport", lambda route: httpx.MockTransport(reply))
-    assert await prober.verify_tianyancha("http://fixture.test:8080") is expected
+    if expected:
+        assert await prober.verify_tianyancha("http://fixture.test:8080") is True
+    else:
+        with pytest.raises(prober.TianyanchaCapabilityError) as caught:
+            await prober.verify_tianyancha("http://fixture.test:8080")
+        assert caught.value.available is (None if status == 429 else False)
 
 
 @pytest.mark.asyncio
