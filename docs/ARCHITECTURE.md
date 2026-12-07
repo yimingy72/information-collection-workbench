@@ -34,7 +34,7 @@
 
 `POST /settings/manual-proxies/batch-import` 校验文本 / JSON 并批量插入，数据库唯一键跳过重复而不覆盖原行；响应只含新增 / 重复 / 无效数量及脱敏错误。`batch-delete` 仅按所选 UUID 删除代理，不删除预算历史。两个入口均位于 `/api/v1` 下。
 
-企业数据源按出口隔离客户端：天眼查的 `_clients[route]` 为每条出口持有一个 `AsyncClient`，请求前先选出口、再用该出口的 client 发送，投资预算票、302004 恢复窗口与 419/418 封禁冷却都以这同一条出口为键；多出口轮换只移动游标，单出口轮换重建该出口连接，处于冷却的出口会被新请求跳过。投资页收到 302004 时只冷却该出口，并在同一逻辑请求内换未冷却出口重试（上限 `TIANYANCHA_INVEST_QUOTA_RETRIES`）；同一出口连续 302004 会按 51 / 102 / 204 … 秒加倍冷却，成功清零，只有所有出口都冷却才抛配额用尽。`state=mustlogin` 仍是真登录墙，不重试、不换出口。不能把整份路由列表交给 `ProxyPoolTransport`：它在内部轮询所有出口，记账出口与实际出包出口会不一致。
+企业数据源按出口隔离客户端：天眼查的 `_clients[route]` 为每条出口持有一个 `AsyncClient`，请求前先选出口、再用该出口的 client 发送，投资预算票与既有冷却以同一出口为键；处于冷却的出口会被新请求跳过。保留既有50/min规划预算及账本；裸302004统一抛不可重试的 `TianyanchaAccessUnconfirmed`，不会再据此进入投资配额 / 出口重试分支，也不伪造配额连击。明确 `state/special=mustlogin` 或登录原文抛 `TianyanchaLoginRequired`，HTTP401/403抛不可重试的访问拒绝；429保留完整Retry-After（含HTTP日期和超过900秒的等待），本次调用停止。不能把整份路由列表交给 `ProxyPoolTransport`：它在内部轮询所有出口，记账出口与实际出包出口会不一致。
 
 子域名各来源按所选区域使用检测成功的手动代理，HTTP 探测使用同一手动池；客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
 
@@ -60,9 +60,9 @@
 
 来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要避免未变清单重复解析。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
 
-两级探测使用容量 2000 的有界队列、250 / 30 worker，单 IP 同时最多 2 个。S1 在 2 秒内校验真实代理协议；S2 验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。CN HTTP / HTTPS CONNECT 与 SOCKS5 自动再验证 ICP / 天眼查能力，SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查检测复用 `AnonymousTianyancha` 客户端头、`search_payload` 和 `parse_search_response`，以固定无实体匹配关键词、pageSize=1、5 秒超时发一次 V3 POST，绕开业务重试 / 切换循环。合法空 companyList 可证明搜索契约可用，缺失该列表或仅有 token 不可通过；419 / bannedLocation 不准入。
+两级探测使用容量 2000 的有界队列、250 / 30 worker，单 IP 同时最多 2 个。S1 在 2 秒内校验真实代理协议；S2 验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。CN HTTP / HTTPS CONNECT 与 SOCKS5 自动再验证 ICP / 天眼查能力，SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查检测复用 `AnonymousTianyancha` 客户端头、`search_payload` 和 `parse_search_response`，以固定无实体匹配关键词、pageSize=1、5 秒超时发一次原 V4 POST，绕开业务重试 / 切换循环。合法空 companyList 可证明搜索契约可用，缺失该列表或仅有 token 不可通过；419 / bannedLocation 不准入。
 
-`tyc_ok` 只由真实成功响应授予。405 / 网络 / schema 异常持久化未知（false / checked_at=NULL），不改变通用健康、失败次数或用户 enabled；真实地域 / 登录 / 访问拒绝持久化未通过，429 保留 Retry-After。手动入口后台刷新遇真实限制停止后续检查，避免换入口绕过；未知错误仅暂停本入口自动复检，显式重新检测可恢复。旧 GET V4 405 是已修正的契约缺陷，允许自动用 V3 POST 复检一次，新结果覆盖旧诊断，无需手改数据库；新请求仍失败就按新分类停止或隔离。
+`tyc_ok` 只由真实成功响应授予。405 / 网络 / schema / 裸302004持久化未知，地域 / 明确登录 / 访问拒绝为未通过，二者均保持false，不改变通用健康、失败次数或用户enabled。复用现有 `tyc_checked_at` 记录每次真实尝试，日期不代表通过；无需迁移。后台每轮只选一个到期既有入口，失败结束本次检查，通常每入口30分钟复检；429的诊断含解析后Retry-After，`tianyancha_retry_after` 与尝试时间共同在API / worker跨进程约束本入口后续检测。移除基于任意 `last_error` 的无限期全池锁，旧GET405 / V3等错误也能按到期时间经当前契约复检、由真实成功清诊断并恢复准入；不会在一次受限调用内换入口或端点。
 
 新测通节点自动 `approved=true`。路由按 `global_ok` / `icp_ok` / `tyc_ok` 分离，并优先低延迟入口；天眼查不再仅凭 ICP 成功分配入口。SOCKS4 在 ICP / YMICP 路径硬拒。天眼查单页遭 419 时长冷却问题入口，并有界切换健康入口重试；总请求上限 80，企业遍历宽度 `min(上限,max(16,健康出口数*2))`，单企业分页窗口 `min(12,max(4,健康出口数//3))`，单出口投资 50/min 预算不变。
 
@@ -72,7 +72,7 @@ Hunter helper 统一 URL-safe base64、is_web=3 和无时间范围请求，但�
 
 迁移 054 增加 `balance_debt`，保存有效余额减去检查点关联的保守占用后低于零的差额。旧实现只把结果截为零，退款会凭空补回已被快照否定的余额；现在结算先在 `remaining-balance_debt` 上扣实际与预留的差额，再截为非负可用余额并受剩余日限约束。快照、预留和结算仍是原子 SQL；新快照重新计算差额，允许正常充值校准，但不清未知消费或日限。升级对旧零余额且仍有在途的行保守预置差额，等待新有效快照恢复精确值，不修改历史消费。
 
-Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算操作符）。`HunterError` 携带业务码、已知消费数和退避时间；展示保留脱敏 message。代理池与子域名两入口的 HTTP / 业务 429 均写 `hunter:<SHA256(key)>` 的共享冷却，取 60 秒、Retry-After 与响应明确等待的较大值并结束当前调用；子域名保留来源冷却和 RATE_LIMITED 分类。正常业务的天眼查搜索使用 V3 POST，405 抛不可重试的 `TianyanchaRequestError`，不触发重试、连接轮换或出口冷却；能力检测共用该契约并采用单次发送。默认 Hunter 查询及第三方限流策略不变。
+Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算操作符）。`HunterError` 携带业务码、已知消费数和退避时间；展示保留脱敏 message。代理池与子域名两入口的 HTTP / 业务 429 均写 `hunter:<SHA256(key)>` 的共享冷却，取 60 秒、Retry-After 与响应明确等待的较大值并结束当前调用；子域名保留来源冷却和 RATE_LIMITED 分类。正常业务的天眼查搜索使用原 V4 POST，405 抛不可重试的 `TianyanchaRequestError`，不触发重试、连接轮换或出口冷却；能力检测共用该契约并采用单次发送。默认 Hunter 查询不变。
 
 ## 企业与 ICP 数据流
 

@@ -12,9 +12,9 @@ from test_proxy_sources_postgres import pg_repo
 
 
 @pytest.mark.asyncio
-async def test_authorized_business_search_uses_v3_post():
+async def test_authorized_business_search_uses_v4_post():
     def respond(request):
-        assert request.method == "POST" and request.url.path.endswith("searchCompanyV3")
+        assert request.method == "POST" and request.url.path.endswith("searchCompanyV4")
         assert request.headers["Version"] == "TYC-Web"
         assert json.loads(request.content)["key"] == "授权业务样本"
         return httpx.Response(200, json={"state": "ok", "data": {"companyList": [{"id": "1", "name": "授权业务样本"}]}})
@@ -42,7 +42,7 @@ async def test_business_405_is_diagnosed_without_retry_or_connection_failure(mon
         with pytest.raises(TianyanchaRequestError, match="请求方法或端点错误.*405") as caught:
             await provider.search("授权业务样本")
         assert not caught.value.retryable and len(calls) == 1
-        assert "HTTP 405" in caplog.text and "searchCompanyV3" in caplog.text
+        assert "HTTP 405" in caplog.text and "searchCompanyV4" in caplog.text
         assert provider.current_proxy == "http://configured.invalid:8080"
     finally:
         await provider.close()

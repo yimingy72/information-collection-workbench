@@ -8,6 +8,7 @@ import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Awaitable, Callable, Iterable
 from urllib.parse import urlsplit, unquote
 
@@ -16,7 +17,7 @@ from python_socks.async_.asyncio import Proxy
 
 from app.icp_budget import retry_after_seconds
 from app.providers.tianyancha import (
-    AnonymousTianyancha, ProviderError, SEARCH_URL, TianyanchaLoginRequired,
+    AnonymousTianyancha, ProviderError, SEARCH_URL, TianyanchaLoginRequired, TianyanchaAccessUnconfirmed,
     parse_search_response, search_payload,
 )
 from app.proxy_pool import proxy_http_transport, proxy_tls_context
@@ -43,8 +44,19 @@ class TianyanchaCapabilityError(RuntimeError):
         super().__init__(f"天眼查能力{state}：{reason}；本次检查已停止")
 
 
+def tianyancha_retry_after(row: dict, now: datetime | None = None) -> float:
+    """Honor this entry's persisted 429, including across API/worker processes."""
+    error = str(row.get("last_error") or "")
+    checked = row.get("tyc_checked_at") or row.get("last_tested_at")
+    match = re.search(r"retry_after=([0-9.e+\-]+)", error)
+    if not error.startswith("天眼查能力") or "HTTP 429" not in error or not match or not checked:
+        return 0.0
+    elapsed = ((now or datetime.now(timezone.utc)) - checked).total_seconds()
+    return max(0.0, retry_after_seconds(match[1]) - elapsed)
+
+
 async def verify_tianyancha(route: str) -> bool:
-    """One small V3 POST, with the provider's headers, payload and parser.
+    """One small V4 POST, with the provider's headers, payload and parser.
 
     Bypass the business retry/rotation loop: a denial ends this check, never
     falling back to another method, redirect, credential or connection.
@@ -82,8 +94,11 @@ async def verify_tianyancha(route: str) -> bool:
                 raise ProviderError("Invalid envelope")
             parse_search_response(data)
         except TianyanchaLoginRequired:
-            reason = "登录限制（业务码 302004）" if code == "302004" else "登录限制"
+            reason = "明确登录限制（业务码 302004）" if code == "302004" else "明确登录限制"
             raise TianyanchaCapabilityError(reason, available=False, http_status=status) from None
+        except TianyanchaAccessUnconfirmed:
+            raise TianyanchaCapabilityError("未取得业务数据（业务码 302004），具体原因未确认",
+                                           http_status=status) from None
         except ProviderError:
             raise TianyanchaCapabilityError("响应缺少成功业务证据", http_status=status) from None
         return True

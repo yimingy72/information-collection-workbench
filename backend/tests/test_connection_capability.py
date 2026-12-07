@@ -3,7 +3,7 @@ import json
 import socket
 import traceback
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -63,7 +63,7 @@ async def local_http(status, payload, headers=None, *, get_status=None):
 
 
 @pytest.mark.asyncio
-async def test_normal_authorized_request_retains_v3_post_contract():
+async def test_normal_authorized_request_retains_original_v4_post_contract():
     payload = {"state": "ok", "data": {"companyList": [{"id": "1", "name": "授权业务样本"}]}}
     async with local_http(200, payload) as (route, seen):
         provider = AnonymousTianyancha("http://business.invalid", proxy=route)
@@ -74,9 +74,13 @@ async def test_normal_authorized_request_retains_v3_post_contract():
             await provider.close()
     assert len(seen) == 1
     method, target, headers, body = seen[0]
-    assert method == "POST" and urlsplit(target).path == SEARCH_URL
+    assert method == "POST" and urlsplit(target).path == SEARCH_URL == "/cloud-tempest/web/searchCompanyV4"
     assert headers["Version"] == "TYC-Web"
-    assert json.loads(body)["key"] == "授权业务样本"
+    assert json.loads(body) == {"key": "授权业务样本", "word": "授权业务样本", "pageNum": "1",
+                                "pageSize": "20", "referer": "search", "sortType": "0"}
+    assert headers["Origin"] == "https://www.tianyancha.com"
+    assert headers["Referer"] == "https://www.tianyancha.com/"
+    assert headers["Content-Type"] == "application/json" and "Chrome/124.0.6367.60" in headers["User-Agent"]
 
 
 @pytest.mark.asyncio
@@ -89,8 +93,9 @@ async def test_normal_authorized_request_retains_v3_post_contract():
     (200, {"state": "ok", "data": {"companyList": ["invalid"]}}, None, "缺少成功业务证据"),
     (200, [], None, "缺少成功业务证据"),
     (200, b"invalid JSON reflected-secret", None, "JSONDecodeError"),
-    (200, {"state": "error", "errorCode": 302004}, False, "登录限制"),
-    (200, {"state": "error", "errorCode": 302004, "data": {"token": "reflected-secret"}}, False, "登录限制"),
+    (200, {"state": "error", "errorCode": 302004}, None, "具体原因未确认"),
+    (200, {"state": "error", "errorCode": 302004, "data": {"token": "reflected-secret"}}, None, "具体原因未确认"),
+    (200, {"state": "mustlogin", "errorCode": 302004}, False, "明确登录限制"),
     (200, {"state": "ok", "special": "mustlogin", "data": {"companyList": []}}, False, "登录限制"),
     (200, {"state": "warn", "message": "登录后，可查看更多信息"}, False, "登录限制"),
     (403, {}, False, "访问限制"),
@@ -189,7 +194,7 @@ class ManualRepo:
         row = self.rows[proxy_id]
         assert revision == row["updated_at"]
         self.capability_results.append(success)
-        row.update(tyc_ok=success is True, tyc_checked_at=datetime.now(timezone.utc) if success is not None else None,
+        row.update(tyc_ok=success is True, tyc_checked_at=datetime.now(timezone.utc),
                    last_error=error)
 
     async def get_runtime_config(self):
@@ -230,7 +235,7 @@ async def test_manual_validation_persists_unknown_or_denial_without_proxy_failur
             await main.test_manual_proxy(repo.row["id"])
     assert caught.value.status_code == (429 if status == 429 else 502)
     assert repo.capability_results == [expected]
-    assert not repo.row["tyc_ok"] and bool(repo.row["tyc_checked_at"]) is (expected is not None)
+    assert not repo.row["tyc_ok"] and repo.row["tyc_checked_at"] is not None
     assert repo.row["enabled"] and repo.row["status"] == "ok" and repo.row["failure_count"] == 0
     assert len(repo.outcomes) == 1 and repo.outcomes[0]["success"] is True
     assert len(seen) == 1
@@ -246,7 +251,8 @@ async def test_background_validation_stops_and_does_not_restart_or_try_other_ent
     async with local_http(status, {}, {"Retry-After": "120"}) as (route, seen):
         repo = ManualRepo(route)
         repo.row.update(tyc_checked_at=None, tyc_ok=False)
-        second = {**repo.row, "id": uuid4(), "host": "unvisited.invalid"}
+        second = {**repo.row, "id": uuid4(), "host": "unvisited.invalid", "tyc_ok": True,
+                  "tyc_checked_at": datetime.now(timezone.utc)}
         repo.rows[second["id"]] = second
         # The service must stop before sourcing, probing or paid source settings.
         checker = service.ProxySourceService(repo)
@@ -254,20 +260,22 @@ async def test_background_validation_stops_and_does_not_restart_or_try_other_ent
         await checker.tick()
     assert len(seen) == 1 and repo.capability_results == [expected]
     assert str(status) in repo.row["last_error"] and not repo.row["tyc_ok"]
-    assert not second["tyc_ok"] and second["tyc_checked_at"] is None
+    assert second["tyc_ok"] and second["tyc_checked_at"] is not None
 
 
 @pytest.mark.asyncio
-async def test_login_wall_stops_background_refresh_across_ticks():
+async def test_bare_302004_stops_this_attempt_without_reclassifying_as_login():
     async with local_http(200, {"state": "error", "errorCode": 302004, "data": {"token": "secret"}}) as (route, seen):
         repo = ManualRepo(route)
         repo.row.update(tyc_checked_at=None, tyc_ok=False)
-        other = {**repo.row, "id": uuid4(), "host": "unvisited.invalid"}
+        other = {**repo.row, "id": uuid4(), "host": "unvisited.invalid", "tyc_ok": True,
+                 "tyc_checked_at": datetime.now(timezone.utc)}
         repo.rows[other["id"]] = other
         await service.ProxySourceService(repo).tick()
         await service.ProxySourceService(repo).tick()
-    assert len(seen) == 1 and repo.capability_results == [False]
-    assert "登录限制" in repo.row["last_error"] and not other["tyc_ok"]
+    assert len(seen) == 1 and repo.capability_results == [None]
+    assert "具体原因未确认" in repo.row["last_error"] and "登录" not in repo.row["last_error"]
+    assert other["tyc_ok"]
 
 
 @pytest.mark.asyncio
@@ -292,12 +300,15 @@ async def test_retired_get_405_recovers_existing_configuration_and_scan_gate():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", ["天眼查能力未知：检查未完成（ConnectError）；本次检查已停止",
-                                  "天眼查能力未知：HTTP 405，POST /cloud-tempest/web/searchCompanyV3；本次检查已停止"])
+                                  "天眼查能力未知：HTTP 405，POST /cloud-tempest/web/searchCompanyV3；本次检查已停止",
+                                  "天眼查能力未通过：登录限制（业务码 302004）；本次检查已停止"])
 async def test_inconclusive_entry_does_not_freeze_other_configured_entries(error):
     async with local_http(200, {"state": "ok", "data": {"companyList": []}}) as (route, seen):
         repo = ManualRepo(route)
-        repo.row.update(tyc_checked_at=None, tyc_ok=False, last_error=error, host="unvisited.invalid")
-        other = {**repo.row, "id": uuid4(), "host": urlsplit(route).hostname, "last_error": ""}
+        repo.row.update(tyc_checked_at=datetime.now(timezone.utc), tyc_ok=False,
+                        last_error=error, host="unvisited.invalid")
+        other = {**repo.row, "id": uuid4(), "host": urlsplit(route).hostname, "last_error": "",
+                 "tyc_checked_at": None}
         repo.rows[other["id"]] = other
         await service.ProxySourceService(repo).tick()
         # A subsequent tick must not re-probe either the unknown entry or the
@@ -306,6 +317,39 @@ async def test_inconclusive_entry_does_not_freeze_other_configured_entries(error
     assert len(seen) == 1 and repo.capability_results == [True]
     assert not repo.row["tyc_ok"] and repo.row["last_error"] == error
     assert other["tyc_ok"] and other["last_error"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["天眼查能力未知：检查未完成（ConnectError）；本次检查已停止",
+                                  "天眼查能力未通过：登录限制（业务码 302004）；本次检查已停止"])
+async def test_stale_capability_error_is_rechecked_on_the_same_entry(error):
+    async with local_http(200, {"state": "ok", "data": {"companyList": []}}) as (route, seen):
+        repo = ManualRepo(route)
+        repo.row.update(tyc_ok=False, last_error=error,
+                        tyc_checked_at=datetime.now(timezone.utc)-timedelta(seconds=1801))
+        await service.ProxySourceService(repo).tick()
+        assert repo.row["tyc_ok"] and repo.row["last_error"] == ""
+    assert len(seen) == 1 and urlsplit(seen[0][1]).path == "/cloud-tempest/web/searchCompanyV4"
+
+
+@pytest.mark.asyncio
+async def test_429_retry_after_is_persisted_and_isolated_to_this_entry(monkeypatch):
+    async with local_http(200, {"state": "ok", "data": {"companyList": []}}) as (route, seen):
+        repo = ManualRepo(route)
+        repo.row.update(tyc_ok=False, host="unvisited.invalid",
+            last_error="天眼查能力未知：上游限流（HTTP 429），retry_after=7200 秒；本次检查已停止",
+            tyc_checked_at=datetime.now(timezone.utc)-timedelta(seconds=1900))
+        other = {**repo.row, "id": uuid4(), "host": urlsplit(route).hostname,
+                 "last_error": "", "tyc_checked_at": None}
+        repo.rows[other["id"]] = other
+        await service.ProxySourceService(repo).tick()
+        assert other["tyc_ok"] and not repo.row["tyc_ok"]
+        # An explicit API recheck cannot discard an unexpired Retry-After.
+        monkeypatch.setattr(main, "repo", repo)
+        with pytest.raises(HTTPException) as caught:
+            await main.test_manual_proxy(repo.row["id"])
+        assert caught.value.status_code == 429 and int(caught.value.headers["Retry-After"]) > 5290
+    assert len(seen) == 1 and repo.outcomes == []
 
 
 @pytest.mark.asyncio
@@ -398,7 +442,7 @@ async def test_unknown_persistence_and_revision_guard_on_isolated_database(pg_re
     await pg_repo.set_manual_proxy_tyc_result(row["id"], True, row["updated_at"])
     await pg_repo.set_manual_proxy_tyc_result(row["id"], None, row["updated_at"], error="天眼查能力未知：HTTP 405")
     saved = await pg_repo.get_manual_proxy(row["id"])
-    assert not saved["tyc_ok"] and saved["tyc_checked_at"] is None and "405" in saved["last_error"]
+    assert not saved["tyc_ok"] and saved["tyc_checked_at"] is not None and "405" in saved["last_error"]
     assert saved["enabled"] and saved["failure_count"] == 0 and saved["status"] == row["status"]
     updated = await pg_repo.update_manual_proxy(row["id"], scheme="http", host="changed.invalid", port=8080,
                                                username="", password="", enabled=True)

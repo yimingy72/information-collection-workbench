@@ -14,11 +14,12 @@ import httpx
 
 
 from app.providers.pagination import ProviderError, ProviderRateLimited, all_pages, bounded_request, reported_total
+from app.icp_budget import retry_after_seconds
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
 
-SEARCH_URL = "/cloud-tempest/web/searchCompanyV3"
+SEARCH_URL = "/cloud-tempest/web/searchCompanyV4"
 INVEST_URL = "/cloud-company-background/company/investListV2"
 PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
 
@@ -28,8 +29,8 @@ PARTNER_URL = "/cloud-company-background/companyV2/dim/holderForWeb"
 # become 2x the budget. The process-local fallback keeps the exact sliding
 # window because it is cheap there.
 INVEST_WINDOW_SECONDS = 60.0
-# Measured self-healing bound after an investment 302004 (34 s still blocked,
-# 51 s clean). Never probe the same exit inside this window.
+# Retained legacy quota recovery window. A bare 302004 no longer proves that
+# this window applies, and does not create a quota strike.
 INVEST_QUOTA_RECOVERY_SECONDS = 51.0
 # An exit that keeps answering 302004 after a recovery window is not merely
 # bursting: double its cooldown on every consecutive strike, up to this cap.
@@ -88,13 +89,22 @@ class TianyanchaRequestError(ProviderError):
     retryable = False
 
 
-class TianyanchaInvestQuotaLimited(ProviderError):
-    """One exit exhausted its investment quota (errorCode=302004).
+class TianyanchaAccessUnconfirmed(ProviderError):
+    """No business data; the error code alone does not identify the cause."""
 
-    The quota belongs to the egress, not the account: another exit can answer
-    the same request. This error is internal to the investment request loop,
-    which either succeeds through another exit or raises
-    ``TianyanchaInvestQuotaExhausted``.
+    retryable = False
+    error_code = "302004"
+
+
+class TianyanchaAccessDenied(ProviderError):
+    retryable = False
+
+
+class TianyanchaInvestQuotaLimited(ProviderError):
+    """Legacy explicit quota signal handled by the investment request loop.
+
+    A bare upstream 302004 is not promoted to this signal: it terminates as
+    TianyanchaAccessUnconfirmed without retrying another exit.
     """
 
     retryable = False
@@ -393,19 +403,16 @@ def _validate_envelope(data: dict[str, Any], *, investment: bool = False) -> Non
     raw_code = data.get("errorCode")
     error_code = "" if raw_code in (None, "", 0, "0", False) else str(raw_code)
     message = _provider_message(data, "provider error")
+    if _login_required(data):
+        detail = f"errorCode={error_code}" if error_code else f"state={data.get('state')}"
+        raise TianyanchaLoginRequired(
+            f"天眼查明确要求登录（{detail}）：{message}", error_code=error_code)
     if error_code:
-        if investment and error_code == "302004":
-            # The per-exit investment quota, not a login wall. The request loop
-            # cools this exit and asks another one before giving up.
-            raise TianyanchaInvestQuotaLimited(
-                f"天眼查投资配额用尽（errorCode={error_code}）：{message}",
-                error_code=error_code,
-            )
-        if error_code == "302004" or _login_required(data):
-            raise TianyanchaLoginRequired(
-                f"天眼查需要登录（errorCode={error_code}）：{message}",
-                error_code=error_code,
-            )
+        if error_code == "302004":
+            # Neither the endpoint nor this code proves a quota or login wall.
+            # Keep it terminal: no retries, pagination or alternative exit.
+            raise TianyanchaAccessUnconfirmed(
+                f"天眼查未取得业务数据（业务码 302004），具体原因未确认：{message}")
         raise ProviderError(f"天眼查业务错误（errorCode={error_code}）：{message}")
     state = data.get("state")
     if state is not None and state not in ("", "ok"):
@@ -424,9 +431,6 @@ def search_payload(keyword: str, *, page_size: int = 20) -> dict[str, str]:
 def parse_search_response(data: dict[str, Any]) -> list[Company]:
     """The same business envelope/schema is required for searches and probes."""
     _validate_envelope(data)
-    # A login marker is a wall even if an upstream mistakenly labels it ok.
-    if _login_required(data):
-        raise TianyanchaLoginRequired("天眼查需要登录")
     payload = data.get("data")
     if not isinstance(payload, dict):
         raise ProviderError(
@@ -722,11 +726,8 @@ class AnonymousTianyancha:
     ) -> dict[str, Any]:
         """Send one investment page, rotating exits when one quota runs out.
 
-        302004 is an egress quota, not an account login wall. Each strike cools
-        its exit and the next attempt uses a different uncooled exit, up to
-        ``tianyancha_invest_quota_retries`` retries. When every exit is cooling
-        the error tells the caller how long to wait instead of claiming that a
-        login is required.
+        Preserve the existing budget and explicit quota handling. A bare
+        302004 is terminal and does not enter the quota/exit retry branch.
         """
         configured = max(1, min(10, int(settings.tianyancha_invest_quota_retries)))
         available = self._usable_invest_routes()
@@ -787,7 +788,9 @@ class AnonymousTianyancha:
                         f"天眼查 WAF 拦截（HTTP 418）：{_response_detail(response)}",
                         route=route,
                     )
-                if response.status_code in {403, 433, 500, 501, 502, 503, 504, 521}:
+                if response.status_code in {401, 403}:
+                    raise TianyanchaAccessDenied(f"天眼查访问被拒绝（HTTP {response.status_code}），本次请求已停止")
+                if response.status_code in {433, 500, 501, 502, 503, 504, 521}:
                     raise ProviderError(f"Tianyancha request rejected (HTTP {response.status_code})")
                 response.raise_for_status()
                 try:
@@ -813,7 +816,8 @@ class AnonymousTianyancha:
                     # _request_investment chooses the next exit.
                     record_investment_quota_strike(route)
                 raise
-            except (TianyanchaLoginRequired, TianyanchaInvestQuotaExhausted, TianyanchaRequestError):
+            except (TianyanchaLoginRequired, TianyanchaInvestQuotaExhausted, TianyanchaRequestError,
+                    TianyanchaAccessUnconfirmed, TianyanchaAccessDenied):
                 # state=mustlogin is a real login wall; retrying or rotating
                 # cannot help.
                 raise
@@ -852,7 +856,10 @@ class AnonymousTianyancha:
                     self._retired_clients.remove(client)
                     await client.aclose()
         if response.status_code == 429:
-            raise ProviderRateLimited("天眼查请求频率受限 (HTTP 429)", response.headers.get("retry-after", "60"))
+            retry_after = response.headers.get("retry-after", "60")
+            limited = ProviderRateLimited("天眼查请求频率受限 (HTTP 429)", retry_after)
+            limited.delay = max(limited.delay, retry_after_seconds(retry_after))
+            raise limited
         return response
 
     async def search(self, keyword: str) -> tuple[Company, list[Company]]:
