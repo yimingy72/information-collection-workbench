@@ -28,6 +28,37 @@ curl http://127.0.0.1:8000/api/health
 
 YMICP 会应用 `ymicp_jsl.py`、`ymicp_patched.py`、`query_routes_patched.py`、`batch_routes_patched.py`；依赖统一在 `requirements-ymicp.txt`（上游 requirements + quickjs / aiohttp-socks / asyncpg），裸进程和镜像构建共用。安装脚本和镜像构建都会把 `config.yml` 的 `retry_times` 从 10 调到 3。API、worker 和 YMICP 必须使用同一 `DATABASE_URL`，控制令牌 `ICP_PROXY_CONTROL_TOKEN` 也须一致。裸进程更新用安装脚本；容器回滚才需要重建 YMICP 镜像。
 
+## 授权节点清单：按钮、命令与本地验收
+
+代理池主页面的“刷新列表”只读，“新增授权清单内节点”和“复查授权清单内已有节点”要求逐项提交 `owned / permission` 与权属 / 明确授权记录 `reference`，格式见 README。命令和按钮调用同一 `/api/v1/proxy-pool/sync`，不搜索互联网节点或调用 Hunter：
+
+```bash
+python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json --mode add --api-base http://127.0.0.1:8000
+# 仅复查清单中已存在的持久池节点（遵守到期间隔、冷却与租约）
+python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json --mode recheck --api-base http://127.0.0.1:8000
+```
+
+空清单不操作任何节点；复查的缺失项不新增，清单外不删除，不依据历史导入 / 来源标签视为获授权。完整成功退出 0，部分完成或失败退出 1。`skipped` 表示未到期、冷却、已有租约等未发检测项；`missing` 表示复查清单中的缺失节点。503 / 超时时可能已有部分结果，先刷新列表再重试同一清单；不要清预算或冷却来重试。近期结果在既有 `proxy_source_runs` 中，`phase` 为 `inventory_add / inventory_recheck`，不保存原清单、凭证或授权记录原文。
+
+来源设置中的开关仍控制既有后台调度，Hunter 已启用且配置 Key 后会按原计划消耗额度；页面不再提供全渠道采集或立即拉取按钮。打开来源 / 规则 / 调度设置和刷新状态不查询余额。本次无需新迁移或环境变量；交付只在本机 fixtures 验证，没有部署生产。
+
+本地 fixtures 和真实 UI / CLI 一致性验证（Python 3.12+、Node 22；不启动生产 compose）：
+
+```bash
+PYTHONPATH=backend python3 -m pytest backend/tests/test_proxy_inventory.py -q
+cd frontend
+npm ci
+npm run build
+npm test
+cd ..
+# 测试环境安装 playwright Python 包即可，使用本机 Chromium，不需下载浏览器。
+python3 scripts/serve_proxy_inventory_fixture.py
+# 另一个终端：
+python3 scripts/check_proxy_inventory_render.py --chromium /opt/google/chrome/chrome --output /tmp/proxy-inventory-render
+```
+
+fixture 仅监听 `127.0.0.1:18871`，使用内存库和确定性模拟检测，无数据库连接、来源搜索或外网探测。渲染脚本验证默认节点 / 近期结果、设置、深链接、移动视口、刷新只读、重复操作、空清单、失败反馈和真实按钮 / 命令返回一致，并拦截任何非本地请求。生产后端变更仍按上面的 `Dockerfile.local` 步骤重建 api / worker；本地验收不执行该部署步骤。
+
 ## 裸进程部署 ymicp
 
 YMICP 是 `/query/web`、`/internal/warmup` 的无状态 HTTP 适配器。代理不写在 YMICP 配置里：API / worker 每次请求通过 `X-Workbench-Proxy-Url` 传入代理，用 `X-Workbench-Proxy-Token` 校验共享令牌。改成裸进程不改变这条链路，也不会绕过 PostgreSQL 共享预算。
@@ -285,7 +316,7 @@ FROM hunter_proxy_queries ORDER BY created_at;
 SELECT * FROM proxy_pool_settings WHERE id=1;
 ```
 
-- 手动“立即拉取”占用该语法租约，失败原因写回语法行的 `last_error`；自动来源任务每分钟检查到期来源，Hunter 默认每天刷新。不要同时运行旧版独立补池进程。
+- 既有 API 触发单语法拉取时占用该语法租约，失败原因写回语法行的 `last_error`；当前页面已移除“立即拉取”按钮。自动来源任务每分钟检查到期来源，Hunter 默认每天刷新。不要同时运行旧版独立补池进程。
 - `40204` 表示本次搜索权益积分不足；每日免费 500 不是 API 免费调用保证，也没有自动免费回退。2026-12-07 经指定国内出口做两次受控对照：049 SOCKS5 常用口与 043 电信，page_size=10 / is_web=3 / 无时间范围，均 code=200、各返回 10 条，consume_quota 均为“消耗权益积分：10”，权益余量依次 2990 / 2980；由此确认错误根因是账号 API 计费桶而非 049 的 OR 语法，未继续搜索诊断。
 - 免费与权益余额可校准本地错误零值；在途预留和当日累计账本均保留。`HUNTER_DAILY_MAX_POINTS` 默认 500，可降低为 100 控制已充值账号花费；默认每语法仍 1 页 × 10 条。未知余额 / 预算不足停止，40204 不再写入假免费余额 0。
 - 单条语法第一页 `total` 超过 5000 会被拒绝并写“语法过宽，疑似未过滤代理特征”，不会入库。HTTP 代理必须用 `protocol.banner="HTTP/1.1 200 Connection established"` 过滤；`protocol=="http"` 单独使用会匹配普通网站。

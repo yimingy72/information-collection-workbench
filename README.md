@@ -12,7 +12,8 @@
 | 主体查询状态 | 完整分页列出未查到的主体，区分待查询、待补查、明确无备案和历史状态待核验；逐条、跨页勾选或一键补查 |
 | 子域名查询 | 手动输入主域名或从 ICP 结果选择，被动来源、DNS 字典、智能变体、泛解析识别和可选 HTTP 探测 |
 | 历史查询 | 服务端分页与筛选，当前页打开详情，停止任务保留已有结果，支持 Excel 导出 |
-| 基础配置 | 自建代理的单条添加、TXT / JSON 批量导入、勾选批量删除、启停与检测；Hunter 语法驱动的代理自动拉取、检测与清理；可选 FOFA / Hunter 配置 |
+| 代理池 | 节点与近期更新结果；逐节点授权清单新增 / 复查；来源、Hunter 规则与调度收进设置；保留手动入口管理 |
+| 基础配置 | 可选 FOFA / Hunter 配置与系统设置 |
 
 前端采用 React 19、TypeScript、Ant Design 6 和 Vite；后端采用 FastAPI、asyncio worker、PostgreSQL 16 和 YMICP。生产环境由 API 提供前端静态文件。YMICP 默认作为宿主机 systemd 进程运行，也可用 Compose 的 `container-icp` profile 回到容器方案。
 
@@ -89,7 +90,32 @@ http://[2001:db8::1]:8080
 
 普通业务 HTTP 复用每入口连接池；连接失败的入口短暂冷却 15 秒，只在已配置池内恢复。天眼查按出口各持一个客户端，投资预算票与 302004 / 419 / 418 冷却都以真实出包出口为键，已冷却出口会被后续请求跳过；不会出现“记在 A 出口、从 B 出口发包”的情况。投资接口的 302004 是单出口配额而不是登录墙：命中后冷却该出口并换未冷却出口重试，连续命中会加倍冷却；只有所有出口都在冷却时才报“所有出口投资配额均已用尽”。增加本地槽位或 worker 数量不会增加同一入口的 ICP 数据库额度。API、worker 和 YMICP 必须使用同一数据库及相同的内部控制令牌。
 
-### Hunter 驱动的自动代理池
+### 授权清单更新：按钮与命令共用入口
+
+`#proxies` 默认显示节点和最近 10 次更新结果；`#proxy-settings` 继续可用。“来源与调度设置”收纳免费渠道 / Hunter 的启用、配置状态、最近结果、计费提示、既有规则与调度。打开设置只读取本地状态，不查询 Hunter 余额。启用开关仍影响既有后台调度，配置 Key 且启用 Hunter 后可能按原计划消耗额度。
+
+- **刷新列表**只读取已保存节点，不检测、不拉取来源。
+- **新增授权清单内节点**只检测并新增本次清单中缺失的持久池节点；已有节点不重复检测，来源标签合并保留。
+- **复查授权清单内已有节点**只复查清单与持久池的交集；不新增缺失节点，不把手动入口表或已导入节点自动视为获授权。
+
+两种写操作统一调用 `POST /api/v1/proxy-pool/sync`，每次必须提供逐节点 `authorization.basis`（`owned` 或 `permission`）和权属 / 明确授权记录 `reference`。来源标签不是授权证据，不能以 `manual` / `hunter` 等标签绕过校验。输入是本地 JSON，不接受在线清单地址、搜索语法、网段或发现来源；最多 1 MB / 1000 项。下面仅为格式示例，实际须替换为操作者拥有或明确获授权的节点及记录，保存为私密文件：
+
+```json
+{"nodes":[{"proxy_url":"http://proxy.example:8080","sources":["team-inventory"],"authorization":{"basis":"owned","reference":"CMDB record / change ticket"}}]}
+```
+
+在仓库根目录执行，和页面按钮覆盖同一范围：
+
+```bash
+python3 scripts/sync_proxy_inventory.py --manifest /secure/proxy-inventory.json --mode add --api-base http://127.0.0.1:8000
+# 仅复查清单中已有持久池节点：将 --mode add 改为 --mode recheck
+```
+
+空 `nodes: []` 是无节点操作，绝不解释为全池；不删除清单外节点，不覆盖既有凭证，不清冷却、租约或预算。重复地址与 SOCKS5 别名去重，复查继续遵守既有到期间隔、墓碑冷却与探测租约。返回新增 / 已有 / 重复 / 检测 / 失败 / 跳过 / 缺失计数；CLI 完整成功退出 0，部分完成、输入错误或服务失败退出 1。同步为有界请求，连接超时或服务失败时先刷新列表再重试同一清单，已保存结果保留。
+
+此入口不抓取互联网公开节点，不调用 Hunter、不新增或扩大搜索 / 公网探测范围；仅复用原检测方法处理显式清单。页面不再提供全渠道采集或 Hunter 立即拉取按钮。既有来源 API / 后台调度保留兼容，但不作为清单更新的一部分，不由该按钮或命令串联触发。无新增生产环境变量或数据库迁移。
+
+### Hunter 既有自动代理池
 
 “基础配置 → 代理池配置”维护手动国内引导入口与自动测活持久池。迁移 051 清理旧 dead 展示行和失效渠道，保留冷却墓碑、历史证据及全部业务预算；只有通过两级测活的公开 / Hunter 候选才写入 `proxy_pool_nodes`，自动 `approved=true`。未通过者只记 `proxy_dead_tombstones`。批量导入可选“仅保留测通节点”，列表优先显示低延迟健康入口，并支持一键清理失败节点。
 
@@ -125,10 +151,11 @@ Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用
 
 | 方法与路由 | 用途 |
 | --- | --- |
+| `POST /api/v1/proxy-pool/sync` | `{mode: "add" / "recheck", nodes: [...]}`；仅本次显式授权清单内同步，200 完成 / 部分完成，422 无效输入，503 服务失败；不运行来源采集 |
 | `GET /api/v1/proxy-sources` | 来源配置状态、最近产出与下次刷新 |
 | `PATCH /api/v1/proxy-sources/{id}` | `enabled` / `refresh_seconds`（300–604800） |
 | `POST /api/v1/proxy-sources/{id}/refresh`、`POST /api/v1/proxy-sources/refresh-all` | 202 返回持久任务；worker 领取执行 |
-| `GET /api/v1/proxy-source-runs?limit=20`、`GET /api/v1/proxy-source-runs/{id}` | 阶段计数与各来源状态 |
+| `GET /api/v1/proxy-source-runs?limit=20`、`GET /api/v1/proxy-source-runs/{id}` | 阶段计数与各来源状态；也含 `phase=inventory_add / inventory_recheck` 的清单操作脱敏摘要 |
 | `GET /api/v1/proxy-pool` | 保留 limit / offset / status / source，增加 protocol / region / capability / keyword 与同口径 filtered_counts；来源为多对多 `sources[]` |
 | `PATCH /api/v1/proxy-pool/{id}` | 手动变更准入；测通节点默认已自动 approved，不会凭此授予 ICP / 天眼查能力 |
 

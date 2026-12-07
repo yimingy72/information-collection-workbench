@@ -602,6 +602,7 @@ export type ProxySource = {
   next_due_at?: string | null;
   last_error: string;
   stats?: {
+    status?: string;
     raw: number;
     unique: number;
     added: number;
@@ -635,4 +636,28 @@ export type ProxySourceRun = {
   started_at?: string;
   finished_at?: string | null;
   message?: string;
+  source_ids?: string[];
+  summary?: Omit<Partial<ProxyInventoryResult>, "errors"> & {
+    errors?: string[] | number;
+  };
+};
+
+export type ProxyInventoryMode = "add" | "recheck";
+
+export type ProxyInventoryResult = {
+  run_id: string;
+  status: string;
+  mode: ProxyInventoryMode;
+  requested: number;
+  unique: number;
+  duplicate: number;
+  existing: number;
+  added: number;
+  checked: number;
+  ok: number;
+  failed: number;
+  skipped: number;
+  missing: number;
+  errors: string[];
+  message: string;
 };

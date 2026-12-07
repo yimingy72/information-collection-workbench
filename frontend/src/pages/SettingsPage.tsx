@@ -91,8 +91,8 @@ export default function SettingsPage({
           <button onClick={() => onNavigate("proxies")}>
             <DatabaseOutlined />
             <span>
-              <strong>代理池与采集</strong>
-              <small>入口、公开渠道、Hunter 与调度</small>
+              <strong>代理池</strong>
+              <small>节点、授权清单、来源与调度设置</small>
             </span>
             <ArrowRightOutlined />
           </button>

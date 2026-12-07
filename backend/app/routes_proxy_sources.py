@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 
+from app.proxy_inventory import MAX_INVENTORY_BYTES, InvalidInventory, sync_inventory
 from app.proxy_sources.service import ProxySourceService, run_view
 from app.repository import ProxySourceBusy
 
@@ -43,6 +44,29 @@ def failure(status: int, code: str, message: str, field: str | None = None):
 async def list_sources():
     items = await ProxySourceService(current_repo()).sources()
     return {"items": items, "total": len(items)}
+
+
+@router.post("/proxy-pool/sync")
+async def sync_authorized_inventory(request: Request):
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > MAX_INVENTORY_BYTES:
+            return failure(413, "INVENTORY_TOO_LARGE", "授权清单不得超过 1 MB")
+    try:
+        import json
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return failure(422, "INVALID_INVENTORY", "授权清单须为有效 JSON")
+    try:
+        result = await sync_inventory(current_repo(), data)
+    except InvalidInventory as exc:
+        return failure(422, "INVALID_INVENTORY", str(exc))
+    except Exception:
+        return failure(503, "INVENTORY_UNAVAILABLE", "更新服务或记录保存不可用；请刷新列表后重试同一清单")
+    if result["status"] == "failed":
+        return JSONResponse(status_code=503, content={**result, "detail": result["errors"][0]})
+    return result
 
 
 @router.patch("/proxy-sources/{source_id}")

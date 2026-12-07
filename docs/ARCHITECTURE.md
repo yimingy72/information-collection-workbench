@@ -38,6 +38,18 @@
 
 子域名各来源按所选区域使用检测成功的手动代理，HTTP 探测使用同一手动池；客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
 
+## 显式授权清单同步与页面
+
+`ProxySettingsPage` 默认组合节点和近期运行结果，不再以四个等权页签分流。`ProxyChannels` 只管理既有免费渠道 / Hunter 状态和启用；`HunterRules`、`ProxyPolicy` 收入设置抽屉。`#proxies` / `#proxy-settings` 保留，并支持 `?section=channels|hunter|policy`。来源状态刷新不发送上游查询。
+
+页面 `syncProxyInventory` 与 `scripts/sync_proxy_inventory.py` 均向 `POST /api/v1/proxy-pool/sync` 提交相同 `mode + nodes`。`app.proxy_inventory` 在任何库写入或探测前校验整个清单：逐项代理 URL、来源标签、`authorization={basis: owned|permission, reference: ...}` 必填，最多 1000 项 / 1 MB；不从标签、现有节点或默认来源推断权限。SOCKS5 别名与规范化地址去重并合并标签。
+
+`Repository.proxy_inventory_nodes` 只按清单规范化 endpoint 精确查询 `proxy_pool_nodes`。`add` 仅把缺失项交给已有 `ProxySourceService.ingest_candidates`，`recheck` 仅把交集交给原有带租约的 `probe_nodes(force=False)`；两者都不调用 `enqueue`、`fetch`、Hunter 搜索或任意发现端点。检测目标、并发、能力验证、ICP 共享预算与墓碑冷却沿用原实现。`link_proxy_inventory_sources` 只追加已存在清单节点的来源关系，不覆盖凭证或授予授权；不删除清单外节点，空清单从不扩大范围。
+
+脱敏计数和错误复用 `proxy_source_runs`：终态行 `source_ids=['authorized_inventory']`、`phase=inventory_add|inventory_recheck`，`stats` 保存 requested / unique / duplicate / existing / added / checked / ok / failed / skipped / missing / errors。不保存原始清单、URL、密码或授权 reference；不写 queued / running，因此 worker 不会把它当来源采集执行。`GET /proxy-source-runs` 同时显示旧来源记录和清单更新。无新表或迁移。
+
+同步请求可能部分落库，失败响应提示先刷新列表并重试同一清单；不回滚已有健康或预算。命令使用内部工作台 API（默认 loopback），禁用环境代理与 HTTP 重定向，避免向重定向目标转交清单凭证。服务只适用于既有本机 / 受控私网部署边界，不添加账号或授权凭证验证系统。
+
 ## Hunter 自动代理池
 
 `hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 统一通过 `repository.get_hunter_api_key()` 解密 `subdomain_source_settings`，旧表秘密列事务迁移后清空，不保留可独立更新的副本。

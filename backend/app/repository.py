@@ -1860,6 +1860,26 @@ class Repository(ScanTelemetryRepository):
             node_ids,
         )
 
+    async def proxy_inventory_nodes(self, endpoints: list[str]) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            "SELECT * FROM proxy_pool_nodes WHERE endpoint_key=ANY($1::text[]) ORDER BY created_at,id", endpoints)
+
+    async def link_proxy_inventory_sources(self, nodes: list[dict]) -> None:
+        await self.pool.execute(
+            """INSERT INTO proxy_node_sources(node_id,source_id)
+               SELECT DISTINCT n.id,tag FROM jsonb_to_recordset($1::jsonb) p(endpoint_key text,sources jsonb)
+               JOIN proxy_pool_nodes n USING(endpoint_key)
+               CROSS JOIN LATERAL jsonb_array_elements_text(p.sources) tag
+               ON CONFLICT(node_id,source_id,query_id) DO UPDATE SET last_seen=now()""", json.dumps(nodes))
+
+    async def record_proxy_inventory_run(self, summary: dict) -> asyncpg.Record:
+        # Reuse terminal source-run history. Never enqueue a source-discovery
+        # run or store credential-bearing inventory / authorization references.
+        return await self.pool.fetchrow(
+            """INSERT INTO proxy_source_runs(source_ids,status,phase,stats,finished_at)
+               VALUES(ARRAY['authorized_inventory'],$1,$2,$3::jsonb,now()) RETURNING id""",
+            summary["status"], "inventory_" + summary["mode"], json.dumps(summary))
+
     async def due_proxy_pool_nodes(self, interval_seconds: int, limit: int = 500) -> list[asyncpg.Record]:
         return await self.pool.fetch(
             """SELECT * FROM proxy_pool_nodes
