@@ -91,16 +91,17 @@ http://[2001:db8::1]:8080
 
 ### Hunter 驱动的自动代理池
 
-“基础配置 → 代理池配置”同时维护两类入口：原有的手动代理（`manual_proxy_nodes`，用于首次引导和固定出口）与持久化的 Hunter 代理池（`proxy_pool_nodes`）。Hunter 代理池中的 `active` 节点会合并进 `require_proxy_urls()`，供企业数据源、ICP、子域名和 FOFA / Hunter 业务请求使用。
+“基础配置 → 代理池配置”保留手动国内引导入口与持久化代理池。迁移 `049` 增加精选来源采集与通用两级测活；新发现的节点须显式批准通用准入，不自动用于 ICP / 天眼查。既有入口保留原有路由。
 
 - Hunter API Key 与子域名数据源共用 `subdomain_api_settings.hunter_key`；响应只返回 `****` 加后四位，不返回明文。
 - 请求固定走国内出口代理；没有可用代理时拒绝拉取，不静默直连。
 - `hunter_proxy_queries` 保存多条语法，支持增删改、启停和单条立即拉取；拉取结果按 `ip:port` 去重后写入 `proxy_pool_nodes`。
 - Hunter 请求不带 `start_time` / `end_time`，优先使用每日免费积分；`40204` 会显示“Hunter 权益积分不足，已回退免费额度”的可读提示。
-- 新节点先以 `probing` 入池，逐条复用 `probe_icp_proxy()` 访问备案官网；成功转 `active` 并记录毫秒延迟，首次失败直接 `dead`。
-- 默认每天拉取一次（最小 1 小时）、每 6 小时复检 active（最小 5 分钟）、连续失败 3 次转 `dead`、dead 超过 7 天自动删除。并发探测默认 20，配置上限 20；429 遵守 `IcpSharedRateLimited` 的全局共享冷却。
+- 新发现节点经过 250 并发协议预筛（硬上限 500，2 秒、单 IP 最多 2 并发），通过者再经 30 并发严格证书 / 主机名校验与双目标 HTTPS 内容验真，仅授予 `global_ok`。CN 地域来自可信 HTTPS 回显，不代表 ICP 能力。
+- 通用健康节点每 30 分钟复检；失败墓碑跨源保留，按 15 分钟 / 1 小时 / 6 小时 / 24 小时递增冷却，30 天后回收摘要。重复采集只更新 `last_seen` 与来源关联，保留健康、错误、冷却、预算历史。
+- 旧的已准入 ICP 节点继续使用备案官网与 `SharedIcpLimiter`，默认 20 并发、6 小时复检、连续失败阈值 3、dead 清理 7 天；通用测活不会调用备案官网或触发其共享冷却。
 
-内置默认语法由迁移 `043_hunter_proxy_pool.sql` 写入；`044_remove_broad_hunter_http_syntaxes.sql` 会清理早期草稿中的过宽 HTTP 语法并补写 CONNECT 语法。语法在 `2026-12-02` 以 `is_web=3`、`page=1`、`page_size=10`、国内出口代理各实测一次（`total` 为当时的 Hunter 返回值）：
+迁移 `049_proxy_sources_and_two_stage_probe.sql` 停用下面的重叠默认语法，改用 SOCKS5 / HTTP CONNECT 常用口与三运营商长尾互斥分片，覆盖 HTTP/1.0 与 HTTP/1.1 CONNECT 变体；自定义语法保留。新语法尚未使用真实 Key 实测，不承诺命中量。下表仅为旧语法在 `2026-12-02` 的历史 total：
 
 | 语法 | 用途 | 验证 total |
 | --- | --- | ---: |
@@ -114,7 +115,22 @@ http://[2001:db8::1]:8080
 
 HTTP 语法必须用 `HTTP/1.1 200 Connection established`（CONNECT 隧道响应）识别开放代理；只用 `protocol=="http"` 会匹配数千万台普通网站，不是代理。单条语法 `total` 超过 5000 会直接拒绝拉取并报“语法过宽，疑似未过滤代理特征”，防止把库打爆。
 
-语法可在前端编辑后立即重新拉取。批量拉取按 8 秒间隔发送，避免 Hunter 429；429 不消耗免费积分。
+Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用至少 8 秒间隔。先确认免费余额再原子预留每页额度；余额未知 / 额度不足时停止，不使用权益积分兜底，不发时间范围参数。重启、余额刷新不会重置当日 ledger；未读完时保留已付费返回的候选并记录受限状态。最后一页不额外 sleep。
+
+### 精选来源管理 API
+
+默认来源：maximilianfeix、ProxyScrape v4 HTTP / SOCKS4 / SOCKS5（v3 仅故障回退）、monosans HTTP / SOCKS4 / SOCKS5、zloi HTTP / SOCKS4 / SOCKS5、vakhov SOCKS5、iplocate mixed、Roosterkid SOCKS4，以及须配置 Key / 国内引导的 Hunter。TheSpeedX、proxifly、GeoNode 默认关闭，低频备用。固定目录禁止任意 URL；抓取走已检测代理，10 秒、4 MiB 硬限制，支持 ETag / Last-Modified / 内容摘要，403 / 429 不换入口绕过。ProxyScrape 单次 2000 条和 GeoNode 最新 500 条均显式报告覆盖上限。
+
+| 方法与路由 | 用途 |
+| --- | --- |
+| `GET /api/v1/proxy-sources` | 来源配置状态、最近产出与下次刷新 |
+| `PATCH /api/v1/proxy-sources/{id}` | `enabled` / `refresh_seconds`（300–604800） |
+| `POST /api/v1/proxy-sources/{id}/refresh`、`POST /api/v1/proxy-sources/refresh-all` | 202 返回持久任务；worker 领取执行 |
+| `GET /api/v1/proxy-source-runs?limit=20`、`GET /api/v1/proxy-source-runs/{id}` | 阶段计数与各来源状态 |
+| `GET /api/v1/proxy-pool` | 保留 limit / offset / status / source，增加 protocol / region / capability / keyword 与同口径 filtered_counts；来源为多对多 `sources[]` |
+| `PATCH /api/v1/proxy-pool/{id}` | `{ "approved": true }` 显式批准已通过通用检测的节点；不会授予 ICP / 天眼查能力 |
+
+`httpx-socks>=0.10.0,<1` 提供 SOCKS4 通用传输；`require_proxy_urls(config, capability="global_ok")` 供通用消费者选路。默认业务路径排除 SOCKS4 与未获 ICP 能力的公开节点。无新增生产环境变量；隔离数据库测试可用 `PROXY_SOURCES_TEST_DATABASE_URL`（仅测试）。
 
 ## 主体列表与备案补查
 
@@ -272,6 +288,6 @@ npm run build
 - [其他数据源测试结果](docs/其他数据源测试结果.md)：已移除数据源的实测封控机制与结论。
 - [设计规范](DESIGN.md)：界面与交互约定。
 
-仅在明确授权范围执行非破坏性核验，不默认开启端口扫描、AXFR 或接管检查，不通过代理轮换硬绕过 429。平台不提供公共免费代理池、云函数路由、账号体系或租户隔离。API 不回传代理密码、Cookie 或情报 Key；`.env`、备份和真实代理配置均不应提交到 Git。
+仅在明确授权范围执行非破坏性核验，不默认开启端口扫描、AXFR 或接管检查，不通过代理轮换硬绕过 429。精选来源仅增强现有代理池，不恢复旧“查询代理”模块，不提供云函数路由、账号体系或租户隔离。API 不回传代理密码、Cookie 或情报 Key；`.env`、备份和真实代理配置均不应提交到 Git。
 
 YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)；[seamoon/](seamoon/) 与旧云函数模块保留为历史实现，不参与当前部署。子域名工作流参考 OneForAll，未复制其 GPL-3.0 源码。

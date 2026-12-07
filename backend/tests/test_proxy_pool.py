@@ -31,7 +31,7 @@ def test_proxy_protocols_and_credentials_roundtrip(value, scheme):
 
 
 @pytest.mark.parametrize('value', [
-    '', 'ftp://host.test:21', 'socks4://host.test:1080', 'http://host.test',
+    '', 'ftp://host.test:21', 'socks3://host.test:1080', 'http://host.test',
     'http://host.test:0', 'http://host.test:65536', 'http://host.test:bad',
     'http://host.test:8080/path', 'http://host.test:8080?x=1', 'http://[bad:8080',
 ])

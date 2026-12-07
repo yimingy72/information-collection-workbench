@@ -42,13 +42,17 @@
 
 `hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 复用 `subdomain_api_settings.hunter_key`，不新增明文副本。
 
-迁移 044 删除 043 早期草稿中的三条过宽 HTTP 语法，并在已升级库中补写 CONNECT 过滤语法。`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 `enabled` 且 `status <> 'dead'` 的手动节点（按健康排序），再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。自动池节点同样只在连续失败达到其 `failure_threshold` 后才标 `dead`，单次探测失败不隔离。
+迁移 049 扩展 `proxy_pool_nodes` 的 `endpoint_key`、`last_seen`、`approved`、`region`、`capabilities`、两级检测结果、复检时间和探测租约。SOCKS5h 与 SOCKS5 的候选归一到相同端点，已有认证节点保留。`upsert_source_proxy_nodes` 的冲突更新仅触碰 `last_seen`，以 `RETURNING (xmax=0)` 区分真新增，另写 `proxy_node_sources` 多对多来源 / 查询关联，不清健康、错误、dead 冷却或业务预算。
 
-拉取流程：worker 的 `proxy_pool_loop` 按 `last_fetch_at + fetch_interval_seconds` 触发；API 的“立即拉取”通过 `running_at` 抢占同一语法。查询串先做 URL-safe base64，再 URL 编码，固定 `is_web=3`，不发送时间范围。返回的 `data.arr` 解析 `ip` / `port` / `protocol` / `base_protocol`，组装 `socks5://` 或 `http://`，按 URL 去重后以 `probing` upsert。第一页 `total` 超过 `HUNTER_MAX_TOTAL=5000` 时按“语法过宽，疑似未过滤代理特征”拒绝，不写任何节点；HTTP 内置语法使用 `protocol.banner="HTTP/1.1 200 Connection established"` 识别 CONNECT 开放代理。
+`proxy_sources` 固定目录保存 17 个来源（14 个默认启用）、刷新策略、HTTP 缓存和最近统计。API 仅排队，worker 的 `proxy_pool_step` 执行 `ProxySourceService.tick`，按到期来源创建 `proxy_source_runs`；源行锁避免重复点击重复采集，运行用 `SKIP LOCKED`、120 秒租约、25 秒心跳与 token fencing 支持进程恢复。`proxy_source_run_endpoints` 保存跨来源的端点并集和准确新增 / 重复 / 冷却计数，任务快照每 0.5 秒节流写入，运行历史保留 30 天。单源失败保留其他源成功结果，ProxyScrape / GeoNode 上限在 `coverage_complete` / `coverage_note` 明示。
 
-探测流程：复用 `probe_icp_proxy()` 对备案官网发一次 GET，外层使用 `SharedIcpLimiter.run('proxy:<node UUID>')` 和 `icp_http_request`，因此遵守每入口 5 次 / 8 秒、0.4 秒完成间隔与全局 429 冷却。成功写 `active`、延迟并清零连续失败；无论 `probing` 还是 `active`，都要连续失败达到 `failure_threshold` 才转 `dead` 并写 `disabled_at`，单次失败只累加失败计数；冷却中的节点只记错误、不累加失败，也不改启用状态。
+来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要避免未变清单重复解析。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
 
-自动复检按每个节点的 `last_probe_at` 选择到期 active 与未完成 probing，默认并发 20；`cleanup_days` 按 `disabled_at` 删除过期 dead。worker 每分钟检查一次调度条件，实际拉取 / 复检仍由配置间隔决定。
+两级通用探测使用容量 2000 的有界队列、固定 250 / 30 worker，S1 上限 500、S2 上限 50，单 IP 同时最多 2 个。S1 在 2 秒内执行合法 HTTP CONNECT 2xx / SOCKS5 无认证 CONNECT / SOCKS4 数字 IPv4 CONNECT。S2 使用严格 CA / 主机名校验的 Cloudflare trace 与 example.com 双目标 HTTPS 内容验真，region 只来自可信回显，成功仅赋 `global_ok`。`icp_ok` / `tyc_ok` 不随地域或首页成功授予。新候选首次通用失败记 dead，已有 active 保留原连续失败阈值 3；跨源失败墓碑以 15 分钟 / 1 小时 / 6 小时 / 24 小时递增，30 天摘要过期，删除 dead 节点不清墓碑。
+
+新发现节点默认 `approved=false`；显式 `PATCH /proxy-pool/{id}` 准入只改变通用授权，不增加 ICP / 天眼查能力。`require_proxy_urls(config, capability="global_ok")` 选择通用池，默认 `icp_ok` 路径与 `probe_icp_proxy` 硬拒 SOCKS4。`httpx-socks` 适配 SOCKS4 通用传输。旧的已准入 ICP 节点继续在 `SharedIcpLimiter.run('proxy:<node UUID>')` 与 `icp_http_request` 内访问备案官网，不访问通用出口回显；5 次 / 8 秒、0.4 秒完成间隔、40 全局在途与共享冷却完全保留。
+
+Hunter helper 接口统一于 `hunter.py`：URL-safe base64 编码，默认 `is_web=3`，禁止时间范围；`hunter_key_scope(key)` 返回 SHA256 引用，`acquire_hunter_slot(repo, scope)` 原子保留至少 8 秒发送槽。`hunter_request_slots` 与 `hunter_daily_budgets` 跨代理 / 子域名消费者及进程共享，先余额观察再原子预留每页积分，未知余额拒绝收费。观察余额只取较小值、崩溃预留保守计为已花；不得靠刷新 / 重启清空 ledger。049 以常用口加三运营商排除常用口的互斥长尾替代重叠全国 / ISP 语法。Track 3 提供 `get_hunter_api_key` 时自动优先读取同一加密桥接，保持旧配置兼容。
 
 ## 企业与 ICP 数据流
 

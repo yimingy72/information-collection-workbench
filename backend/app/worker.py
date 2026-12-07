@@ -330,7 +330,9 @@ async def recover_loop(repo: Repository, stop: asyncio.Event | None = None) -> N
 
 
 async def proxy_pool_step(repo: Repository, stop: asyncio.Event) -> None:
-    await proxy_pool_tick(repo)
+    from app.proxy_sources.service import ProxySourceService
+    await ProxySourceService(repo).tick()
+    await proxy_pool_tick(repo, fetch_hunter=False)
     await sleep_or_stop(stop, AUTO_TICK_SECONDS)
 
 

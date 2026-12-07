@@ -285,13 +285,36 @@ FROM hunter_proxy_queries ORDER BY created_at;
 SELECT * FROM proxy_pool_settings WHERE id=1;
 ```
 
-- 手动“立即拉取”只占用该语法租约，失败原因写回语法行的 `last_error`；自动任务每分钟检查一次，只有到达 `last_fetch_at + fetch_interval_seconds` 才拉取。
+- 手动“立即拉取”占用该语法租约，失败原因写回语法行的 `last_error`；自动来源任务每分钟检查到期来源，Hunter 默认每天刷新。不要同时运行旧版独立补池进程。
 - `40204` 表示 Hunter 权益积分不足；请求本身不带 `start_time` / `end_time`，应使用每日免费积分。若仍频繁出现，确认 Key 的免费额度或降低页数。
-- 批量拉取默认每条语法间隔 8 秒、多页之间也间隔 8 秒。Hunter 的 429 不消耗免费积分；内置语法在 `2026-12-02` 各验证一次，total 依次为 509 / 172 / 122 / 226 / 96 / 81 / 3。
+- 所有 Hunter 请求（含余额）使用按 Key 摘要持久化的至少 8 秒发送槽。收费页先原子预留免费预算；未知余额与不足均拒绝，不直连 / 不改用权益积分。余额刷新不会抬高当日 ledger，进程重启不清零；不带时间范围。049 的互斥语法替换旧重叠默认查询，新语法当日命中量未实测。
 - 单条语法第一页 `total` 超过 5000 会被拒绝并写“语法过宽，疑似未过滤代理特征”，不会入库。HTTP 代理必须用 `protocol.banner="HTTP/1.1 200 Connection established"` 过滤；`protocol=="http"` 单独使用会匹配普通网站。
-- 探测复用备案官网检测：正常 521 Cookie 挑战页视为连通；遇到 429 写全局冷却并跳过剩余节点，不累加失败次数。`probing` 首次失败直接 dead；`active` 连续失败达到阈值才 dead。
+- 新采集节点先做协议预筛与通用可信 TLS 双目标检测，`active` 只表示当前通用健康，不自动授予 ICP / 天眼查。已准入的旧 ICP 节点继续使用共享预算下的备案官网检测；521 仅表示挑战页连通，429 遵守原共享冷却。
 - 清理只删除 `disabled_at` 超过 `cleanup_days` 的 dead 节点，不清理 `icp_egress_budgets` 历史。
 - 如果 Hunter 返回 403，检查出口是否在国内；如果返回“没有可用代理”，先在手动代理区添加并检测一个国内出口。
+
+### 精选来源与两级检测（迁移 049）
+
+`GET /api/v1/proxy-sources` 查看 17 个固定来源的配置、启用、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。TheSpeedX、proxifly、GeoNode 默认关闭。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
+
+`POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时跳过解析；独立到期复检仍会进行。
+
+公开节点默认尚未准入。先 `GET /api/v1/proxy-pool?capability=global_ok&protocol=socks4&region=overseas&limit=50&offset=0` 按服务器分页检查，再 `PATCH /api/v1/proxy-pool/{id}` 提交 `{"approved":true}` 显式批准通用消费。`sources[]` 包含全部来源，`counts` 是兼容的全池统计，`filtered_counts` 是当前筛选口径。SOCKS4 不支持 ICP / YMICP，不应添加到手动 ICP 引导区；准入 API 也不会增加业务能力。
+
+测活健康与采集观察分开：再次看到 active / dead 不会降级健康、清错误或清冷却。墓碑按 endpoint 跨来源、跨进程保留，首次 15 分钟，再失败为 1 / 6 / 24 小时，30 天后清理摘要；源 / 节点清理都不清 ICP 历史或 Hunter ledger。通用探测使用 250 并发 S1（2 秒）和 30 并发 S2（每目标 5 秒），单 IP 最多 2 并发。S2 的 TLS 失败应排查证书 / 主机名 / 真隧道，禁止关闭验证来提高存活率。通用测活不会触发 ICP 冷却。
+
+本地可复现验证（不发外网请求）：
+
+```bash
+python3 -m pytest backend/tests -q
+# 可选：仅指向专用临时 PostgreSQL，测试会创建 / 删除随机 schema。
+PROXY_SOURCES_TEST_DATABASE_URL=postgresql://localhost/proxy_test python3 -m pytest backend/tests/test_proxy_sources_postgres.py -q
+python3 scripts/benchmark_proxy_sources.py --repeats 3 --time-scale 0.02
+```
+
+固定 1000 候选、950 死 / 50 活的同比例缩时模拟中，旧单级 20 并发中位 9.6668 秒，新 250 + 30 两级中位 0.1831 秒（52.8 倍），两者找到相同 50 个。它只验证本地发现调度与限时淘汰，不代表真实代理或 ICP 速度。
+
+后端依赖增加 `httpx-socks>=0.10.0,<1`，必须用 `Dockerfile.local` 重建 API / worker；compose bake 不可用时先执行 `docker build -f Dockerfile.local -t asset-workbench-api:latest .` 再用现有 compose 启动。本次实施机未安装 Docker CLI，未进行镜像重建或部署；集成方须在具备 Docker 的部署机完成。
 
 验证内置语法时只拉 1 页 10 条，不写数据库：
 
