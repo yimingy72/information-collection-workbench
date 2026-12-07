@@ -272,10 +272,11 @@ async def _handle_subdomain_run(repo: Repository, run: asyncpg.Record, leases: L
             lease_id=lease_id,
         )
         discovered = await repo.subdomain_result_count(run_id)
-        # A non-empty result set does not prove source/DNS coverage. Typed
-        # informational notes may declare complete=True; legacy warnings are
-        # conservatively incomplete regardless of wording or language.
-        status = "partial" if incomplete_warnings(warnings) else "succeeded"
+        # Typed engine coverage and persisted source status both gate completion.
+        incomplete = bool(warnings.incomplete) if hasattr(warnings, "incomplete") else bool(incomplete_warnings(warnings))
+        if hasattr(repo, "subdomain_run_incomplete"):
+            incomplete = incomplete or await repo.subdomain_run_incomplete(run_id)
+        status = "partial" if incomplete else "succeeded"
         await repo.finish_subdomain_run(
             run_id, status, warnings, None,
             lease_id=lease_id,
@@ -330,7 +331,9 @@ async def recover_loop(repo: Repository, stop: asyncio.Event | None = None) -> N
 
 
 async def proxy_pool_step(repo: Repository, stop: asyncio.Event) -> None:
-    await proxy_pool_tick(repo)
+    from app.proxy_sources.service import ProxySourceService
+    await ProxySourceService(repo).tick()
+    await proxy_pool_tick(repo, fetch_hunter=False)
     await sleep_or_stop(stop, AUTO_TICK_SECONDS)
 
 

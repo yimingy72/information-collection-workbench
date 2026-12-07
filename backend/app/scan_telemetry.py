@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from app.proxy_pool import manual_proxy_url, manual_proxy_urls, managed_proxy_urls
+from app.proxy_pool import manual_proxy_url, manual_proxy_urls, managed_proxy_urls, proxy_region
 
 TERMINAL = {"succeeded", "partial", "failed", "cancelled"}
 
@@ -20,6 +20,8 @@ def incomplete_warnings(warnings) -> int:
     Informational notes can opt in with {complete: true}. Missing pages,
     failed sources, deferred DNS and untyped legacy warnings fail closed.
     """
+    if hasattr(warnings, "incomplete"):
+        return int(warnings.incomplete)
     return sum(
         1 for warning in warnings
         if not (isinstance(warning, Mapping) and warning.get("complete") is True)
@@ -30,7 +32,7 @@ def incomplete_warnings(warnings) -> int:
 def proxy_summary(config):
     manual = config.get("manual_proxies") or []
     manual_routes = set(manual_proxy_urls(config))
-    managed_routes = set(managed_proxy_urls(config))
+    managed_routes = set(managed_proxy_urls(config)) | set(managed_proxy_urls(config, "global_ok"))
     all_routes = manual_routes | managed_routes
     cn, globally = set(), set()
     for row in [*manual, *(config.get("proxy_pool_nodes") or [])]:
@@ -38,7 +40,7 @@ def proxy_summary(config):
         if route not in all_routes:
             continue
         capabilities = row.get("capabilities") or {}
-        if capabilities.get("icp_ok") or row.get("region") == "cn":
+        if capabilities.get("icp_ok") or proxy_region(row) == "cn":
             cn.add(route)
         if capabilities.get("global_ok"):
             globally.add(route)
@@ -91,27 +93,33 @@ class ScanTelemetryRepository:
             """WITH nodes AS (
                  SELECT id, enabled, status, last_tested_at AS last_probe_at,
                         status IN ('ok','ready') OR last_ok_at IS NOT NULL AS verified,
-                        NULL::jsonb AS capabilities
+                        true AS routable,
+                        region_hint='cn' AND scheme<>'socks4' AS cn_ok, true AS global_ok
                    FROM manual_proxy_nodes
                  UNION ALL
-                 SELECT id, disabled_at IS NULL,
+                 SELECT id, disabled_at IS NULL AND status<>'disabled',
                         CASE status WHEN 'active' THEN 'ok' ELSE status END, last_probe_at,
-                        status='active', to_jsonb(n)->'capabilities'
+                        status='active', approved AND status='active' AND
+                          (capabilities->>'global_ok'='true' OR
+                           (scheme<>'socks4' AND (capabilities->>'icp_ok'='true' OR capabilities->>'tyc_ok'='true'))),
+                        COALESCE(NULLIF(to_jsonb(n)->>'region','unknown'),to_jsonb(n)->>'region_hint','unknown')='cn'
+                          AND scheme<>'socks4' AND capabilities->>'icp_ok'='true',
+                        capabilities->>'global_ok'='true'
                    FROM proxy_pool_nodes n
                ), health AS (
                  SELECT n.*, b.cooldown_until>clock_timestamp() AS cooling
                    FROM nodes n LEFT JOIN icp_egress_budgets b ON b.budget_key='proxy:'||n.id::text
                ) SELECT count(*) total,
-                 count(*) FILTER(WHERE enabled AND status<>'dead') routable,
-                 count(*) FILTER(WHERE enabled AND verified AND status<>'dead' AND NOT COALESCE(cooling,false)) ready,
-                 count(*) FILTER(WHERE enabled AND status<>'dead' AND cooling) cooling,
+                 count(*) FILTER(WHERE enabled AND routable AND status<>'dead') routable,
+                 count(*) FILTER(WHERE enabled AND routable AND verified AND status<>'dead' AND NOT COALESCE(cooling,false)) ready,
+                 count(*) FILTER(WHERE enabled AND routable AND status<>'dead' AND cooling) cooling,
                  count(*) FILTER(WHERE enabled AND status IN ('probing','testing')) probing,
                  count(*) FILTER(WHERE enabled AND status='dead') dead,
                  count(*) FILTER(WHERE NOT enabled) disabled,
-                 count(*) FILTER(WHERE enabled AND verified AND status<>'dead' AND NOT COALESCE(cooling,false)
-                   AND capabilities->>'icp_ok'='true') cn_ready,
-                 count(*) FILTER(WHERE enabled AND verified AND status<>'dead' AND NOT COALESCE(cooling,false)
-                   AND capabilities->>'global_ok'='true') global_ready,
+                 count(*) FILTER(WHERE enabled AND routable AND verified AND status<>'dead' AND NOT COALESCE(cooling,false)
+                   AND cn_ok) cn_ready,
+                 count(*) FILTER(WHERE enabled AND routable AND verified AND status<>'dead' AND NOT COALESCE(cooling,false)
+                   AND global_ok) global_ready,
                  max(last_probe_at) last_probe_at,
                  (SELECT CASE WHEN isfinite(cooldown_until) AND cooldown_until>clock_timestamp()
                      THEN cooldown_until END FROM icp_egress_budgets WHERE budget_key='global') global_cooldown_until,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -198,6 +198,21 @@ class ResultsResponse(BaseModel):
     total_relationships: int
 
 
+class SubdomainSourceSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["all_enabled", "free_only", "custom"] = "all_enabled"
+    source_ids: list[str] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_sources(self):
+        from app.subdomain_engine.catalog import CATALOG
+        if self.mode == "custom" and not self.source_ids:
+            raise ValueError("自定义模式请至少选择一个来源")
+        if any(s not in CATALOG or CATALOG[s].availability == "retired" for s in self.source_ids):
+            raise ValueError("来源不存在或已经退役")
+        return self
+
+
 class SubdomainOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -205,6 +220,16 @@ class SubdomainOptions(BaseModel):
     brute_force: bool = True
     deep_scan: bool = True
     http_probe: bool = True
+    source_selection: SubdomainSourceSelection = Field(default_factory=SubdomainSourceSelection)
+    dictionary: Literal["small", "medium", "large"] = "small"
+    checks: Literal["dns_only", "web_metadata"] = "dns_only"
+
+    @model_validator(mode="before")
+    @classmethod
+    def explicit_source_defaults(cls, value):
+        if isinstance(value, dict) and "source_selection" in value:
+            return {"brute_force": False, "deep_scan": False, "http_probe": False, **value}
+        return value
 
     @model_validator(mode="after")
     def require_discovery_method(self):
@@ -219,6 +244,22 @@ class SubdomainRunRequest(BaseModel):
     domains: list[str] = Field(default_factory=list, max_length=200)
     source_run_ids: list[UUID] = Field(default_factory=list, max_length=50)
     options: SubdomainOptions = Field(default_factory=SubdomainOptions)
+    source_selection: SubdomainSourceSelection | None = None
+    dictionary: Literal["small", "medium", "large"] | None = None
+    checks: Literal["dns_only", "web_metadata"] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def expanded_options(cls, value):
+        if isinstance(value, dict):
+            extra = {k: value[k] for k in ("source_selection", "dictionary", "checks") if value.get(k) is not None}
+            if extra:
+                options = value.get("options") or {}
+                if isinstance(options, SubdomainOptions):
+                    options = options.model_dump(exclude_unset=True)
+                if isinstance(options, dict):
+                    value = {**value, "options": {**options, **extra}}
+        return value
 
     @field_validator("domains")
     @classmethod
@@ -229,6 +270,9 @@ class SubdomainRunRequest(BaseModel):
     def require_source(self):
         if not self.domains and not self.source_run_ids:
             raise ValueError("请至少输入域名或选择一条 ICP 查询记录")
+        for name in ("source_selection", "dictionary", "checks"):
+            if getattr(self, name) is not None:
+                setattr(self.options, name, getattr(self, name))
         return self
 
 
@@ -249,6 +293,8 @@ class SubdomainRunSummary(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    selected_sources: list[str] = Field(default_factory=list)
+    skipped_sources: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SubdomainRunListResponse(BaseModel):
@@ -273,6 +319,8 @@ class SubdomainResultItem(BaseModel):
     title: str
     sources: list[str]
     discovered_at: datetime
+    cdn: dict[str, Any] | None = None
+    wildcard_reason: str | None = None
 
 
 class SubdomainResultsResponse(BaseModel):
@@ -338,6 +386,7 @@ class ManualProxyView(BaseModel):
     id: UUID
     scheme: Literal["http", "https", "socks5", "socks5h"]
     host: str
+    region_hint: Literal["cn", "overseas", "unknown"] = "unknown"
     port: int
     username: str
     has_password: bool
@@ -378,7 +427,7 @@ class SubdomainApiSettingsRequest(BaseModel):
     def strip_secret(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return str(value).strip() or None
+        return str(value).strip()
 
 
 class SettingsResponse(BaseModel):
@@ -394,6 +443,7 @@ class ManualProxyRequest(BaseModel):
 
     proxy_url: str = Field(min_length=1, max_length=2000)
     enabled: bool = True
+    region_hint: Literal["cn", "overseas", "unknown"] | None = None
 
     @field_validator("proxy_url")
     @classmethod
@@ -480,8 +530,8 @@ class ServerlessProxyDeployResponse(BaseModel):
 class ProxyPoolNodeView(BaseModel):
     id: UUID
     url: str
-    scheme: Literal["http", "https", "socks5", "socks5h"]
-    source: Literal["hunter", "manual"]
+    scheme: Literal["http", "https", "socks4", "socks5", "socks5h"]
+    source: str
     hunter_query: str
     status: Literal["active", "probing", "dead"]
     latency_ms: int | None = None
@@ -493,12 +543,19 @@ class ProxyPoolNodeView(BaseModel):
     created_at: datetime
     disabled_at: datetime | None = None
     has_credentials: bool = False
+    sources: list[str] = Field(default_factory=list)
+    region: Literal["cn", "overseas", "unknown"] = "unknown"
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+    stage1_ok: bool | None = None
+    tls_ok: bool | None = None
+    approved: bool = False
 
 
 class ProxyPoolNodeList(BaseModel):
     items: list[ProxyPoolNodeView] = Field(default_factory=list)
     total: int = 0
     counts: dict[str, int] = Field(default_factory=dict)
+    filtered_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class ProxyPoolManualRequest(BaseModel):
@@ -604,6 +661,8 @@ class HunterQueryRunResponse(BaseModel):
     total: int = 0
     records: int = 0
     added: int = 0
+    duplicate: int = 0
+    cooldown_skipped: int = 0
     probing: int = 0
     message: str = ""
 

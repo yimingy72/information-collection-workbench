@@ -129,7 +129,12 @@ async def test_collection_uses_configured_fofa_and_hunter(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_additional_passive_sources_parse_and_filter_results():
+async def test_additional_passive_sources_parse_and_filter_results(monkeypatch):
+    import dns.rrset
+    from app.subdomain_engine.dns import system_resolver
+    async def records(host, kind):
+        return dns.rrset.from_text(host, 60, "IN", "MX", "10 mail.example.com.")
+    monkeypatch.setattr(system_resolver(), "records", records)
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "urlscan.io":
             return httpx.Response(200, json={"results": [
@@ -311,7 +316,12 @@ async def test_429_never_uses_proxy_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_srv_targets_are_filtered_against_root_domain():
+async def test_srv_targets_are_filtered_against_root_domain(monkeypatch):
+    import dns.rrset
+    from app.subdomain_engine.dns import system_resolver
+    async def records(host, kind):
+        return dns.rrset.from_text(host, 60, "IN", "SRV", "0 5 5060 sip.example.com.")
+    monkeypatch.setattr(system_resolver(), "records", records)
     def handler(request):
         return httpx.Response(200, json={"Answer": [{"data": "0 5 5060 sip.example.com."}]})
 
@@ -320,65 +330,61 @@ async def test_srv_targets_are_filtered_against_root_domain():
 
 
 @pytest.mark.asyncio
-async def test_temporary_dns_failure_is_retried_and_not_negative_cached(monkeypatch):
-    import socket
+async def test_native_dns_temporary_failure_is_retried(monkeypatch):
+    import dns.exception
+    from app.subdomain_engine.dns import SystemResolver
+    resolver = SystemResolver()
     calls = 0
-
-    def lookup(*args):
+    async def resolve(*args, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise socket.gaierror(socket.EAI_AGAIN, "temporary")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
-
-    monkeypatch.setattr(subdomains.socket, "getaddrinfo", lookup)
-    assert (await subdomains.resolve_hostname("api.example.com")).ips == ["93.184.216.34"]
+            raise dns.exception.Timeout()
+        return None
+    monkeypatch.setattr(resolver.resolver, "resolve", resolve)
+    assert await resolver.records("api.example.com", "A") is None
     assert calls == 2
 
 
 @pytest.mark.asyncio
-async def test_persistent_dns_failure_is_distinct_from_nxdomain(monkeypatch):
-    import socket
-
-    def failed(*args):
-        raise socket.gaierror(socket.EAI_AGAIN, "temporary")
-
-    monkeypatch.setattr(subdomains.socket, "getaddrinfo", failed)
+async def test_native_dns_failure_is_distinct_from_nxdomain(monkeypatch):
+    import dns.resolver
+    from app.subdomain_engine.dns import SystemResolver
+    resolver = SystemResolver()
+    async def failed(*args, **kwargs):
+        raise dns.resolver.NoNameservers()
+    monkeypatch.setattr(resolver.resolver, "resolve", failed)
     with pytest.raises(subdomains.DNSLookupError):
-        await subdomains.resolve_hostname("api.example.com")
-
-    def missing(*args):
-        raise socket.gaierror(socket.EAI_NONAME, "not found")
-
-    monkeypatch.setattr(subdomains.socket, "getaddrinfo", missing)
-    assert await subdomains.resolve_hostname("missing.example.com") is None
+        await resolver.resolve("api.example.com")
+    assert resolver.cache == {}
+    async def missing(*args, **kwargs):
+        raise dns.resolver.NXDOMAIN()
+    monkeypatch.setattr(resolver.resolver, "resolve", missing)
+    assert await resolver.resolve("missing.example.com") is None
 
 
 @pytest.mark.asyncio
-async def test_dns_executor_queue_time_does_not_consume_response_timeout(monkeypatch):
+async def test_native_dns_cancellation_stops_network_work(monkeypatch):
     import asyncio
-    import socket
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    release = threading.Event()
-    executor = ThreadPoolExecutor(max_workers=1)
-    executor.submit(release.wait)
-    monkeypatch.setattr(subdomains, "_DNS_EXECUTOR", executor)
-    monkeypatch.setattr(subdomains, "DNS_TIMEOUT", 0.01)
-    monkeypatch.setattr(subdomains.socket, "getaddrinfo", lambda *args: [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
-    ])
-    task = asyncio.create_task(subdomains.resolve_hostname("queued.example.com"))
-    try:
-        await asyncio.sleep(0.03)
-        assert not task.done()
-        release.set()
-        assert (await asyncio.wait_for(task, 1)).hostname == "queued.example.com"
-    finally:
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
-        executor.shutdown(wait=True)
+    from app.subdomain_engine.dns import SystemResolver
+    resolver = SystemResolver()
+    cancelled = 0
+    started = asyncio.Event()
+    async def slow(*args, **kwargs):
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled += 1
+    monkeypatch.setattr(resolver.resolver, "resolve", slow)
+    task = asyncio.create_task(resolver.resolve("queued.example.com"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not resolver.inflight
+    assert cancelled == 2
 
 
 @pytest.mark.asyncio
@@ -589,7 +595,7 @@ async def test_http_probe_does_not_follow_redirect_to_private_address():
         result = await subdomains.probe_http(client, resolved)
 
     assert result == HttpProbe()
-    assert requests == ["https://safe.example.com/", "http://safe.example.com/"]
+    assert requests == ["https://93.184.216.34/", "http://93.184.216.34/"]
 
 
 def test_subdomain_options_require_a_discovery_method():

@@ -44,7 +44,7 @@ def test_hunter_records_become_socks_and_http_proxies():
          "base_protocol": "socks5", "banner": "Method: 0x00 (No authentication)"},
         {"ip": "2.2.2.2", "port": "8080", "protocol": "http", "base_protocol": "http"},
         {"ip": "2.2.2.2", "port": "8080", "protocol": "http", "base_protocol": "http"},
-        {"ip": "2001:db8::1", "port": 3128, "base_protocol": "http"},
+        {"ip": "2606:4700:4700::1111", "port": 3128, "base_protocol": "http"},
         {"ip": "not-an-ip", "port": 1080, "protocol": "socks5"},
         {"ip": "3.3.3.3", "port": 0, "protocol": "socks5"},
         {"ip": "4.4.4.4", "port": 1080, "protocol": "ftp"},
@@ -53,7 +53,7 @@ def test_hunter_records_become_socks_and_http_proxies():
     assert hunter_proxies(records) == [
         {"scheme": "socks5", "url": "socks5://1.1.1.1:1080"},
         {"scheme": "http", "url": "http://2.2.2.2:8080"},
-        {"scheme": "http", "url": "http://[2001:db8::1]:3128"},
+        {"scheme": "http", "url": "http://[2606:4700:4700::1111]:3128"},
     ]
 
 
@@ -126,6 +126,16 @@ async def test_hunter_balance_reads_free_and_equity_points():
     }
 
 
+@pytest.mark.asyncio
+async def test_hunter_request_logs_never_include_query_keys(caplog):
+    caplog.set_level("INFO", logger="httpx")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(
+        200, json={"code": 200, "data": {"total": 0, "arr": []}}))) as client:
+        await hunter_search(client, api_key="sensitive-test-key", syntax='ip.country="CN"')
+    assert "sensitive-test-key" not in caplog.text
+    assert "?****" in caplog.text or "URL 与认证信息已隐藏" in caplog.text
+
+
 class FakeRepo:
     def __init__(self, nodes=(), **settings):
         self.pool = object()
@@ -148,6 +158,21 @@ class FakeRepo:
 
     async def get_proxy_pool_settings(self):
         return dict(self.settings)
+
+    async def reserve_hunter_slot(self, scope, interval):
+        return 0
+
+    async def hunter_budget_observe(self, scope, remaining):
+        pass
+
+    async def hunter_budget_remaining(self, scope):
+        return 500
+
+    async def reserve_hunter_budget(self, scope, points):
+        return True
+
+    async def cooldown_hunter(self, scope, seconds):
+        pass
 
     async def set_proxy_pool_probe_result(
         self, node_id, *, success, latency_ms, error, failure_threshold
@@ -238,6 +263,9 @@ def budget(monkeypatch):
     Limiter.cooling = False
     monkeypatch.setattr(hpp, "SharedIcpLimiter", Limiter)
     monkeypatch.setattr(hpp, "icp_http_request", no_budget)
+    async def balance(*args, **kwargs):
+        return {"rest_free_point": 500}
+    monkeypatch.setattr(hpp, "hunter_balance", balance)
     return Limiter
 
 
@@ -481,3 +509,75 @@ def test_builtin_http_syntaxes_filter_connect_tunnels():
     assert 'protocol=="http"&&protocol.banner="HTTP/1.1 200 OK"' not in builtin
     assert builtin.count('HTTP/1.1 200 Connection established') == 3
     assert cleanup.count('HTTP/1.1 200 Connection established') == 3
+
+
+@pytest.mark.asyncio
+async def test_cross_syntax_counts_are_unique_and_last_full_page_never_sleeps(monkeypatch, budget):
+    repo = FetchRepo(hunter_key="key")
+    repo.queries = [{**repo.query, "id": uuid4()}, {**repo.query, "id": uuid4()}]
+    repo.query.update(page_size=1, pages=1)
+    service = hpp.HunterProxyPoolService(repo)
+    @asynccontextmanager
+    async def client():
+        yield object()
+    async def search(*args, **kwargs):
+        return {"total": 100, "arr": [{"ip": "1.1.1.1", "port": 1080, "protocol": "socks5"}]}
+    calls = 0
+    async def upsert(values, query):
+        nonlocal calls
+        calls += 1
+        return [{**node_row(), "url": values[0]["url"], "added": calls == 1}]
+    async def no_sleep(seconds):
+        raise AssertionError("A terminal full page must not sleep")
+    monkeypatch.setattr(service, "_hunter_client", client)
+    monkeypatch.setattr(hpp, "hunter_search", search)
+    monkeypatch.setattr(repo, "upsert_hunter_proxy_nodes", upsert)
+    monkeypatch.setattr(hpp.asyncio, "sleep", no_sleep)
+    result = await service.fetch_enabled_queries(probe_inline=False)
+    assert result["records"] == 2 and result["nodes"] == 1
+    assert result["added"] == 1 and result["duplicate"] == 0
+    assert len(result["pending_nodes"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_existing_active_duplicate_and_missing_tombstone_are_counted_once(monkeypatch, budget):
+    repo = FetchRepo(hunter_key="key")
+    service = hpp.HunterProxyPoolService(repo)
+    @asynccontextmanager
+    async def client():
+        yield object()
+    async def search(*args, **kwargs):
+        return {"total": 2, "arr": [
+            {"ip": "1.1.1.1", "port": 1080, "protocol": "socks5"},
+            {"ip": "2.2.2.2", "port": 1080, "protocol": "socks5"}]}
+    async def upsert(values, query):
+        return [{**node_row(status="active"), "url": values[0]["url"], "added": False}]
+    monkeypatch.setattr(service, "_hunter_client", client)
+    monkeypatch.setattr(hpp, "hunter_search", search)
+    monkeypatch.setattr(repo, "upsert_hunter_proxy_nodes", upsert)
+    seen = set()
+    result = await service.fetch_query(repo.query, probe_inline=False, background_probe=False, seen_endpoints=seen)
+    assert result["added"] == 0 and result["duplicate"] == 1 and result["cooldown_skipped"] == 1
+    assert result["pending_nodes"] == []
+    repeated = await service.fetch_query(repo.query, probe_inline=False, background_probe=False, seen_endpoints=seen)
+    assert repeated["added"] == repeated["duplicate"] == repeated["cooldown_skipped"] == 0
+
+
+@pytest.mark.asyncio
+async def test_quota_on_later_page_preserves_paid_candidates(monkeypatch, budget):
+    repo = FetchRepo(hunter_key="key")
+    repo.query.update(page_size=1, pages=2)
+    service = hpp.HunterProxyPoolService(repo)
+    @asynccontextmanager
+    async def client():
+        yield object()
+    async def search(*args, **kwargs):
+        if kwargs["page"] == 2:
+            raise HunterQuotaError("权益积分不足")
+        return {"total": 2, "arr": [{"ip": "1.1.1.1", "port": 1080, "protocol": "socks5"}]}
+    monkeypatch.setattr(service, "_hunter_client", client)
+    monkeypatch.setattr(hpp, "hunter_search", search)
+    result = await service.fetch_query(repo.query, probe_inline=False, background_probe=False)
+    assert result["limited"] and result["records"] == 1 and result["added"] == 1
+    assert repo.upserted[0][0]["url"] == "socks5://1.1.1.1:1080"
+    assert repo.released[0] == 1 and "积分" in repo.released[2]

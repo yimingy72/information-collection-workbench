@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import ipaddress
+import json
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from app.proxy_pool import manual_proxy_url, parse_proxy_url
+
+MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_CANDIDATES = 30000
+SOURCE_TIMEOUT = 10.0
+
+
+@dataclass(frozen=True)
+class Candidate:
+    scheme: str
+    host: str
+    port: int
+
+    @property
+    def url(self) -> str:
+        return manual_proxy_url({"scheme": self.scheme, "host": self.host, "port": self.port})
+
+    @property
+    def endpoint_key(self) -> str:
+        return self.url
+
+    def row(self) -> dict[str, str]:
+        return {"url": self.url, "scheme": self.scheme, "endpoint_key": self.endpoint_key}
+
+
+def parse_candidate(value: str, protocol: str = "http") -> Candidate | None:
+    try:
+        parsed = parse_proxy_url(value if "://" in value else f"{protocol}://{value}")
+        address = ipaddress.ip_address(parsed["host"])
+        # Numeric addresses only: no DNS rebinding, scoped IPv6 or credentials
+        # from untrusted lists; explicitly reject multicast/reserved ranges.
+        if not address.is_global or address.is_multicast or "%" in parsed["host"]:
+            return None
+        if parsed["username"] or parsed["password"]:
+            return None
+        scheme = "socks5" if parsed["scheme"] == "socks5h" else parsed["scheme"]
+        return Candidate(scheme, str(address), parsed["port"])
+    except (ValueError, TypeError):
+        return None
+
+
+@dataclass
+class SourceBatch:
+    candidates: list[Candidate] = field(default_factory=list)
+    raw: int = 0
+    not_modified: bool = False
+    cache: dict[str, dict[str, str]] = field(default_factory=dict)
+    coverage_complete: bool = True
+    coverage_note: str = ""
+
+
+class SourceHttpError(RuntimeError):
+    def __init__(self, status: int, retry_after: str = "") -> None:
+        super().__init__(f"来源返回 HTTP {status}")
+        self.status = status
+        self.retry_after = retry_after
+
+
+class BaseProxySource(ABC):
+    id: str
+    kind = "public_list"
+    enabled = True
+    tier = "B"
+    refresh_seconds = 1800
+    protocols: tuple[str, ...] = ("http",)
+    label: str
+
+    def spec(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in
+                ("id", "kind", "enabled", "tier", "refresh_seconds", "protocols", "label")}
+
+    @abstractmethod
+    async def fetch(self, client: httpx.AsyncClient, state: dict[str, Any]) -> SourceBatch: ...
+
+
+class ListSource(BaseProxySource):
+    def __init__(self, source_id: str, label: str, endpoints: tuple[tuple[str, str], ...],
+                 *, tier: str = "B", enabled: bool = True, fallback: str = "",
+                 json_format: bool = False) -> None:
+        self.id, self.label, self.endpoints = source_id, label, endpoints
+        self.protocols = tuple(dict.fromkeys(p for _, p in endpoints))
+        if "mixed" in self.protocols:
+            self.protocols = ("http", "https", "socks4", "socks5")
+        self.tier, self.enabled, self.fallback = tier, enabled, fallback
+        self.json_format = json_format
+        self.refresh_seconds = 1800 if enabled else 21600
+
+    async def _read(self, client: httpx.AsyncClient, url: str,
+                    cached: dict[str, str]) -> tuple[str | None, dict[str, str]]:
+        headers = {}
+        if cached.get("etag"):
+            headers["If-None-Match"] = cached["etag"]
+        if cached.get("last_modified"):
+            headers["If-Modified-Since"] = cached["last_modified"]
+        # URLs come exclusively from the server catalog. Never follow redirects
+        # to a new (possibly internal) host and never expose a custom URL API.
+        async with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
+            if response.status_code == 304:
+                return None, cached
+            if response.status_code != 200:
+                raise SourceHttpError(response.status_code, response.headers.get("Retry-After", ""))
+            if int(response.headers.get("Content-Length") or 0) > MAX_BODY_BYTES:
+                raise ValueError("来源响应超过 4 MiB 限制")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > MAX_BODY_BYTES:
+                    raise ValueError("来源响应超过 4 MiB 限制")
+            digest = hashlib.sha256(body).hexdigest()
+            cache = {"etag": response.headers.get("etag", ""),
+                     "last_modified": response.headers.get("last-modified", ""), "sha256": digest}
+            return (None if digest == cached.get("sha256") else body.decode("utf-8-sig")), cache
+
+    async def fetch(self, client: httpx.AsyncClient, state: dict[str, Any]) -> SourceBatch:
+        batch = SourceBatch()
+        previous = state.get("http_cache") or {}
+        unchanged = True
+        # The hard timeout covers the entire fetch, including streaming and a
+        # v3 fallback; 403/429 never fall back or rotate an exit.
+        async with asyncio.timeout(SOURCE_TIMEOUT):
+            for primary, protocol in self.endpoints:
+                url = primary
+                try:
+                    content, cache = await self._read(client, url, previous.get(url, {}))
+                except SourceHttpError as exc:
+                    if not self.fallback or exc.status not in {404, 410, 500, 502, 503, 504}:
+                        raise
+                    url = self.fallback
+                    content, cache = await self._read(client, url, previous.get(url, {}))
+                batch.cache[url] = cache
+                if content is None:
+                    continue
+                unchanged = False
+                values: list[tuple[str, str]] = []
+                if self.json_format:
+                    data = json.loads(content)
+                    for row in data.get("data", []):
+                        for scheme in row.get("protocols", []):
+                            # GeoNode's 'https' means HTTP CONNECT support.
+                            scheme = "http" if scheme == "https" else scheme
+                            values.append((f"{row.get('ip')}:{row.get('port')}", scheme))
+                    batch.coverage_complete = len(data.get("data", [])) >= int(data.get("total") or 0)
+                    batch.coverage_note = "GeoNode 最新 500 条，非全库" if not batch.coverage_complete else ""
+                else:
+                    values = [(line.strip(), protocol) for line in content.splitlines()
+                              if line.strip() and not line.lstrip().startswith("#")]
+                batch.raw += len(values)
+                for value, scheme in values:
+                    if scheme == "mixed" and "://" not in value:
+                        continue  # mixed lists must identify the actual protocol
+                    candidate = parse_candidate(value, scheme)
+                    if candidate:
+                        batch.candidates.append(candidate)
+                if "api.proxyscrape.com/v4/" in primary and len(values) >= 2000:
+                    batch.coverage_complete = False
+                    batch.coverage_note = "ProxyScrape 单次 2000 条上限，未声明全库覆盖"
+                if batch.raw > MAX_CANDIDATES:
+                    raise ValueError("来源候选数超过 30000 限制")
+        batch.not_modified = unchanged
+        batch.candidates = list({c.endpoint_key: c for c in batch.candidates}.values())
+        return batch

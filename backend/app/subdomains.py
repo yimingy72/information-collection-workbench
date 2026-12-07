@@ -24,6 +24,7 @@ import tldextract
 
 from app.concurrency import gather_cancel_on_error, shared_semaphore, supervise
 from app.repository import LeaseLost, Repository
+from app.subdomain_engine.transport import cool_http_host, http_host_slot, retry_seconds
 
 PASSIVE_TIMEOUT = 20.0
 PASSIVE_ATTEMPTS = 3
@@ -33,7 +34,7 @@ PROGRESS_INTERVAL_SECONDS = 0.4
 PROGRESS_BATCH_SIZE = 25
 PERSIST_BATCH_SIZE = 80
 DNS_CONCURRENCY = 64
-HTTP_CONCURRENCY = 20
+HTTP_CONCURRENCY = 160  # process cap; actual workers scale at four per healthy tunnel
 # Run a few root domains concurrently. DNS/HTTP semaphores below still cap
 # total outbound work, while preventing one large root from blocking all other
 # ICP-derived domains for the full duration of its scan.
@@ -41,7 +42,7 @@ ROOT_CONCURRENCY = 5
 HTTP_PROBE_TIMEOUT = 5.0
 DNS_TIMEOUT = 2.5
 DNS_ATTEMPTS = 2
-_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=DNS_CONCURRENCY, thread_name_prefix="subdomain-dns")
+_DNS_EXECUTOR = None  # compatibility name; native async DNS uses no threads
 ALTDNS_CANDIDATE_LIMIT = 400
 COMMON_CRAWL_RESULT_LIMIT = 1_000
 WAYBACK_RESULT_LIMIT = 2_000
@@ -83,8 +84,7 @@ www1 www2 api1 api2 v1 v2 old new backup bak temp tmp
 _TLD_EXTRACT = tldextract.TLDExtract(cache_dir=None, suffix_list_urls=())
 
 
-class SubdomainError(RuntimeError):
-    pass
+from app.subdomain_engine.base import SubdomainError
 
 
 class IncompleteSource(SubdomainError):
@@ -172,7 +172,10 @@ def _candidate(value: str, root: str) -> str | None:
     if not raw:
         return None
     if "://" in raw:
-        raw = urlsplit(raw).hostname or ""
+        try:
+            raw = urlsplit(raw).hostname or ""
+        except ValueError:
+            return None
     elif raw.count(":") == 1:
         host, port = raw.rsplit(":", 1)
         if port.isdigit():
@@ -326,22 +329,11 @@ async def collect_rapiddns(client: httpx.AsyncClient, domain: str) -> set[str]:
 async def _collect_dns_record_type(
     client: httpx.AsyncClient, domain: str, record_type: str, root_domain: str | None = None,
 ) -> set[str]:
-    response = await client.get(
-        "https://dns.alidns.com/resolve",
-        params={"name": domain, "type": record_type},
-        headers={"Accept": "application/dns-json"},
-    )
-    response.raise_for_status()
-    data = response.json()
-    found: set[str] = set()
-    for answer in data.get("Answer", []) if isinstance(data, dict) else []:
-        if not isinstance(answer, dict):
-            continue
-        for value in re.findall(r"[a-z0-9_.-]+", str(answer.get("data") or ""), re.I):
-            host = _candidate(value, root_domain or domain)
-            if host:
-                found.add(host)
-    return found
+    from app.subdomain_engine.dns import system_resolver
+    answer = await system_resolver().records(domain, record_type)
+    return set().union(*(
+        _hosts_from_text(record.to_text(), root_domain or domain) for record in (answer or [])
+    )) if answer else set()
 
 
 async def _best_effort_union(
@@ -683,14 +675,9 @@ PASSIVE_SOURCES = (
     ("HackerTarget", "collect_hackertarget"),
     ("urlscan.io", "collect_urlscan"),
     ("RapidDNS", "collect_rapiddns"),
-    ("Anubis", "collect_anubis"),
-    ("AlienVault", "collect_alienvault"),
     ("Wayback", "collect_wayback"),
-    ("ThreatMiner", "collect_threatminer"),
     ("DNS记录", "collect_dns_records"),
     ("SRV记录", "collect_srv_records"),
-    ("站点元数据", "collect_web_metadata"),
-    ("Common Crawl", "collect_commoncrawl"),
 )
 
 SOURCE_MIN_INTERVALS = {
@@ -786,40 +773,8 @@ class _SourceThrottle:
 SOURCE_THROTTLE = _SourceThrottle()
 
 
-async def resolve_hostname(hostname: str) -> ResolvedHost | None:
-    loop = asyncio.get_running_loop()
-
-    def lookup(started: asyncio.Event) -> ResolvedHost | None:
-        loop.call_soon_threadsafe(started.set)
-        try:
-            answers = socket.getaddrinfo(
-                hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_CANONNAME
-            )
-        except socket.gaierror as exc:
-            if exc.errno in {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}:
-                return None
-            raise
-        ips = sorted({item[4][0] for item in answers if item[4]})
-        if not ips:
-            return None
-        canonical = next((str(item[3]).rstrip(".") for item in answers if item[3]), "")
-        return ResolvedHost(hostname=hostname, ips=ips, canonical_name=canonical)
-
-    for attempt in range(DNS_ATTEMPTS):
-        started = asyncio.Event()
-        future = loop.run_in_executor(_DNS_EXECUTOR, lookup, started)
-        try:
-            # Queueing in a saturated executor is not a DNS response timeout.
-            # Start the network budget only once getaddrinfo actually runs.
-            await started.wait()
-            return await asyncio.wait_for(asyncio.shield(future), timeout=DNS_TIMEOUT)
-        except (TimeoutError, OSError) as exc:
-            if attempt + 1 == DNS_ATTEMPTS:
-                raise DNSLookupError(f"{hostname} DNS 超时或暂时失败（已尝试 {DNS_ATTEMPTS} 次）") from exc
-        finally:
-            if not future.done():
-                future.cancel()
-    raise AssertionError("unreachable")
+# Native async system DNS retains these original public exports.
+from app.subdomain_engine.dns import DNSLookupError, ResolvedHost, resolve_hostname
 
 
 def _public_ips(ips: list[str]) -> bool:
@@ -844,7 +799,12 @@ async def probe_http(
         try:
             for redirect_count in range(4):
                 parsed = urlsplit(current_url)
-                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                    break
+                if parsed.port not in {None, 80 if parsed.scheme == "http" else 443}:
+                    break
+                scope = root_domain or resolved.hostname
+                if parsed.hostname != scope and not parsed.hostname.endswith("." + scope):
                     break
                 checked = (
                     resolved
@@ -853,12 +813,22 @@ async def probe_http(
                 )
                 if not checked or not _public_ips(checked.ips):
                     break
-                async with client.stream("GET", current_url) as response:
+                # Pin the validated address through the HTTP/SOCKS proxy;
+                # preserve the original Host and TLS SNI without re-resolving
+                # an attacker-controlled name at the proxy.
+                address = checked.ips[0]
+                authority = f"[{address}]" if ":" in address else address
+                pinned_url = str(httpx.URL(current_url).copy_with(host=address))
+                async with http_host_slot(parsed.hostname), client.stream("GET", pinned_url, headers={"Host": parsed.hostname},
+                                         extensions={"sni_hostname": parsed.hostname.encode()}) as response:
+                    if response.status_code == 429:
+                        cool_http_host(parsed.hostname, retry_seconds(response))
+                        return HttpProbe(url=current_url, status=429)
                     if response.is_redirect and redirect_count < 3:
                         location = response.headers.get("location", "")
                         if not location:
                             break
-                        current_url = urljoin(str(response.url), location)
+                        current_url = urljoin(current_url, location)
                         continue
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
@@ -877,7 +847,7 @@ async def probe_http(
                         if host != root_domain
                     )) if root_domain else ()
                     return HttpProbe(
-                        url=str(response.url),
+                        url=current_url,
                         status=response.status_code,
                         title=title,
                         discovered=discovered,
@@ -1038,412 +1008,8 @@ def generate_altdns_candidates(source_hosts: set[str], root: str) -> set[str]:
 
 
 async def collect_subdomains(
-    repo: Repository,
-    run_id: UUID,
-    domains: list[str],
-    options: dict[str, Any],
-    *,
-    lease_id: UUID,
+    repo: Repository, run_id: UUID, domains: list[str], options: dict[str, Any], *, lease_id: UUID,
 ) -> list[str]:
-    """Collect multiple roots concurrently with bounded shared I/O.
-
-    A previous implementation processed every root serially. For a task with
-    dozens of ICP domains that made one slow/large root hold the entire queue
-    for hours. Roots now run in a small bounded pool while DNS/HTTP semaphores
-    still cap total outbound work. Results remain idempotent in PostgreSQL, so
-    a retry or page refresh cannot create duplicates.
-    """
-    warnings: list[str] = []
-    processed = 0
-    total = len(domains)
-    result_count = getattr(repo, "subdomain_result_count", None)
-    discovered = await result_count(run_id) if result_count is not None else 0
-    last_reported = 0
-    last_report_at = 0.0
-    progress_lock = asyncio.Lock()
-    root_semaphore = shared_semaphore("subdomain:root", ROOT_CONCURRENCY)
-    dns_semaphore = shared_semaphore("subdomain:dns", DNS_CONCURRENCY)
-    http_semaphore = shared_semaphore("subdomain:http", HTTP_CONCURRENCY)
-    passive_enabled = bool(options.get("passive", True))
-    brute_enabled = bool(options.get("brute_force", True))
-    deep_scan_enabled = bool(options.get("deep_scan", True))
-    http_enabled = bool(options.get("http_probe", True))
-    if not passive_enabled and not brute_enabled:
-        raise SubdomainError("被动数据源和 DNS 字典至少启用一项")
-
-    async def report_progress(phase: str, *, force: bool = False) -> None:
-        nonlocal last_reported, last_report_at
-        now = time.monotonic()
-        async with progress_lock:
-            if not force:
-                if (
-                    processed - last_reported < PROGRESS_BATCH_SIZE
-                    and now - last_report_at < PROGRESS_INTERVAL_SECONDS
-                ):
-                    return
-            await repo.update_subdomain_progress(
-                run_id, processed, total, discovered, phase, lease_id=lease_id
-            )
-            last_reported = processed
-            last_report_at = now
-
-    async def increment_processed() -> None:
-        nonlocal processed
-        async with progress_lock:
-            processed += 1
-
-    async def increment_discovered(count: int = 1) -> None:
-        nonlocal discovered
-        if count <= 0:
-            return
-        async with progress_lock:
-            discovered += count
-
-    passive_timeout = httpx.Timeout(
-        PASSIVE_TIMEOUT, connect=8.0, read=PASSIVE_TIMEOUT, write=10.0, pool=5.0
-    )
-    probe_timeout = httpx.Timeout(
-        HTTP_PROBE_TIMEOUT, connect=3.0, read=HTTP_PROBE_TIMEOUT, write=5.0, pool=3.0
-    )
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json, text/html, text/plain, */*",
-    }
-    from app.proxy_pool import ProxyPoolTransport, require_proxy_urls
-    runtime_config = await repo.get_runtime_config()
-    proxy_routes = require_proxy_urls(runtime_config)
-    api_settings = runtime_config.get("subdomain_api") or {}
-    fofa_email = str(api_settings.get("fofa_email") or "").strip()
-    fofa_key = str(api_settings.get("fofa_key") or "").strip()
-    hunter_key = str(api_settings.get("hunter_key") or "").strip()
-    async with (
-        httpx.AsyncClient(
-            transport=ProxyPoolTransport(proxy_routes),
-            timeout=passive_timeout,
-            follow_redirects=False,
-            trust_env=False,
-            headers=headers,
-        ) as passive_client,
-        httpx.AsyncClient(
-            transport=ProxyPoolTransport(proxy_routes),
-            timeout=probe_timeout,
-            follow_redirects=False,
-            trust_env=False,
-            headers=headers,
-        ) as probe_client,
-    ):
-        async def process_root(root: str) -> list[str]:
-            root_warnings: list[str] = []
-            async with root_semaphore:
-                await report_progress("collecting", force=True)
-                sources: dict[str, set[str]] = {}
-                inspected: dict[str, tuple[ResolvedHost | None, HttpProbe]] = {}
-                resolved_cache: dict[str, ResolvedHost | None] = {}
-
-                async def resolve_cached(hostname: str) -> ResolvedHost | None:
-                    if hostname not in resolved_cache:
-                        async with dns_semaphore:
-                            try:
-                                resolved_cache[hostname] = await resolve_hostname(hostname)
-                            except DNSLookupError as exc:
-                                root_warnings.append(f"[结果不完整] {exc}")
-                                return None
-                    return resolved_cache[hostname]
-
-                passive_tasks = []
-                if passive_enabled:
-                    for source_name, function_name in PASSIVE_SOURCES:
-                        passive_tasks.append(
-                            asyncio.create_task(
-                                _call_source(
-                                    repo,
-                                    source_name,
-                                    globals()[function_name],
-                                    passive_client,
-                                    root,
-                                )
-                            )
-                        )
-                    if fofa_email and fofa_key:
-                        passive_tasks.append(
-                            asyncio.create_task(
-                                _call_source(
-                                    repo,
-                                    "FOFA",
-                                    partial(collect_fofa, email=fofa_email, key=fofa_key),
-                                    passive_client,
-                                    root,
-                                )
-                            )
-                        )
-                    if hunter_key:
-                        passive_tasks.append(
-                            asyncio.create_task(
-                                _call_source(
-                                    repo,
-                                    "Hunter",
-                                    partial(collect_hunter, key=hunter_key),
-                                    passive_client,
-                                    root,
-                                )
-                            )
-                        )
-                wildcard_task = (
-                    asyncio.create_task(_wildcard_ips(root))
-                    if passive_enabled or brute_enabled else None
-                )
-
-                pending_rows: list[dict[str, Any]] = []
-                persist_lock = asyncio.Lock()
-                write_lock = asyncio.Lock()
-
-                def _merge_pending_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                    merged: dict[str, dict[str, Any]] = {}
-                    for item in rows:
-                        current = merged.get(item["hostname"])
-                        if current is None:
-                            merged[item["hostname"]] = dict(item)
-                            continue
-                        if item["ips"]:
-                            current["ips"] = item["ips"]
-                        if item["canonical_name"]:
-                            current["canonical_name"] = item["canonical_name"]
-                        current["wildcard"] = item["wildcard"]
-                        if item["http_url"]:
-                            current["http_url"] = item["http_url"]
-                        if item["http_status"] is not None:
-                            current["http_status"] = item["http_status"]
-                        if item["title"]:
-                            current["title"] = item["title"]
-                        current["sources"] = sorted(
-                            set(current["sources"]) | set(item["sources"])
-                        )
-                    return list(merged.values())
-
-                async def _flush_rows(rows: list[dict[str, Any]]) -> None:
-                    rows = _merge_pending_rows(rows)
-                    async with write_lock:
-                        # Even an empty flush waits for earlier writes. The
-                        # completion barrier must include a periodic flush
-                        # that already removed its rows from pending_rows.
-                        if not rows:
-                            return
-                        batch_fn = getattr(repo, "add_subdomain_results", None)
-                        if batch_fn is not None:
-                            inserted = await batch_fn(run_id, rows)
-                        else:
-                            inserted = 0
-                            for item in rows:
-                                if await repo.add_subdomain_result(run_id, **item):
-                                    inserted += 1
-                        await increment_discovered(inserted)
-
-                async def flush_persist() -> None:
-                    async with persist_lock:
-                        rows = pending_rows[:]
-                        pending_rows.clear()
-                    await _flush_rows(rows)
-
-                async def persist(
-                    resolved: ResolvedHost, probe: HttpProbe, wildcard_ips: set[str]
-                ) -> None:
-                    host = resolved.hostname
-                    is_wildcard = bool(
-                        wildcard_ips and set(resolved.ips).issubset(wildcard_ips)
-                    )
-                    passive_sources = sources[host] - {"DNS字典", "AltDNS"}
-                    if is_wildcard and not passive_sources:
-                        return
-                    row = {
-                        "root_domain": root,
-                        "hostname": host,
-                        "ips": resolved.ips,
-                        "canonical_name": resolved.canonical_name,
-                        "wildcard": is_wildcard,
-                        "http_url": probe.url,
-                        "http_status": probe.status,
-                        "title": probe.title,
-                        "sources": sorted(sources[host]),
-                    }
-                    async with persist_lock:
-                        pending_rows.append(row)
-                        if len(pending_rows) < PERSIST_BATCH_SIZE:
-                            return
-                        rows = pending_rows[:]
-                        pending_rows.clear()
-                    await _flush_rows(rows)
-
-                async def merge_inspected(
-                    candidates: set[str], wildcard_ips: set[str]
-                ) -> None:
-                    for host in sorted(candidates & set(inspected)):
-                        resolved, probe = inspected[host]
-                        if resolved:
-                            await persist(resolved, probe, wildcard_ips)
-                    await flush_persist()
-
-                async def inspect_many(
-                    candidates: list[str], wildcard_ips: set[str]
-                ) -> None:
-                    # Separate DNS and HTTP queues replace the 500-host
-                    # barriers. Slow HTTP requests cannot hold the next DNS
-                    # batch, and every observed candidate is scheduled once.
-                    dns_queue: asyncio.Queue[str] = asyncio.Queue()
-                    probe_queue: asyncio.Queue[tuple[str, ResolvedHost]] = asyncio.Queue(
-                        maxsize=HTTP_CONCURRENCY * 2
-                    )
-                    scheduled: set[str] = set(inspected)
-                    outstanding = 0
-                    finished = asyncio.Event()
-
-                    def schedule(host: str) -> None:
-                        nonlocal outstanding
-                        if host in scheduled:
-                            return
-                        scheduled.add(host)
-                        outstanding += 1
-                        dns_queue.put_nowait(host)
-
-                    def complete() -> None:
-                        nonlocal outstanding
-                        outstanding -= 1
-                        if outstanding == 0:
-                            finished.set()
-
-                    for host in candidates:
-                        schedule(host)
-                    if not outstanding:
-                        return
-
-                    async def dns_worker() -> None:
-                        while True:
-                            host = await dns_queue.get()
-                            resolved = await resolve_cached(host)
-                            inspected[host] = (resolved, HttpProbe())
-                            if resolved:
-                                await persist(resolved, HttpProbe(), wildcard_ips)
-                                is_wildcard = bool(
-                                    wildcard_ips and set(resolved.ips).issubset(wildcard_ips)
-                                )
-                                can_probe = not is_wildcard or bool(
-                                    sources[host] - {"DNS字典", "AltDNS"}
-                                )
-                                if http_enabled and can_probe:
-                                    await probe_queue.put((host, resolved))
-                                else:
-                                    complete()
-                            else:
-                                complete()
-                            await report_progress("resolving")
-
-                    async def http_worker() -> None:
-                        while True:
-                            host, resolved = await probe_queue.get()
-                            async with http_semaphore:
-                                probe = await probe_http(probe_client, resolved, root)
-                            inspected[host] = (resolved, probe)
-                            if probe.url or probe.status is not None or probe.title:
-                                await persist(resolved, probe, wildcard_ips)
-                            for found in probe.discovered:
-                                # Only canonical, in-scope candidates enter DNS,
-                                # including references from mocked/custom probes.
-                                found_host = _candidate(found, root)
-                                if found_host:
-                                    sources.setdefault(found_host, set()).add("页面内容")
-                                    if found_host in inspected:
-                                        prior, prior_probe = inspected[found_host]
-                                        if prior:
-                                            await persist(prior, prior_probe, wildcard_ips)
-                                    schedule(found_host)
-                            complete()
-                            await report_progress("probing")
-
-                    async def flush_worker() -> None:
-                        while True:
-                            await asyncio.sleep(PROGRESS_INTERVAL_SECONDS)
-                            await flush_persist()
-                            await report_progress("probing" if http_enabled else "resolving")
-
-                    await report_progress("resolving", force=True)
-                    worker_coroutines = [
-                        dns_worker() for _ in range(min(DNS_CONCURRENCY, outstanding))
-                    ]
-                    if http_enabled:
-                        worker_coroutines.extend(http_worker() for _ in range(HTTP_CONCURRENCY))
-                    worker_coroutines.append(flush_worker())
-
-                    async def finish_writes() -> None:
-                        await finished.wait()
-                        await flush_persist()
-
-                    await supervise(finish_writes(), worker_coroutines)
-                    await flush_persist()
-                    await report_progress("probing" if http_enabled else "resolving", force=True)
-
-                try:
-                    if brute_enabled:
-                        for prefix in COMMON_PREFIXES:
-                            sources.setdefault(f"{prefix}.{root}", set()).add("DNS字典")
-                        wildcard_ips = await wildcard_task if wildcard_task else set()
-                        # Dictionary DNS verification starts immediately; passive
-                        # sources are merged when each one finishes.
-                        await inspect_many(sorted(sources), wildcard_ips)
-                    else:
-                        wildcard_ips = await wildcard_task if wildcard_task else set()
-
-                    if passive_tasks:
-                        for task in asyncio.as_completed(passive_tasks):
-                            source_name, hosts, error = await task
-                            if error:
-                                root_warnings.append(f"{root} · {source_name}：{error}")
-                            for host in hosts:
-                                sources.setdefault(host, set()).add(source_name)
-                            if hosts:
-                                await merge_inspected(set(hosts), wildcard_ips)
-                                await inspect_many(sorted(hosts), wildcard_ips)
-
-                        if brute_enabled and deep_scan_enabled:
-                            altdns_hosts = generate_altdns_candidates(set(sources), root)
-                            for host in altdns_hosts:
-                                sources.setdefault(host, set()).add("AltDNS")
-                            await inspect_many(sorted(altdns_hosts), wildcard_ips)
-                finally:
-                    for task in passive_tasks:
-                        if not task.done():
-                            task.cancel()
-                    if wildcard_task and not wildcard_task.done():
-                        wildcard_task.cancel()
-                    await asyncio.gather(*passive_tasks, return_exceptions=True)
-                    if wildcard_task:
-                        await asyncio.gather(wildcard_task, return_exceptions=True)
-                    await flush_persist()
-            return root_warnings
-
-        async def process_root_safely(root: str) -> list[str]:
-            try:
-                root_warnings = await process_root(root)
-            except DNSLookupError as exc:
-                root_warnings = [f"[结果不完整] {root}：DNS 预检未完成，已暂停该主域名；{exc}"]
-            await increment_processed()
-            await report_progress("collecting", force=True)
-            return root_warnings
-
-        async def collect_roots() -> None:
-            root_warnings = await gather_cancel_on_error(
-                *(process_root_safely(root) for root in domains)
-            )
-            for values in root_warnings:
-                warnings.extend(values)
-
-        async def keepalive() -> None:
-            while True:
-                await asyncio.sleep(5)
-                await report_progress("collecting", force=True)
-
-        await supervise(collect_roots(), [keepalive()])
-
-    await report_progress("completed", force=True)
-    return list(dict.fromkeys(warnings))
+    """Compatibility entry point for the modular continuous engine."""
+    from app.subdomain_engine.pipeline import collect_subdomains as collect
+    return await collect(repo, run_id, domains, options, lease_id=lease_id)

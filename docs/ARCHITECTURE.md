@@ -36,19 +36,23 @@
 
 企业数据源按出口隔离客户端：天眼查的 `_clients[route]` 为每条出口持有一个 `AsyncClient`，请求前先选出口、再用该出口的 client 发送，投资预算票、302004 恢复窗口与 419/418 封禁冷却都以这同一条出口为键；多出口轮换只移动游标，单出口轮换重建该出口连接，处于冷却的出口会被新请求跳过。投资页收到 302004 时只冷却该出口，并在同一逻辑请求内换未冷却出口重试（上限 `TIANYANCHA_INVEST_QUOTA_RETRIES`）；同一出口连续 302004 会按 51 / 102 / 204 … 秒加倍冷却，成功清零，只有所有出口都冷却才抛配额用尽。`state=mustlogin` 仍是真登录墙，不重试、不换出口。不能把整份路由列表交给 `ProxyPoolTransport`：它在内部轮询所有出口，记账出口与实际出包出口会不一致。
 
-子域名被动来源和 HTTP 探测分别持有使用相同路由列表的客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
+子域名各来源按所选区域使用检测成功的手动代理，HTTP 探测使用同一手动池；客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
 
 ## Hunter 自动代理池
 
-`hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 复用 `subdomain_api_settings.hunter_key`，不新增明文副本。
+`hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 统一通过 `repository.get_hunter_api_key()` 解密 `subdomain_source_settings`，旧表秘密列事务迁移后清空，不保留可独立更新的副本。
 
-迁移 044 删除 043 早期草稿中的三条过宽 HTTP 语法，并在已升级库中补写 CONNECT 过滤语法。`proxy_pool_nodes` 以规范化 `url` 唯一保存代理：`scheme`、`source`（hunter / manual）、来源语法、`status`（active / probing / dead）、延迟、成功 / 连续失败计数、最后检测 / 成功时间、错误和 `disabled_at`。手动表与自动池并存，`require_proxy_urls()` 先取 `enabled` 且 `status <> 'dead'` 的手动节点（按健康排序），再并入 `status='active'` 的自动节点，去重后交给 `ProxyPoolTransport`。自动池节点同样只在连续失败达到其 `failure_threshold` 后才标 `dead`，单次探测失败不隔离。
+迁移 049 扩展 `proxy_pool_nodes` 的 `endpoint_key`、`last_seen`、`approved`、`region`、`capabilities`、两级检测结果、复检时间和探测租约。SOCKS5h 与 SOCKS5 的候选归一到相同端点，已有认证节点保留。`upsert_source_proxy_nodes` 的冲突更新仅触碰 `last_seen`，以 `RETURNING (xmax=0)` 区分真新增，另写 `proxy_node_sources` 多对多来源 / 查询关联，不清健康、错误、dead 冷却或业务预算。
 
-拉取流程：worker 的 `proxy_pool_loop` 按 `last_fetch_at + fetch_interval_seconds` 触发；API 的“立即拉取”通过 `running_at` 抢占同一语法。查询串先做 URL-safe base64，再 URL 编码，固定 `is_web=3`，不发送时间范围。返回的 `data.arr` 解析 `ip` / `port` / `protocol` / `base_protocol`，组装 `socks5://` 或 `http://`，按 URL 去重后以 `probing` upsert。第一页 `total` 超过 `HUNTER_MAX_TOTAL=5000` 时按“语法过宽，疑似未过滤代理特征”拒绝，不写任何节点；HTTP 内置语法使用 `protocol.banner="HTTP/1.1 200 Connection established"` 识别 CONNECT 开放代理。
+`proxy_sources` 固定目录保存 17 个来源（14 个默认启用）、刷新策略、HTTP 缓存和最近统计。API 仅排队，worker 的 `proxy_pool_step` 执行 `ProxySourceService.tick`，按到期来源创建 `proxy_source_runs`；源行锁避免重复点击重复采集，运行用 `SKIP LOCKED`、120 秒租约、25 秒心跳与 token fencing 支持进程恢复。`proxy_source_run_endpoints` 保存跨来源的端点并集和准确新增 / 重复 / 冷却计数，任务快照每 0.5 秒节流写入，运行历史保留 30 天。单源失败保留其他源成功结果，ProxyScrape / GeoNode 上限在 `coverage_complete` / `coverage_note` 明示。
 
-探测流程：复用 `probe_icp_proxy()` 对备案官网发一次 GET，外层使用 `SharedIcpLimiter.run('proxy:<node UUID>')` 和 `icp_http_request`，因此遵守每入口 5 次 / 8 秒、0.4 秒完成间隔与全局 429 冷却。成功写 `active`、延迟并清零连续失败；无论 `probing` 还是 `active`，都要连续失败达到 `failure_threshold` 才转 `dead` 并写 `disabled_at`，单次失败只累加失败计数；冷却中的节点只记错误、不累加失败，也不改启用状态。
+来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要避免未变清单重复解析。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
 
-自动复检按每个节点的 `last_probe_at` 选择到期 active 与未完成 probing，默认并发 20；`cleanup_days` 按 `disabled_at` 删除过期 dead。worker 每分钟检查一次调度条件，实际拉取 / 复检仍由配置间隔决定。
+两级通用探测使用容量 2000 的有界队列、固定 250 / 30 worker，S1 上限 500、S2 上限 50，单 IP 同时最多 2 个。S1 在 2 秒内执行合法 HTTP CONNECT 2xx / SOCKS5 无认证 CONNECT / SOCKS4 数字 IPv4 CONNECT。S2 使用严格 CA / 主机名校验的 Cloudflare trace 与 example.com 双目标 HTTPS 内容验真，region 只来自可信回显，成功仅赋 `global_ok`。`icp_ok` / `tyc_ok` 不随地域或首页成功授予。新候选首次通用失败记 dead，已有 active 保留原连续失败阈值 3；跨源失败墓碑以 15 分钟 / 1 小时 / 6 小时 / 24 小时递增，30 天摘要过期，删除 dead 节点不清墓碑。
+
+新发现节点默认 `approved=false`；显式 `PATCH /proxy-pool/{id}` 准入只改变通用授权，不增加 ICP / 天眼查能力。`require_proxy_urls(config, capability="global_ok")` 选择通用池，默认 `icp_ok` 路径与 `probe_icp_proxy` 硬拒 SOCKS4。`httpx-socks` 适配 SOCKS4 通用传输。旧的已准入 ICP 节点继续在 `SharedIcpLimiter.run('proxy:<node UUID>')` 与 `icp_http_request` 内访问备案官网，不访问通用出口回显；5 次 / 8 秒、0.4 秒完成间隔、40 全局在途与共享冷却完全保留。
+
+Hunter helper 接口统一于 `hunter.py`：URL-safe base64 编码，默认 `is_web=3`，禁止时间范围；`hunter_key_scope(key)` 返回 SHA256 引用，`acquire_hunter_slot(repo, scope)` 原子保留至少 8 秒发送槽。`hunter_request_slots` 与 `hunter_daily_budgets` 跨代理 / 子域名消费者及进程共享，先余额观察再原子预留每页积分，未知余额拒绝收费。观察余额只取较小值、崩溃预留保守计为已花；不得靠刷新 / 重启清空 ledger。049 以常用口加三运营商排除常用口的互斥长尾替代重叠全国 / ISP 语法。Track 3 提供 `get_hunter_api_key` 时自动优先读取同一加密桥接，保持旧配置兼容。
 
 ## 企业与 ICP 数据流
 
@@ -104,13 +108,15 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 ## 子域名与实时结果
 
-- 主域名最多 200 个，进程共享根域名 / DNS / HTTP 并发 5 / 64 / 20，HTTP 队列容量 40。DNS 专用线程池 64，暂时失败重试一次，持续失败报告缺口。
-- `process_root_safely` 仅将域名级 `DNSLookupError` 转为带根域名的 `[结果不完整]` 提示，避免泛解析预检异常取消整批任务；该根域名暂停，其他根域名继续。取消、租约失效、持久化错误仍向上传播；仅正常结束或明确记录域名级失败后增加已处理数，不在 finally 中计数。
-- 来源缓存默认 6 小时，旧完整性算法缓存不复用。FOFA / Hunter 仅配置 Key 后参与；达到请求额度但仍有未读页时保留候选并标记不完整。
-- DNS 先批量 upsert，HTTP 随后更新；逐跳校验公共 IP，正文只提取同主域名引用，不保存正文。
-- 关系、ICP、子域名结果与状态变更触发 PostgreSQL `NOTIFY`；API 用一条共享监听连接唤醒 SSE，15 秒保底核对，监听失败回退短轮询。
-- 企业先读快照再增量，完成校准。子域名打开先读一页，运行中按结果 ID 合并 SSE 更新；完成后服务端分页 / 筛选 / 分类总数，导出再拉全量。
-- 历史列表 / 详情互斥显示。结果表虚拟滚动，表格和导出代码延迟加载。
+- 新模块 `subdomain_engine/base.py, catalog.py, registry.py, collectors.py` 固定注册来源，AsyncIterator 逐页产出；`subdomains.py` 保留旧对外符号。目录标注支持 / 实验 / 退役，退役源不能派发，缺必填 Key 不出网。
+- `pipeline.py` 根并发 5；整根生命周期共用 4096 容量 DNS 队列、128 异步 DNS 并发，DNS 有效结果即时合批写库；数据库结果充当独立 HTTP 队列（容量 128）的持久待办。HTTP 工人数按 `min(160, max(1, distinct_healthy_tunnels * 4))` 计算，进程共享 160 上限；兼容 facade 也走相同动态路径。`ProxyPoolTransport` 按入口摘要跨客户端共享 8 连接许可，响应正文关闭才释放；同一目标 host 串行、完成后至少 0.4 秒，429 的 Retry-After 冷却不换出口绕过。来源只等待 DNS 队列反压，不等待 HTTP；完成屏障等待所有来源、DNS、正在刷写的批次与 HTTP enrichment。
+- `dns.py` 使用 dnspython 原生异步系统 resolver，读取系统配置，A / AAAA 并行、CNAME / TTL 缓存、短负缓存、singleflight、临时错误重试一次；无 getaddrinfo 线程或 Alidns HTTP。根级与实际嵌套父级按三个随机探针检测泛解析；CDN 采用版本化 CNAME 后缀证据。
+- `transport.proxy_routes` 对 pool / overseas_pool 调用 `require_proxy_urls(capability="global_ok")`，使用健康手动入口及已批准通用池，overseas_pool 加地域过滤。cn_pool 使用明确国内、已验证的手动入口与已批准 `icp_ok` 非 SOCKS4 节点；公开通用能力不提升为 ICP / 天眼查授权。地域先取已知 `region`，再取已知 `region_hint`，否则 unknown；049 保留池的 region，050 只给手动表增加 hint，不产生 SQL 列冲突。每来源 / 每页 / 测试通过 PostgreSQL `subdomain_source_state` 共享最小间隔与 429 冷却；Hunter 采集复用 `app.hunter.hunter_search` 的 URL-safe base64、无时间范围，并与代理池使用同一 `hunter:<SHA256(key)>` 发送槽。
+- HTTP 存活 / 元数据逐跳限制授权域与 80/443，先解析公共 IP，再通过代理访问该固定 IP 并保留 Host / TLS SNI，防止代理端二次 DNS 重绑定；正文有限读取，只提取范围内名字，不保存正文。
+- 来源缓存按版本与 auth_scope 区分，匿名 Netlas 不复用 Key 权限缓存；只有分页读完且无截断才缓存。来源统计在 `subdomain_run_sources` 记录结构化状态与安全错误；worker 由结构化完整性决定 partial，不依赖中文警告内容。
+- `subdomain_sources.py` Fernet 加密源级秘密，envelope 绑定 source_id；公开字段独立保存。PATCH / DELETE 原子 revision CAS，If-Match 过期 412；临时凭证测试不保存，过时测试不能覆盖新配置。旧设置与 Hunter 池统一读加密入口。
+- worker 同时核验引擎 `CollectionWarnings.incomplete` 与 `subdomain_run_sources` 的持久完整性；旧无类型警告保守判为不完整。总览就绪聚合同时核验 approved、能力、地域、停用与预算冷却，不将未批准候选计入可路由。
+- 关系、ICP、子域名结果与状态变更触发 PostgreSQL NOTIFY；SSE 按 stream_seq 合并 DNS / HTTP 更新。页面首开只读一页，完成后分页，导出再拉全量；保持列表与详情互斥。
 
 ## 主要表
 
@@ -125,9 +131,12 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 | `proxy_pool_settings` | 拉取 / 复检间隔、探测并发、失败阈值、清理天数与最近任务状态 |
 | `icp_company_queries` | 按任务与企业保存待查 / 运行 / 完整 / 不完整状态、数量、尝试与原因 |
 | `icp_egress_budgets` | 各入口请求历史、入口 / 全局冷却、在途租约 |
-| `subdomain_api_settings` | FOFA / Hunter 凭证 |
+| `subdomain_api_settings` | 旧接口兼容表；050 应用事务迁移后秘密列清空，不再作为配置真相 |
+| `subdomain_source_settings` | enabled、proxy_mode、公开字段、Fernet 密文、配置与凭证 revision、安全 last_test |
+| `subdomain_source_state` | 跨任务 / 进程每来源请求间隔与共享冷却；换 Key / 重启不清零 |
+| `subdomain_run_sources` | 每根 / 来源页数、请求、候选、缓存、覆盖、完整性与安全错误，写入校验任务租约 |
 | `icp_company_cache` | 经数量证明的完整企业 ICP 快照 |
-| `subdomain_results` / `subdomain_source_cache` | DNS / HTTP 结果与来源缓存 |
+| `subdomain_results` / `subdomain_source_cache` | DNS / HTTP 结果、sources 并集、stream_seq、CDN / 泛解析证据与按 auth_scope 隔离的完整来源缓存 |
 | `serverless_proxy_settings` | 保留历史云数据，不参与当前查询路由 |
 
 停止任务释放租约并收拢采集协程，保留已保存结果。API 不提供账号体系或租户隔离，只应部署在本机或受控私网。

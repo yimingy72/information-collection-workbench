@@ -18,7 +18,7 @@ import pytest
 import pytest_asyncio
 
 from app.icp_budget import IcpSharedRateLimited, SharedIcpLimiter, icp_http_request
-from app.repository import Repository
+from app.repository import Repository, _init_connection
 
 MIGRATIONS = Path(__file__).parents[1] / "migrations"
 MIGRATION_047 = MIGRATIONS / "047_finite_budget_timestamps.sql"
@@ -42,7 +42,7 @@ async def schema(*, migrated: bool):
     admin = await asyncpg.connect(url)
     await admin.execute(f'CREATE SCHEMA "{name}"')
     pool = await asyncpg.create_pool(
-        url, min_size=1, max_size=4, server_settings={"search_path": name}
+        url, min_size=1, max_size=4, init=_init_connection, server_settings={"search_path": name}
     )
     try:
         if migrated:
@@ -50,6 +50,11 @@ async def schema(*, migrated: bool):
         else:
             for path in sorted(MIGRATIONS.glob("*.sql")):
                 if path.name < MIGRATION_047.name:
+                    await pool.execute(path.read_text())
+            # Keep pre-047 timestamp storage but provide the current runtime's
+            # additive metadata tables, including encrypted source settings.
+            for path in sorted(MIGRATIONS.glob("*.sql")):
+                if path.name > MIGRATION_047.name:
                     await pool.execute(path.read_text())
         yield pool
     finally:

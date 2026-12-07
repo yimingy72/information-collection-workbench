@@ -91,16 +91,17 @@ http://[2001:db8::1]:8080
 
 ### Hunter 驱动的自动代理池
 
-“基础配置 → 代理池配置”同时维护两类入口：原有的手动代理（`manual_proxy_nodes`，用于首次引导和固定出口）与持久化的 Hunter 代理池（`proxy_pool_nodes`）。Hunter 代理池中的 `active` 节点会合并进 `require_proxy_urls()`，供企业数据源、ICP、子域名和 FOFA / Hunter 业务请求使用。
+“基础配置 → 代理池配置”保留手动国内引导入口与持久化代理池。迁移 `049` 增加精选来源采集与通用两级测活；新发现的节点须显式批准通用准入，不自动用于 ICP / 天眼查。既有入口保留原有路由。
 
-- Hunter API Key 与子域名数据源共用 `subdomain_api_settings.hunter_key`；响应只返回 `****` 加后四位，不返回明文。
+- Hunter API Key 与子域名数据源共用 `subdomain_source_settings` 的 Fernet 加密行，由 `repository.get_hunter_api_key()` 读取；响应只返回是否配置，不回传密钥片段。
 - 请求固定走国内出口代理；没有可用代理时拒绝拉取，不静默直连。
 - `hunter_proxy_queries` 保存多条语法，支持增删改、启停和单条立即拉取；拉取结果按 `ip:port` 去重后写入 `proxy_pool_nodes`。
 - Hunter 请求不带 `start_time` / `end_time`，优先使用每日免费积分；`40204` 会显示“Hunter 权益积分不足，已回退免费额度”的可读提示。
-- 新节点先以 `probing` 入池，逐条复用 `probe_icp_proxy()` 访问备案官网；成功转 `active` 并记录毫秒延迟，首次失败直接 `dead`。
-- 默认每天拉取一次（最小 1 小时）、每 6 小时复检 active（最小 5 分钟）、连续失败 3 次转 `dead`、dead 超过 7 天自动删除。并发探测默认 20，配置上限 20；429 遵守 `IcpSharedRateLimited` 的全局共享冷却。
+- 新发现节点经过 250 并发协议预筛（硬上限 500，2 秒、单 IP 最多 2 并发），通过者再经 30 并发严格证书 / 主机名校验与双目标 HTTPS 内容验真，仅授予 `global_ok`。CN 地域来自可信 HTTPS 回显，不代表 ICP 能力。
+- 通用健康节点每 30 分钟复检；失败墓碑跨源保留，按 15 分钟 / 1 小时 / 6 小时 / 24 小时递增冷却，30 天后回收摘要。重复采集只更新 `last_seen` 与来源关联，保留健康、错误、冷却、预算历史。
+- 旧的已准入 ICP 节点继续使用备案官网与 `SharedIcpLimiter`，默认 20 并发、6 小时复检、连续失败阈值 3、dead 清理 7 天；通用测活不会调用备案官网或触发其共享冷却。
 
-内置默认语法由迁移 `043_hunter_proxy_pool.sql` 写入；`044_remove_broad_hunter_http_syntaxes.sql` 会清理早期草稿中的过宽 HTTP 语法并补写 CONNECT 语法。语法在 `2026-12-02` 以 `is_web=3`、`page=1`、`page_size=10`、国内出口代理各实测一次（`total` 为当时的 Hunter 返回值）：
+迁移 `049_proxy_sources_and_two_stage_probe.sql` 停用下面的重叠默认语法，改用 SOCKS5 / HTTP CONNECT 常用口与三运营商长尾互斥分片，覆盖 HTTP/1.0 与 HTTP/1.1 CONNECT 变体；自定义语法保留。新语法尚未使用真实 Key 实测，不承诺命中量。下表仅为旧语法在 `2026-12-02` 的历史 total：
 
 | 语法 | 用途 | 验证 total |
 | --- | --- | ---: |
@@ -114,7 +115,22 @@ http://[2001:db8::1]:8080
 
 HTTP 语法必须用 `HTTP/1.1 200 Connection established`（CONNECT 隧道响应）识别开放代理；只用 `protocol=="http"` 会匹配数千万台普通网站，不是代理。单条语法 `total` 超过 5000 会直接拒绝拉取并报“语法过宽，疑似未过滤代理特征”，防止把库打爆。
 
-语法可在前端编辑后立即重新拉取。批量拉取按 8 秒间隔发送，避免 Hunter 429；429 不消耗免费积分。
+Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用至少 8 秒间隔。先确认免费余额再原子预留每页额度；余额未知 / 额度不足时停止，不使用权益积分兜底，不发时间范围参数。重启、余额刷新不会重置当日 ledger；未读完时保留已付费返回的候选并记录受限状态。最后一页不额外 sleep。
+
+### 精选来源管理 API
+
+默认来源：maximilianfeix、ProxyScrape v4 HTTP / SOCKS4 / SOCKS5（v3 仅故障回退）、monosans HTTP / SOCKS4 / SOCKS5、zloi HTTP / SOCKS4 / SOCKS5、vakhov SOCKS5、iplocate mixed、Roosterkid SOCKS4，以及须配置 Key / 国内引导的 Hunter。TheSpeedX、proxifly、GeoNode 默认关闭，低频备用。固定目录禁止任意 URL；抓取走已检测代理，10 秒、4 MiB 硬限制，支持 ETag / Last-Modified / 内容摘要，403 / 429 不换入口绕过。ProxyScrape 单次 2000 条和 GeoNode 最新 500 条均显式报告覆盖上限。
+
+| 方法与路由 | 用途 |
+| --- | --- |
+| `GET /api/v1/proxy-sources` | 来源配置状态、最近产出与下次刷新 |
+| `PATCH /api/v1/proxy-sources/{id}` | `enabled` / `refresh_seconds`（300–604800） |
+| `POST /api/v1/proxy-sources/{id}/refresh`、`POST /api/v1/proxy-sources/refresh-all` | 202 返回持久任务；worker 领取执行 |
+| `GET /api/v1/proxy-source-runs?limit=20`、`GET /api/v1/proxy-source-runs/{id}` | 阶段计数与各来源状态 |
+| `GET /api/v1/proxy-pool` | 保留 limit / offset / status / source，增加 protocol / region / capability / keyword 与同口径 filtered_counts；来源为多对多 `sources[]` |
+| `PATCH /api/v1/proxy-pool/{id}` | `{ "approved": true }` 显式批准已通过通用检测的节点；不会授予 ICP / 天眼查能力 |
+
+`httpx-socks>=0.10.0,<1` 提供 SOCKS4 通用传输；`require_proxy_urls(config, capability="global_ok")` 供通用消费者选路。默认业务路径排除 SOCKS4 与未获 ICP 能力的公开节点。无新增生产环境变量；隔离数据库测试可用 `PROXY_SOURCES_TEST_DATABASE_URL`（仅测试）。
 
 ## 主体列表与备案补查
 
@@ -136,9 +152,9 @@ ICP 正常 initial / ttl / uses 认证不再触发健康池收缩；route_change
 
 SSE 终态循环排空后才发 `done.final_watermark`；从运行态转终态时重放一次权威快照以覆盖低序号晚提交，客户端应按结果键幂等合并。来源异常的旧字符串警告无法证明覆盖完整，worker 保守标记 partial；结构化信息提示可显式声明 `complete=true`。
 
-离线回放：`python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`。使用真实核心调度代码、MockTransport、内存仓储与确定性时钟，分别报告核心管线、保留当前子域 HTTP 容量的整体模型、纯 ICP 冷缓存；不等同生产或全栈数据库性能验收。
+离线回放：`python scripts/benchmark_10x_replay.py --repeats 3 --output /tmp/replay.json`。使用真实企业 / ICP 调度与旧 / 新子域引擎、MockTransport、内存仓储及确定性时钟，分别报告核心管线、实际子域来源 / DNS / 动态 HTTP / 刷写全部参与的端到端、纯 ICP 冷缓存；不等同生产或全栈数据库性能验收。
 
-固定输入、原始 JSON、完整测试输出与整体未达的容量下界见 [核心回放报告](docs/SPEED_10X_CORE_REPLAY_20261207.md)。
+三轨合流的 40 出口场景 S 端到端中位数达到 11.43x、四集合 hash 一致，隔离 PostgreSQL 测试 865 passed / 0 failed / 0 skipped。固定输入、原始 JSON、测试输出及边界见 [集成验收报告](docs/INTEGRATED_10X_BENCHMARK_20261207.md)；[核心回放报告](docs/SPEED_10X_CORE_REPLAY_20261207.md) 保留 PR #22 当时固定 20 槽模型的历史结果。
 
 ICP 单页大小为 26，按“域名 + 服务备案号”去重，无域名记录使用主体字段识别。只有唯一记录数严格等于工信部 `total` 才标记完整。缺少总数、数量不符、超时或限流时保留已获取结果及未完成状态，不按默认 50 页截断。
 
@@ -148,7 +164,7 @@ ICP 每次企业尝试保留 80 秒预算，冷页面 / 热页面超时上限为
 
 每个主体的最终状态都会落库，不再只有成功路径：`pending`（排队 / 查询中）、`complete`（有备案记录）、`zero`（上游明确返回 total=0）、`failed`（补查后仍失败并附原因）。列表接口按 run_id 返回 `pending_state_count` / `complete_state_count` / `zero_state_count` / `failed_state_count` / `unknown_state_count`，五者之和等于 `all_count`；补查成功后失败计数随之下降。
 
-子域名候选必须经过 DNS 验证才入库，不按 10,000 个截断。FOFA / Hunter 仅配置后启用，只贡献候选名。最多 200 个主域名，进程共享根域名 / DNS / HTTP 并发为 5 / 64 / 20；HTTP 仅探测 80 / 443，逐跳验证公共 IP。打开任务先加载一页，运行中靠 SSE 增量，完成后按页搜索、筛选，导出时再取全量。
+子域名候选必须经过 DNS 验证才入库，不按 10,000 个截断。FOFA / Hunter 仅配置后启用，只贡献候选名。最多 200 个主域名，进程共享根域名 / DNS 并发为 5 / 128；HTTP 工人数按健康通用隧道数 ×4 动态计算，进程上限 160，每入口跨客户端最多 8 个连接（含正文读取），同一目标 host 串行且完成后至少间隔 0.4 秒，429 保持该 host 冷却、不换入口或协议重试。HTTP 仅探测 80 / 443，逐跳验证公共 IP。打开任务先加载一页，运行中靠 SSE 增量，完成后按页搜索、筛选，导出时再取全量。
 
 单个主域名的 DNS 预检持续失败时，仅暂停该主域名并记录“结果不完整”，其他主域名继续查询；取消或尚未执行完成的主域名不会计入已处理进度。DNS 预检失败不会被当作“没有泛解析”，数据库写入和任务租约故障仍会终止任务。
 
@@ -272,6 +288,40 @@ npm run build
 - [其他数据源测试结果](docs/其他数据源测试结果.md)：已移除数据源的实测封控机制与结论。
 - [设计规范](DESIGN.md)：界面与交互约定。
 
-仅在明确授权范围执行非破坏性核验，不默认开启端口扫描、AXFR 或接管检查，不通过代理轮换硬绕过 429。平台不提供公共免费代理池、云函数路由、账号体系或租户隔离。API 不回传代理密码、Cookie 或情报 Key；`.env`、备份和真实代理配置均不应提交到 Git。
+仅在明确授权范围执行非破坏性核验，不默认开启端口扫描、AXFR 或接管检查，不通过代理轮换硬绕过 429。精选来源仅增强现有代理池，不恢复旧“查询代理”模块，不提供云函数路由、账号体系或租户隔离。API 不回传代理密码、Cookie 或情报 Key；`.env`、备份和真实代理配置均不应提交到 Git。
 
 YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)；[seamoon/](seamoon/) 与旧云函数模块保留为历史实现，不参与当前部署。子域名工作流参考 OneForAll，未复制其 GPL-3.0 源码。
+
+## 子域名模块化引擎与密钥中心（迁移 050）
+
+子域名引擎位于 `app/subdomain_engine/`，保留 `app/subdomains.py` 的原有导出。来源按页流式产出，整次根域任务共用有界 DNS 队列（4096 / 128 并发）与独立 HTTP 队列（容量 128 / 动态工人数、进程上限 160）；数据库中的 DNS 结果充当 HTTP 持久待办，慢站点不会挡住下一来源。常规 DNS / SRV 的 26 次 Alidns HTTP 已替换为系统异步 DNS；不使用硬编码公共 DNS。
+
+默认启用 crt.sh、CertSpotter、HackerTarget、RapidDNS、urlscan、Wayback、DNS 记录与 SRV。IP138、查子域、Robtex、MySSL、Racent、Chaos 数据集为可选实验源；站点元数据须显式 `checks=web_metadata`。OTX 与 DNSDumpster 必须配置官方 API Key；历史失效源仅在 retired 分组说明原因，不能启用。其他测绘 / 情报源见后端目录接口，缺少必填凭证时零外网请求。子域名通用 HTTP 使用检测成功的手动入口及经两级测活、显式批准的 `global_ok` 持久池，支持通用 SOCKS4；overseas_pool 额外要求海外地域。Hunter 的 cn_pool 只接受明确国内的已验证手动入口或具有 `icp_ok` 的已批准非 SOCKS4 入口；unknown 不当作国内入口，公开通用候选不会因标注 cn 而进入 ICP / 天眼查 / Hunter。
+
+手动代理的原 POST / PUT `/api/v1/settings/manual-proxies[/{id}]` 兼容新增可选 `region_hint: cn|overseas|unknown`，由用户确认地域后设置；省略时保持原标记。不通过出口 IP 探测推断地域。
+
+049 的池节点地域列为 `region`，050 的手动入口列为 `region_hint`；读取优先采用有效 `region`，unknown / 缺省再读有效 hint，不把 unknown 当 cn。总览的 routable / ready / cooling / probing / dead / disabled 与 cn_ready / global_ready 同时覆盖两类池；未批准公开候选不计为可路由。Hunter 子域采集和代理池使用同一加密 Key 与 `hunter:<SHA256(key)>` 共享发送槽，URL-safe base64 查询不传时间范围。
+
+新增接口：
+
+- `GET /api/v1/settings/subdomain-sources`
+- `PATCH /api/v1/settings/subdomain-sources/{source_id}`（可选 `If-Match: "revision"`，冲突返回 412）
+- `DELETE /api/v1/settings/subdomain-sources/{source_id}/credentials`（幂等，可选 `include_public=true`）
+- `POST /api/v1/settings/subdomain-sources/{source_id}/test`（connectivity / credentials；临时凭证不保存；10 秒截止）
+- `POST /api/v1/settings/subdomain-sources/test-batch`（最多 5 并发）
+- `GET /api/v1/subdomain-runs/{run_id}/sources`（结构化完整性与来源统计）
+
+创建任务的原 `options` 仍有效，新增 `source_selection={mode: all_enabled|free_only|custom, source_ids: [...]}`、`dictionary=small|medium|large`、`checks=dns_only|web_metadata`；也接受这三项顶层字段。free_only 强制可选 Key 源匿名查询且缓存按权限隔离。结果接口支持 `source` 与 `http_alive=all|alive|dead`，结果可附 `cdn` / `wildcard_reason`。明确输入的子域范围不再自动扩大为注册根域。
+
+未传 source_selection 保留旧版布尔默认值；明确传入新版来源策略时，未指定的 brute_force / deep_scan / http_probe 默认 false，须显式开启，避免仅选择来源却隐式增加字典与站点请求。
+
+凭证用 Fernet 认证加密并绑定 source_id。API 只回 configured 布尔与 email / zone_id 等非秘密字段，不回明文、密文或密钥片段。PATCH 省略凭证保持原值，空串 / null / 掩码返回安全 422；显式 DELETE 清除秘密且保留 enabled 意图。旧 FOFA/Hunter 设置与 Hunter 代理池共用同一加密行，旧 PUT 的空串清除语义保留。
+
+| 变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `SUBDOMAIN_CREDENTIALS_KEY` | 无 | API / worker 共用的 Fernet 主密钥；禁止提交 Git |
+| `SUBDOMAIN_CREDENTIALS_KEY_FILE` | 无 | 主密钥文件（受限挂载）；环境密钥优先 |
+| `SUBDOMAIN_CREDENTIALS_ENV` | production | 仅显式 development / test 允许自动生成本地密钥 |
+| `SUBDOMAIN_CREDENTIALS_DEV_KEY_FILE` | ~/.local/share/asset-workbench/subdomain.key | 开发 / 测试稳定 0600 文件；多进程须共用同一路径 |
+
+生产缺密钥而需要加解密时返回清晰 503；损坏 / 错钥 / 跨源密文也返回 503，不回退旧明文。部署迁移、备份与离线基准见 [运行与排障](docs/OPERATIONS.md)。

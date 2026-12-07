@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
+import ssl
 from contextlib import AbstractAsyncContextManager
+from functools import lru_cache
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
+import certifi
 
 from app.icp_budget import IcpSharedRateLimited, retry_after_seconds
+from app.concurrency import shared_semaphore
 
 ICP_PROBE_URL = "https://beian.miit.gov.cn/"
 logger = logging.getLogger(__name__)
@@ -93,8 +98,8 @@ def parse_proxy_url(value: str) -> dict[str, Any]:
         scheme = parsed.scheme.lower()
         if scheme == "socks":
             scheme = "socks5"
-        if scheme not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname:
-            raise ValueError("代理地址必须是 HTTP(S) 或 SOCKS5://[用户名:密码@]主机:端口")
+        if scheme not in {"http", "https", "socks4", "socks5", "socks5h"} or not parsed.hostname:
+            raise ValueError("代理地址必须是 HTTP(S) 或 SOCKS4/5://[用户名:密码@]主机:端口")
         if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
             raise ValueError("代理地址不能包含路径、查询参数或片段")
         port = parsed.port
@@ -151,7 +156,7 @@ def parse_proxy_batch(content: str) -> tuple[list[dict[str, Any]], list[dict[str
     values, errors = [], []
     for line, item in numbered:
         if isinstance(item, dict):
-            item = next((item[key] for key in ("proxy_url", "socks5", "http", "https", "addr")
+            item = next((item[key] for key in ("proxy_url", "socks4", "socks5", "http", "https", "addr")
                          if isinstance(item.get(key), str) and item[key].strip()), "")
         try:
             if not isinstance(item, str) or not item.strip():
@@ -197,11 +202,22 @@ def manual_proxy_urls(config: dict[str, Any]) -> list[str]:
     ))
 
 
-def managed_proxy_urls(config: dict[str, Any]) -> list[str]:
+def proxy_region(row: dict[str, Any]) -> str:
+    """Prefer a known canonical region, then the operator's legacy hint."""
+    return next((row[key] for key in ("region", "region_hint")
+                 if row.get(key) in {"cn", "overseas"}), "unknown")
+
+
+def managed_proxy_urls(config: dict[str, Any], capability: str = "icp_ok") -> list[str]:
     """Active nodes from the persisted Hunter/manual proxy pool."""
     return list(dict.fromkeys(
         url for row in config.get("proxy_pool_nodes") or []
         if row.get("status", "active") == "active"
+        if not row.get("disabled_at")
+        if row.get("approved", True)
+        if capability != "global_ok" or not _cooldown_seconds(row)
+        if (row.get("capabilities") or {}).get(capability, row.get("source", "hunter") in {"hunter", "manual"})
+        if capability == "global_ok" or not str(row.get("url") or "").startswith("socks4:")
         if (url := str(row.get("url") or "").strip())
     ))
 
@@ -244,8 +260,20 @@ def proxy_pool_notice(config: dict[str, Any]) -> str:
     return ""
 
 
-def require_proxy_urls(config: dict[str, Any]) -> list[str]:
-    urls = list(dict.fromkeys([*manual_proxy_urls(config), *managed_proxy_urls(config)]))
+def requires_generic_probe(row: dict[str, Any]) -> bool:
+    return (row.get("scheme") == "socks4"
+            or row.get("source", "hunter") not in {"hunter", "manual"}
+            or ("capabilities" in row and not row["capabilities"].get("icp_ok", False))
+            or ("approved" in row and not row["approved"]))
+
+
+def require_proxy_urls(config: dict[str, Any], capability: str = "icp_ok") -> list[str]:
+    if capability == "global_ok":
+        config = {**config, "manual_proxies": [row for row in config.get("manual_proxies") or []
+                    if _proxy_status(row) in {"ok", "ready"} and not _cooldown_seconds(row)]}
+    urls = list(dict.fromkeys([*manual_proxy_urls(config), *managed_proxy_urls(config, capability)]))
+    if capability != "global_ok":
+        urls = [url for url in urls if not url.startswith("socks4:")]
     if not urls:
         raise ProxyPoolError(
             proxy_pool_notice(config)
@@ -275,7 +303,7 @@ def redact_proxy_url(url: str) -> str:
 
 def redact_proxy_error(exc: Exception) -> str:
     text = " ".join(str(exc).split())
-    text = re.sub(r"(?i)((?:https?|socks5h?)://)[^\s/]*@", r"\1****@", text)
+    text = re.sub(r"(?i)((?:https?|socks[45]h?)://)[^\s/]*@", r"\1****@", text)
     text = re.sub(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]*", r"\1?****", text)
     return text[:500] or type(exc).__name__
 
@@ -388,6 +416,8 @@ async def probe_egress(
     its shared page budget, so retries are never unaccounted requests.
     """
     parsed = parse_proxy_url(proxy)
+    if parsed["scheme"] == "socks4":
+        raise ProxyPoolError("SOCKS4 仅支持通用业务，不能用于 ICP/YMICP")
     connect_timeout = max(0.5, min(float(connect_timeout), 15.0))
     http_timeout = max(0.5, min(float(http_timeout), 60.0))
     attempt_count = max(1, min(int(attempts), 3))
@@ -415,6 +445,8 @@ async def probe_egress(
 
 
 async def probe_icp_proxy(proxy: str) -> int:
+    if parse_proxy_url(proxy)["scheme"] == "socks4":
+        raise ProxyPoolError("SOCKS4 仅支持通用业务，不能用于 ICP/YMICP")
     started = asyncio.get_running_loop().time()
     async with asyncio.timeout(10):
         async with httpx.AsyncClient(proxy=proxy, timeout=8, trust_env=False, follow_redirects=False) as client:
@@ -428,6 +460,41 @@ async def probe_icp_proxy(proxy: str) -> int:
     return max(0, round((asyncio.get_running_loop().time() - started) * 1000))
 
 
+@lru_cache(maxsize=1)
+def proxy_tls_context() -> ssl.SSLContext:
+    # Loading the CA bundle for every candidate/client is expensive. Contexts
+    # are shared read-only; CA and hostname validation remain mandatory.
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def proxy_http_transport(route: str, **kwargs: Any) -> httpx.AsyncBaseTransport:
+    """Generic transport; certificates and hostnames are always verified."""
+    if route.startswith("socks4://"):
+        from httpx_socks import AsyncProxyTransport
+        return AsyncProxyTransport.from_url(route, verify=proxy_tls_context(), trust_env=False, **kwargs)
+    return httpx.AsyncHTTPTransport(proxy=route, verify=proxy_tls_context(), trust_env=False, **kwargs)
+
+
+class _PermitStream(httpx.AsyncByteStream):
+    """Retain the entry permit until the caller closes the response body."""
+
+    def __init__(self, stream, permit):
+        self.stream, self.permit = stream, permit
+        self.closed = False
+
+    async def __aiter__(self):
+        async for chunk in self.stream:
+            yield chunk
+
+    async def aclose(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                await self.stream.aclose()
+            finally:
+                self.permit.release()
+
+
 class ProxyPoolTransport(httpx.AsyncBaseTransport):
     """Round-robin persistent proxy connections; retry only connection failures."""
 
@@ -436,9 +503,11 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
             raise ProxyPoolError("代理池没有可用入口")
         limits = httpx.Limits(max_connections=8, max_keepalive_connections=8, keepalive_expiry=60)
         self.transports = [
-            httpx.AsyncHTTPTransport(proxy=route, trust_env=False, limits=limits)
+            proxy_http_transport(route, limits=limits)
             for route in dict.fromkeys(routes)
         ]
+        # Shared across clients and simultaneous runs, not eight per client.
+        self.route_keys = ["proxy:http:" + hashlib.sha256(route.encode()).hexdigest() for route in dict.fromkeys(routes)]
         self.cooldown_until = [0.0] * len(self.transports)
         self.cursor = 0
 
@@ -450,10 +519,22 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
             index = (start + offset) % len(self.transports)
             if self.cooldown_until[index] > loop.time():
                 continue
+            permit = shared_semaphore(self.route_keys[index], 8)
+            await permit.acquire()
             try:
-                return await self.transports[index].handle_async_request(request)
+                response = await self.transports[index].handle_async_request(request)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
+                permit.release()
                 self.cooldown_until[index] = loop.time() + 15
+            except BaseException:
+                permit.release()
+                raise
+            else:
+                if response.is_closed:
+                    permit.release()
+                else:
+                    response.stream = _PermitStream(response.stream, permit)
+                return response
         raise httpx.ProxyError("代理池入口均连接失败或暂时冷却，请检查代理状态", request=request)
 
     async def aclose(self) -> None:

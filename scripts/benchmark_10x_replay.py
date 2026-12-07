@@ -1,10 +1,11 @@
 """Deterministic offline replay. No sockets, DNS or upstream traffic.
 
-Runs the real old/new collector, paginator, Tianyancha and ICP scheduler with
-MockTransport and an in-memory repository. Shared ICP HTTP/lease policy is a
-deterministic fixture model, NOT a PostgreSQL or production speed claim.
-The unchanged subdomain stage is reported separately at its native 20 slots;
-its modeled time must not be omitted when evaluating the whole scan target.
+Runs the real old/new enterprise/ICP code AND subdomain engines, including
+the current modular collector, DNS queues, durable HTTP feeder, HTTP probing
+and dynamic proxy transports. Only external I/O, time and repository storage
+are fixtures. PostgreSQL policy is tested separately; this is not production
+throughput. The subdomain run starts after the enterprise/ICP run completes,
+as an explicit source-run handoff; no hypothetical early-root overlap.
 """
 from __future__ import annotations
 
@@ -12,7 +13,6 @@ import argparse
 import asyncio
 from collections import Counter
 import hashlib
-import heapq
 import json
 import logging
 from pathlib import Path
@@ -30,7 +30,8 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 import httpx
-from app import collector, miit
+from app import collector, miit, proxy_pool, subdomains
+from app.subdomain_engine import dns as engine_dns, pipeline as engine_pipeline
 from app.providers import pagination, tianyancha
 from app.settings import settings
 
@@ -40,8 +41,12 @@ MANIFEST = dict(companies=1280, investment_pages=3000, icp_pages=1280, roots=70,
                 icp_warm_seconds=3.5, icp_cold_seconds=15.0, auth_uses=4,
                 auth_renewal="S: every four pages as specified in Phase 1; pure ICP: actual 20s TTL / 8s renew lead",
                 icp_page_and_http_budget="5/8s", icp_completion_gap=0.4, global_icp_leases=40,
-                native_http_slots=20, http_seconds=1.0, result_cache_hits=0, fault_seed=0,
-                keys_configured=[], source_options="fixed complete synthetic fixture; no live sources")
+                baseline_http_slots=20, candidate_http_slots="min(160, max(1, healthy_tunnels * 4))",
+                http_seconds=1.0, dns_seconds=0.001, source_http_seconds=0.05,
+                entry_connection_cap=8, target_host_completion_gap=0.4,
+                result_cache_hits=0, fault_seed=0, keys_configured=[],
+                source_options="crtsh only, complete identical CT fixture; no dictionary/deep scan/web extraction",
+                handoff="enterprise/ICP complete -> 70 persisted unique roots -> real subdomain engine -> final HTTP drain")
 
 
 class VirtualLoop(asyncio.SelectorEventLoop):
@@ -100,10 +105,57 @@ class MemoryRepo:
         self.relationships = set()
         self.arrivals = {}
         self.work = {}
+        self.subdomain_rows, self.source_stats, self.source_slots = {}, {}, {}
+        self.general_only = False
 
     async def get_runtime_config(self):
-        return {"manual_proxies": [dict(id=uuid4(), scheme="http", host=f"exit{i}.test", port=8080,
-                                        enabled=True, status="ok") for i in range(40)]}
+        return {"manual_proxies": [] if self.general_only else [
+                    dict(id=uuid4(), scheme="http", host=f"exit{i}.test", port=8080,
+                         enabled=True, status="ok", region_hint="cn") for i in range(40)],
+                "proxy_pool_nodes": [dict(url=f"http://exit{i}.test:8080", scheme="http", source="public_list",
+                    approved=True, status="active", region="overseas", stage1_ok=True, tls_ok=True,
+                    capabilities={"global_ok": True, "icp_ok": False, "tyc_ok": False}) for i in range(40)]}
+
+    async def get_subdomain_source_settings(self, sid):
+        return None
+
+    async def get_subdomain_source_cache(self, *args):
+        return None
+
+    async def set_subdomain_source_cache(self, *args, **kwargs):
+        pass  # no logical cache hits on either side
+
+    async def acquire_subdomain_source_slot(self, source, interval):
+        now = asyncio.get_running_loop().time()
+        send = max(now, self.source_slots.get(source, now))
+        self.source_slots[source] = send + interval
+        await asyncio.sleep(send - now)
+
+    async def record_subdomain_source(self, run, root, source, stats, **kwargs):
+        self.source_stats[(root, source)] = dict(stats)
+
+    async def add_subdomain_results(self, run, rows):
+        inserted = 0
+        for row in rows:
+            host = row["hostname"]
+            inserted += host not in self.subdomain_rows
+            prior = self.subdomain_rows.setdefault(host, {"id": len(self.subdomain_rows) + 1})
+            sources = set(prior.get("sources", [])) | set(row["sources"])
+            prior.update(row)
+            prior["sources"] = sorted(sources)
+        return inserted
+
+    async def add_subdomain_result(self, run, **row):
+        return bool(await self.add_subdomain_results(run, [row]))
+
+    async def subdomain_result_count(self, run):
+        return len(self.subdomain_rows)
+
+    async def subdomain_http_page(self, run, root, cursor, limit):
+        return [row for row in self.subdomain_rows.values() if row["root_domain"] == root and row["id"] > cursor][:limit]
+
+    async def update_subdomain_progress(self, *args, **kwargs):
+        pass
 
     async def upsert_entity(self, provider, external_id, name, payload):
         self.entities[(provider, external_id)] = name
@@ -163,6 +215,42 @@ class Fixture:
         self.active = self.peak = 0
         self.global_slots = asyncio.Semaphore(40)
         self.locks, self.auth, self.stamps, self.finished = {}, {}, {}, {}
+        self.source_requests = self.dns_queries = self.probe_requests = 0
+        self.http_active = self.http_peak = self.entry_peak = 0
+        self.entry_active = Counter()
+        self.expected_hosts = {f"h{host}.r{root}.example.test" for root in range(70)
+                               for host in range(143 if root < 60 else 142)}
+
+    async def resolve(self, hostname):
+        self.dns_queries += 1
+        await asyncio.sleep(MANIFEST["dns_seconds"])
+        return engine_dns.ResolvedHost(hostname, ["93.184.216.34"]) if hostname in self.expected_hosts else None
+
+    def subdomain_transport(self, route, **kwargs):
+        async def respond(request):
+            self.entry_active[route] += 1
+            self.entry_peak = max(self.entry_peak, self.entry_active[route])
+            assert self.entry_peak <= MANIFEST["entry_connection_cap"]
+            try:
+                if request.url.host == "crt.sh":
+                    self.source_requests += 1
+                    root = request.url.params["q"].removeprefix("%.")
+                    await asyncio.sleep(MANIFEST["source_http_seconds"])
+                    return httpx.Response(200, json=[{"name_value": h} for h in sorted(self.expected_hosts)
+                                                   if h.endswith("." + root)])
+                host = request.headers.get("Host", request.url.host)
+                assert host in self.expected_hosts, "unmodeled HTTP target"
+                self.probe_requests += 1
+                self.http_active += 1
+                self.http_peak = max(self.http_peak, self.http_active)
+                try:
+                    await asyncio.sleep(MANIFEST["http_seconds"])
+                    return httpx.Response(200, text="<title>Fixture</title>", headers={"content-type": "text/html"})
+                finally:
+                    self.http_active -= 1
+            finally:
+                self.entry_active[route] -= 1
+        return httpx.MockTransport(respond)
 
     def tyc_transport(self, route):
         async def respond(request):
@@ -240,23 +328,8 @@ class Fixture:
                 self.active -= 1
 
 
-def downstream_model(arrivals):
-    # Unchanged native HTTP cap, not a hypothetical 160-slot future engine.
-    lanes = [0.0] * MANIFEST["native_http_slots"]
-    heapq.heapify(lanes)
-    hosts = set()
-    for domain, arrival in sorted(arrivals.items(), key=lambda item: item[1]):
-        index = int(domain.split(".")[0][1:])
-        count = 143 if index < 60 else 142
-        for host in range(count):
-            finish = max(arrival, heapq.heappop(lanes)) + MANIFEST["http_seconds"]
-            heapq.heappush(lanes, finish)
-            hosts.add(f"h{host}.{domain}")
-    return max(lanes), hosts
-
-
 async def replay(modules, pure_icp=False):
-    tyc, icp, collect = modules
+    tyc, icp, collect, subdomain_api = modules
     tyc.reset_investment_budget()
     tyc.configure_investment_budget(None)
     fixture, repo = Fixture(pure_icp), MemoryRepo()
@@ -280,7 +353,7 @@ async def replay(modules, pure_icp=False):
                 errors = await collect.collect_run(repo, [source], collect.RunSpec(uuid4(), "company0", 2, 51, ["invest"]))
             finally:
                 await source.close()
-    end = asyncio.get_running_loop().time()
+    core_end = asyncio.get_running_loop().time()
     expected = 2546 if pure_icp else 1280
     assert not errors, errors
     assert len(repo.records) == expected and len(repo.states) == expected
@@ -289,14 +362,52 @@ async def replay(modules, pure_icp=False):
     if not pure_icp:
         assert len(repo.names) == 1280 and len(repo.relationships) == 1279
         assert len(fixture.invest_routes) == 3000
-    downstream_end, hosts = (end, set()) if pure_icp else downstream_model(repo.arrivals)
+    hosts, enrichment = set(), []
     if not pure_icp:
-        assert len(hosts) == 10000
-    return dict(core_seconds=round(end-start, 4), whole_scan_model_seconds=round(max(end, downstream_end)-start, 4),
+        # Execute actual subdomain code; do not replace it with a slot model.
+        current = subdomain_api is subdomains
+        repo.general_only = current  # candidate HTTP must actually use 049 global_ok nodes
+        options = dict(passive=True, brute_force=False, deep_scan=False, http_probe=True,
+                       checks="dns_only", source_selection={"mode": "custom", "source_ids": ["crtsh"]})
+        async def system_resolve(self, hostname):
+            return await fixture.resolve(hostname)
+        with (patch.object(proxy_pool, "proxy_http_transport", fixture.subdomain_transport),
+              patch.object(subdomain_api, "time", types.SimpleNamespace(monotonic=asyncio.get_running_loop().time)),
+              patch.object(engine_pipeline, "time", types.SimpleNamespace(monotonic=asyncio.get_running_loop().time)),
+              patch.object(subdomain_api, "resolve_hostname", fixture.resolve),
+              patch.object(engine_dns.SystemResolver, "resolve", system_resolve)):
+            if not current:
+                # Select the same CT adapter; preserve the old engine's 20
+                # HTTP slots, source pacing, DNS and result persistence flow.
+                subdomain_api.PASSIVE_SOURCES = (("crt.sh", "collect_crtsh"),)
+                subdomain_api.SOURCE_THROTTLE = subdomain_api._SourceThrottle()
+            warnings = await subdomain_api.collect_subdomains(repo, uuid4(), sorted(repo.arrivals), options, lease_id=uuid4())
+        assert not warnings and not getattr(warnings, "incomplete", False), warnings
+        if current:
+            assert len(repo.source_stats) == 70
+            assert {row["status"] for row in repo.source_stats.values()} == {"complete"}
+        hosts = set(repo.subdomain_rows)
+        assert hosts == fixture.expected_hosts and len(hosts) == 10000
+        assert fixture.probe_requests == 10000 and fixture.source_requests == 70
+        for host, row in sorted(repo.subdomain_rows.items()):
+            assert row["http_status"] == 200 and row["title"] == "Fixture"
+            sources = ["crtsh" if s == "crt.sh" else s for s in row["sources"]]
+            assert sources == ["crtsh"]
+            enrichment.append((host, row["root_domain"], sorted(row["ips"]), row["canonical_name"],
+                               row["http_url"], row["http_status"], row["title"], sources))
+        assert fixture.http_peak <= (160 if current else 20)
+    end = asyncio.get_running_loop().time()
+    return dict(core_seconds=round(core_end-start, 4), end_to_end_seconds=round(end-start, 4),
+                subdomain_seconds=round(end-core_end, 4),
                 cpu_seconds=round(time.process_time()-cpu_start, 4), peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                 verified_companies=len(repo.records), investment_pages=len(fixture.invest_routes), roots=len(repo.arrivals),
                 candidates=len(hosts), result_hash=hashlib.sha256(repr(sorted(repo.records)).encode()).hexdigest(),
                 host_hash=hashlib.sha256(repr(sorted(hosts)).encode()).hexdigest(), icp_queries=fixture.icp_queries,
+                enrichment_hash=hashlib.sha256(repr(enrichment).encode()).hexdigest(),
+                relationship_hash=hashlib.sha256(repr(sorted(repo.relationships)).encode()).hexdigest(),
+                source_http_requests=fixture.source_requests, dns_queries=fixture.dns_queries,
+                subdomain_http_requests=fixture.probe_requests, peak_subdomain_http=fixture.http_peak,
+                peak_subdomain_entry_connections=fixture.entry_peak, missed=0,
                 icp_physical_http=fixture.http_requests, max_icp_leases=fixture.peak,
                 max_investment_packets_per_exit_per_minute=fixture.invest_peak_per_minute,
                 exit_distribution=dict(Counter(fixture.invest_routes)))
@@ -315,8 +426,8 @@ def main():
     if args.repeats < 3:
         parser.error("at least three repeats are required")
     logging.disable(logging.CRITICAL)
-    old = baseline_modules()
-    new = (tianyancha, miit, collector)
+    old = (*baseline_modules(), old_module("backend/app/subdomains.py", "replay_old_subdomains"))
+    new = (tianyancha, miit, collector, subdomains)
     results = {"S": {"baseline": [], "candidate": []}, "pure_icp_cold": {"baseline": [], "candidate": []}}
     for sample in range(args.repeats):
         for label, modules in (("baseline", old), ("candidate", new)) if sample % 2 == 0 else (("candidate", new), ("baseline", old)):
@@ -325,26 +436,29 @@ def main():
                 results[scenario][label].append(run_once(modules, pure))
     comparisons = {}
     for scenario, sides in results.items():
-        assert {sample["result_hash"] for samples in sides.values() for sample in samples}.__len__() == 1
+        for metric in ("result_hash", "host_hash", "enrichment_hash", "relationship_hash"):
+            assert len({sample[metric] for samples in sides.values() for sample in samples}) == 1, metric
         comparisons[scenario] = {}
-        for metric in ("core_seconds", "whole_scan_model_seconds"):
+        for metric in ("core_seconds", "end_to_end_seconds"):
             medians = {side: statistics.median(row[metric] for row in samples) for side, samples in sides.items()}
             p95 = {side: sorted(row[metric] for row in samples)[math.ceil(len(samples) * 0.95)-1]
                    for side, samples in sides.items()}
             comparisons[scenario][metric] = {**medians, "speedup": medians["baseline"] / medians["candidate"], "p95": p95}
     core_10x = comparisons["S"]["core_seconds"]["speedup"] >= 10
-    whole_10x = comparisons["S"]["whole_scan_model_seconds"]["speedup"] >= 10
+    whole_10x = comparisons["S"]["end_to_end_seconds"]["speedup"] >= 10
     report = dict(manifest={**MANIFEST, "baseline_sha": BASELINE,
                            "pure_icp_cold": {"companies": 2546, "result_cache_hits": 0, "auth_ttl_seconds": 20,
                                              "auth_renew_lead_seconds": 8, "http_stage": False},
                            "candidate_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                            "candidate_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)),
                            "python": platform.python_version(), "platform": platform.platform(), "repeats": args.repeats,
-                           "scope": "real core code, deterministic mock I/O/in-memory repo; subdomain stage service model; no PG/production validation"},
+                           "scope": "real core + both subdomain engines/collectors/probes/transports, deterministic I/O/in-memory storage; PG tests separate, no production claim"},
                   comparisons=comparisons, core_10x_verified=core_10x, whole_scan_10x_verified=whole_10x, samples=results)
     args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps({"report": str(args.output), "comparisons": comparisons,
                       "core_10x_verified": core_10x, "whole_scan_10x_verified": whole_10x}, indent=2))
+    if not whole_10x:
+        raise SystemExit("Integrated end-to-end 10x gate failed; report retained")
 
 
 if __name__ == "__main__":

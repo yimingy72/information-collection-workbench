@@ -1,0 +1,93 @@
+{
+  "baseline": "34f8585",
+  "repeats": 3,
+  "sources": 13,
+  "http_fixture_ms": 50,
+  "http_concurrency": 20,
+  "network": "offline fixtures only",
+  "record_queries": {
+    "baseline_alidns_http_requests_per_root": 26,
+    "continuous_dns_http_requests_per_root": 0,
+    "system_dns_queries_per_root": 26
+  },
+  "workloads": [
+    {
+      "candidates_per_source": 1,
+      "medians": {
+        "baseline": {
+          "first_dns_persist_seconds": 0.17406367091462016,
+          "dns_p90_seconds": 0.6991966459900141,
+          "total_seconds": 0.8035938260145485,
+          "results": 13,
+          "missed": 0,
+          "source_union_errors": 0
+        },
+        "continuous": {
+          "first_dns_persist_seconds": 0.07623720192350447,
+          "dns_p90_seconds": 0.07511740596964955,
+          "total_seconds": 0.1467572688125074,
+          "results": 13,
+          "missed": 0,
+          "source_union_errors": 0
+        }
+      },
+      "speedup": {
+        "first_dns_persist_seconds": 2.2831854596299803,
+        "dns_p90_seconds": 9.308051003152553,
+        "total_seconds": 5.475666265234164
+      }
+    },
+    {
+      "candidates_per_source": 100,
+      "medians": {
+        "baseline": {
+          "first_dns_persist_seconds": 0.09541620803065598,
+          "dns_p90_seconds": 3.126788216177374,
+          "total_seconds": 3.6444534121546894,
+          "results": 1320,
+          "missed": 0,
+          "source_union_errors": 0
+        },
+        "continuous": {
+          "first_dns_persist_seconds": 0.0804039491340518,
+          "dns_p90_seconds": 0.1606230780016631,
+          "total_seconds": 3.4957052101381123,
+          "results": 1320,
+          "missed": 0,
+          "source_union_errors": 0
+        }
+      },
+      "speedup": {
+        "first_dns_persist_seconds": 1.1867104670639412,
+        "dns_p90_seconds": 19.466618714310776,
+        "total_seconds": 1.0425517007513057
+      }
+    },
+    {
+      "candidates_per_source": 800,
+      "medians": {
+        "baseline": {
+          "first_dns_persist_seconds": 0.3330597809981555,
+          "dns_p90_seconds": 26.314173340098932,
+          "total_seconds": 29.31544280005619,
+          "results": 10560,
+          "missed": 0,
+          "source_union_errors": 0
+        },
+        "continuous": {
+          "first_dns_persist_seconds": 0.36902173212729394,
+          "dns_p90_seconds": 2.7283722769934684,
+          "total_seconds": 28.795977676985785,
+          "results": 10560,
+          "missed": 0,
+          "source_union_errors": 0
+        }
+      },
+      "speedup": {
+        "first_dns_persist_seconds": 0.9025478772704546,
+        "dns_p90_seconds": 9.644641811525755,
+        "total_seconds": 1.0180395029089624
+      }
+    }
+  ]
+}
