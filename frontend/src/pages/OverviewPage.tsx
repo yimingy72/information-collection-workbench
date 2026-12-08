@@ -1,14 +1,16 @@
 import { useState } from "react";
 import {
   ArrowRightOutlined,
+  CheckOutlined,
   ClockCircleOutlined,
   GlobalOutlined,
   RadarChartOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
 } from "@ant-design/icons";
-import { Button, Input, Progress, Segmented, Skeleton } from "antd";
+import { Alert, Button, Input, Progress, Segmented, Skeleton } from "antd";
 import type { ScanSeed } from "../components/NewScanDrawer";
+import { getSettings } from "../api";
 import {
   Blank,
   HealthBar,
@@ -21,16 +23,24 @@ import {
   taskPath,
 } from "../components/ui";
 import { formatDate, formatDuration } from "../formatters";
-import type { useResource } from "../hooks/useResource";
+import { useResource } from "../hooks/useResource";
 import type { Overview } from "../types";
 
 const phaseLabel: Record<string, string> = {
   investment: "企业股权穿透",
+  investment_retry: "股权补查",
   icp: "ICP 备案查询",
   collecting: "多源采集",
   resolving: "DNS 解析",
   probing: "HTTP 存活探测",
+  queued: "排队等待",
+  completed: "已完成",
+  scanning: "扫描中",
+  persisting: "结果落库",
 };
+
+const phaseText = (phase?: string) =>
+  (phase && phaseLabel[phase]) || "阶段未知";
 
 export function OverviewPage({
   resource,
@@ -42,15 +52,16 @@ export function OverviewPage({
   onNewScan: (seed: ScanSeed) => void;
 }) {
   const { data, loading, error, reload } = resource;
+  const settings = useResource(getSettings);
   const [kind, setKind] = useState<"collection" | "subdomain">("collection");
   const [target, setTarget] = useState("");
   const ready = (data?.proxies.ready ?? 0) > 0;
+  const readyCount = data?.proxies.ready ?? 0;
+  const notice = settings.data?.proxy_pool_notice;
   return (
     <div className="page overview-page">
       <PageHeading
-        eyebrow="WORKSPACE OVERVIEW"
         title="从线索，到清晰的资产全貌"
-        description="发起情报扫描，跟踪每个阶段，让发现有据可循。"
         actions={
           <Button
             type="text"
@@ -114,9 +125,6 @@ export function OverviewPage({
             开始扫描
           </Button>
         </form>
-        <div className="quick-hint">
-          按 Enter 配置扫描参数 <span>·</span> 仅对已授权目标执行非破坏性查询
-        </div>
       </section>
       <div className="metric-strip">
         <button onClick={() => onNavigate("tasks?status=running")}>
@@ -129,7 +137,7 @@ export function OverviewPage({
             <i className="live-dot" /> 实时追踪作业进度
           </em>
         </button>
-        <button onClick={() => onNavigate("tasks?status=succeeded")}>
+        <button onClick={() => onNavigate("tasks?status=succeeded&range=today")}>
           <span>今日完成</span>
           <strong>
             {number(data?.runs.succeeded_today)}
@@ -160,7 +168,9 @@ export function OverviewPage({
         </button>
       </div>
       {data?.degraded && (
-        <p className="muted">当前使用兼容汇总；未提供的全局统计以 — 显示。</p>
+        <p className="muted">
+          统计服务暂不可用，已展示基础数据；历史任务与代理信息仍可查看。
+        </p>
       )}
       <div className="overview-columns">
         <div className="overview-primary">
@@ -200,35 +210,41 @@ export function OverviewPage({
                       <TaskStatus status={run.status} />
                     </div>
                     <div className="active-run-meta">
-                      <span>{phaseLabel[run.phase] ?? "阶段统计中"}</span>
+                      <span>{phaseText(run.phase)}</span>
                       <span className="numeric">
                         {run.rate_per_min == null
                           ? "速率统计中"
-                          : `${Math.round(run.rate_per_min)} ${run.kind === "collection" ? "家" : "主机"}/分`}
+                          : `${Math.round(run.rate_per_min)} ${run.kind === "collection" ? "家" : "根域"}/分`}
                       </span>
                       <span>
                         <ClockCircleOutlined />{" "}
-                        {Math.round(run.elapsed_ms / 1000)} 秒
+                        {formatDuration(run.started_at)}
                       </span>
                     </div>
-                    <div className="run-progress">
-                      <Progress
-                        percent={
-                          run.total
-                            ? Math.min(
-                                100,
-                                Math.round((run.progress / run.total) * 100),
-                              )
-                            : 0
-                        }
-                        showInfo={false}
-                        strokeWidth={4}
-                      />
-                      <span>
-                        {number(run.progress)} /{" "}
-                        {run.total == null ? "发现中" : number(run.total)}
-                      </span>
-                    </div>
+                    {run.total == null ? (
+                      <div className="run-progress run-progress-unknown">
+                        <span className="live-dot" />
+                        <span>
+                          已完成 {number(run.progress)}{" "}
+                          {run.kind === "collection" ? "家企业" : "个根域"}{" "}
+                          · 总量随发现增长
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="run-progress">
+                        <Progress
+                          percent={Math.min(
+                            100,
+                            Math.round((run.progress / run.total) * 100),
+                          )}
+                          showInfo={false}
+                          strokeWidth={4}
+                        />
+                        <span>
+                          {number(run.progress)} / {number(run.total)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <ArrowRightOutlined className="muted" />
                 </button>
@@ -300,22 +316,41 @@ export function OverviewPage({
             }
           >
             <HealthBar health={data?.proxies} />
+            {notice && !ready && (
+              <Alert
+                className="health-notice"
+                type="warning"
+                showIcon
+                title="代理池状态"
+                description={notice}
+                action={
+                  <Button size="small" href="#proxies">
+                    前往代理池
+                  </Button>
+                }
+              />
+            )}
             <div className="panel-footnote">
               {data?.proxies.last_probe_at
                 ? `最近探测 ${formatDate(data.proxies.last_probe_at).slice(11, 19)}`
                 : "尚未探测"}
-              <span>池内恢复 · 无直连回退</span>
             </div>
           </Panel>
+          {(!ready || !data?.recent_runs.length) && (
           <Panel title="开始你的情报工作流" className="guide-panel">
             <ol className="guide-list">
-              <li>
-                <span>01</span>
+              <li className={ready ? "guide-complete" : undefined}>
+                <span>{ready ? <CheckOutlined /> : "01"}</span>
                 <div>
                   <a href="#proxies">
-                    准备可用代理 <ArrowRightOutlined />
+                    {ready ? "代理已就绪" : "准备可用代理"}{" "}
+                    <ArrowRightOutlined />
                   </a>
-                  <p>添加入口并检测，通过后即可发起查询。</p>
+                  <p>
+                    {ready
+                      ? `已就绪（${readyCount} 个可用）`
+                      : "添加入口并检测，通过后即可发起查询。"}
+                  </p>
                 </div>
               </li>
               <li>
@@ -338,6 +373,7 @@ export function OverviewPage({
               </li>
             </ol>
           </Panel>
+          )}
         </aside>
       </div>
       <div className="data-timestamp">

@@ -188,7 +188,16 @@ async def test_new_routes_validation_revision_catalog_and_telemetry(repo):
         assert (await client.patch("/api/v1/settings/subdomain-sources/no-such-source", json={})).status_code == 404
         repo.rows["hunter"]["credentials_ciphertext"] = b"damaged"
         response = await client.get("/api/v1/settings/subdomain-sources")
-        assert response.status_code == 503 and response.json()["error"]["code"] == "CREDENTIALS_CORRUPTED"
+        assert response.status_code == 200
+        items = {item["id"]: item for item in response.json()["items"]}
+        assert not items["hunter"]["configured"]
+        assert items["hunter"]["credential_error"]["code"] == "CREDENTIALS_CORRUPTED"
+        assert items["hunter"]["blocked_reason"] == "credentials_corrupted"
+        # The damage is scoped to hunter; a free source is still listed normally.
+        assert items["crtsh"]["credential_error"] is None
+        response = await client.delete("/api/v1/settings/subdomain-sources/hunter/credentials")
+        assert response.status_code == 200 and response.json()["cleared_fields"] == ["api_key"]
+        assert repo.rows["hunter"]["credentials_ciphertext"] is None
 
 
 @pytest.mark.asyncio
@@ -471,3 +480,117 @@ async def test_test_deadline_is_strict_and_result_error_is_safe(repo, monkeypatc
     monkeypatch.setattr(module.asyncio, "timeout", short_timeout)
     result = await SubdomainSourceService(repo).test("crtsh", {"mode": "connectivity"})
     assert durations == [10] and not result["ok"] and result["error"]["code"] == "TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_missing_master_key_never_breaks_catalog_legacy_or_selection(monkeypatch, repo):
+    service = SubdomainSourceService(repo)
+    await service.patch("hunter", {"enabled": True, "credentials": {"api_key": "unreadable-fixture"}})
+    monkeypatch.delenv("SUBDOMAIN_CREDENTIALS_KEY", raising=False)
+    monkeypatch.delenv("SUBDOMAIN_CREDENTIALS_KEY_FILE", raising=False)
+    monkeypatch.setenv("SUBDOMAIN_CREDENTIALS_ENV", "production")
+
+    catalog = await service.list()
+    assert catalog["items"] and len(catalog["items"]) == len(CATALOG)
+    hunter = next(item for item in catalog["items"] if item["id"] == "hunter")
+    assert not hunter["configured"]
+    assert hunter["credential_error"]["code"] == "CREDENTIALS_KEY_UNAVAILABLE"
+    assert hunter["blocked_reason"] == "credentials_key_unavailable"
+    assert next(item for item in catalog["items"] if item["id"] == "crtsh")["credential_error"] is None
+
+    legacy = await service.legacy_settings()
+    assert legacy["hunter_key"] == "" and legacy["fofa_key"] == ""
+    assert legacy["credential_error"]["code"] == "CREDENTIALS_KEY_UNAVAILABLE"
+
+    config = await repo.get_runtime_config()
+    selected, skipped = await service.select(
+        {"source_selection": {"mode": "custom", "source_ids": ["hunter", "crtsh"]}}, config
+    )
+    assert "hunter" not in selected and "crtsh" in selected
+    assert {"source_id": "hunter", "reason": "credentials_key_unavailable"} in skipped
+
+
+@pytest.mark.asyncio
+async def test_select_reuses_loaded_config_and_single_source_failure_is_isolated(monkeypatch, repo):
+    service = SubdomainSourceService(repo)
+    await service.patch("netlas", {"enabled": True, "credentials": {"api_key": "select-fixture"}})
+    config = await repo.get_runtime_config()
+    calls = 0
+
+    async def unexpected():
+        nonlocal calls
+        calls += 1
+        raise AssertionError("select must reuse the caller's runtime config")
+
+    monkeypatch.setattr(repo, "get_runtime_config", unexpected)
+    selected, skipped = await service.select(
+        {"source_selection": {"mode": "custom", "source_ids": ["netlas"]}}, config
+    )
+    assert selected == ["netlas"] and skipped == [] and calls == 0
+
+    original = SubdomainSourceService.load_safe
+    seen = 0
+
+    async def flaky(instance, source_id):
+        nonlocal seen
+        if source_id == "netlas":
+            seen += 1
+            if seen == 2:
+                spec = get_spec(source_id)
+                return spec, default_settings(spec), {}, SourceFailure(
+                    "CREDENTIALS_CORRUPTED", "凭证密文损坏、主密钥不匹配或来源绑定无效，请恢复密钥或重新配置")
+        return await original(instance, source_id)
+
+    monkeypatch.setattr(SubdomainSourceService, "load_safe", flaky)
+
+    class PipelineRepo(SourceRepo):
+        def __init__(self):
+            super().__init__()
+            self.stats, self.progress = [], []
+
+        async def set_subdomain_source_selection(self, *args, **kwargs):
+            pass
+
+        async def record_subdomain_source(self, run_id, root, source_id, stats, *, lease_id):
+            self.stats.append((root, source_id, dict(stats)))
+
+        async def update_subdomain_progress(self, *args, **kwargs):
+            self.progress.append(args)
+
+    runtime = PipelineRepo()
+    options = {"passive": True, "brute_force": False, "http_probe": False,
+               "source_selection": {"mode": "custom", "source_ids": ["netlas"]}}
+    from app.subdomain_engine import pipeline as engine
+    notes = await engine.collect_subdomains(
+        runtime, runtime.run_id, ["example.com"], options, lease_id=uuid4())
+    assert notes.incomplete
+    assert any("netlas" in note for note in notes)
+    failed = next(stats for root, sid, stats in runtime.stats if sid == "netlas" and stats["status"] == "failed")
+    assert failed["error"]["code"] == "CREDENTIALS_CORRUPTED"
+    assert runtime.progress and runtime.progress[-1][-1] == "completed"
+
+
+def test_catalog_descriptions_are_product_copy_not_development_notes():
+    markers = ("本轮", "直连", "国内代理 A", "需页面结构断言", "验证分页后再默认启用", "待核验")
+    for spec in CATALOG.values():
+        description = spec.description
+        assert not any(marker in description for marker in markers), (spec.id, description)
+        assert description.strip() and description == description.strip()
+
+
+def test_http_log_filter_never_labels_proxy_or_hunter_requests_as_subdomain(caplog):
+    import logging
+    from app.subdomain_engine import transport
+    caplog.set_level(logging.INFO)
+    logging.getLogger("httpx").info('HTTP Request: GET https://proxy.test/list?token=synthetic-secret')
+    assert "HTTP 请求" in caplog.text
+    assert "子域名" not in caplog.text
+    assert "synthetic-secret" not in caplog.text
+    caplog.clear()
+    token = transport._http_log_scope.set("子域名来源")
+    try:
+        logging.getLogger("httpx").info('HTTP Request: GET https://api.example.test/?key=synthetic-secret')
+    finally:
+        transport._http_log_scope.reset(token)
+    assert "子域名来源 HTTP 请求" in caplog.text
+    assert "synthetic-secret" not in caplog.text

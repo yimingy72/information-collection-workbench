@@ -94,6 +94,10 @@ class Settings(BaseSettings):
     # looking like a scraper while still bounding staleness.
     manual_tyc_recheck_seconds: int = Field(default=21600, ge=900, le=86400)
     manual_tyc_recheck_jitter_seconds: int = Field(default=1800, ge=0, le=7200)
+    # Manual proxy entries are server-side dial targets. Loopback, link-local,
+    # cloud metadata and private ranges are rejected unless an operator has a
+    # legitimate private-network proxy and opts in explicitly.
+    proxy_allow_private_endpoints: bool = False
     hunter_daily_max_points: int = Field(default=500, ge=10, le=5000)
     # proxy requires a verified cn manual proxy. direct is an explicit opt-in
     # for a host whose own public egress is already in China; it never falls

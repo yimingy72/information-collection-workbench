@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { App, Button, Popconfirm, Skeleton, Space, Typography } from "antd";
+import { useMemo, useState } from "react";
+import { App, Button, Popconfirm, Skeleton, Space } from "antd";
 import {
   ArrowLeftOutlined,
   DownloadOutlined,
@@ -23,12 +23,136 @@ import {
   TaskStatus,
   errorText,
   isTerminal,
+  number,
+  safeStorage,
 } from "../components/ui";
-import { exportQuery, exportSubdomains } from "../export";
-import { formatDate, formatDuration } from "../formatters";
+import {
+  exportPlan,
+  exportQuery,
+  exportSubdomains,
+  type ExportMode,
+} from "../export";
+import {
+  formatDate,
+  formatDuration,
+  formatPercent,
+  providerLabel,
+} from "../formatters";
 import { useTaskStream } from "../hooks/useTaskStream";
 import type { HistoryKind, Run, SubdomainRun } from "../types";
 import type { ScanSeed } from "../components/NewScanDrawer";
+
+const dictionaryLabel: Record<string, string> = {
+  small: "小型",
+  medium: "中型",
+  large: "大型",
+};
+
+/**
+ * Backend worker errors are useful for operators but leak environment keys to
+ * end users. Map the known internal identifiers to an actionable sentence and
+ * keep the original text behind an explicit disclosure.
+ */
+export function humanizeTaskNote(value: string) {
+  if (value.includes("SUBDOMAIN_CREDENTIALS_KEY"))
+    return "子域名凭据未配置：请联系管理员为 API 与 worker 配置相同的主密钥，然后重新创建扫描任务。";
+  if (value.includes("HUNTER_EGRESS_MODE"))
+    return "Hunter 出口模式与当前部署不一致，请联系管理员检查服务端配置。";
+  return value;
+}
+
+function RecipeChips({
+  run,
+  kind,
+}: {
+  run: Run | SubdomainRun;
+  kind: HistoryKind;
+}) {
+  if (kind === "collection") {
+    const value = run as Run;
+    const providers = value.providers?.length
+      ? value.providers
+      : value.provider
+        ? [value.provider]
+        : [];
+    return (
+      <div className="recipe-chips" aria-label="扫描配方">
+        <span className="recipe-chip">深度 {value.depth} 层</span>
+        <span className="recipe-chip">
+          持股 ≥{formatPercent(value.holding_percent)}
+        </span>
+        {providers.map((provider) => (
+          <span className="recipe-chip" key={provider}>
+            {providerLabel(provider)}
+          </span>
+        ))}
+        <span className="recipe-chip">
+          {value.include_branches ? "含分支机构" : "不含分支机构"}
+        </span>
+        <span className="recipe-chip">
+          ICP 缓存 {number(value.icp_cache_hits)} / 实时{" "}
+          {number(value.icp_live_queries)}
+        </span>
+      </div>
+    );
+  }
+  const value = run as SubdomainRun;
+  return (
+    <div className="recipe-chips" aria-label="扫描配方">
+      <span className="recipe-chip">根域 {value.domains.length} 个</span>
+      <span className="recipe-chip">
+        被动源 {value.options.passive ? "开启" : "关闭"}
+      </span>
+      <span className="recipe-chip">
+        DNS 字典{" "}
+        {value.options.brute_force
+          ? dictionaryLabel[value.options.dictionary ?? "small"] ?? "开启"
+          : "关闭"}
+      </span>
+      <span className="recipe-chip">
+        变体衍生 {value.options.deep_scan ? "开启" : "关闭"}
+      </span>
+      <span className="recipe-chip">
+        HTTP 探测 {value.options.http_probe ? "开启" : "关闭"}
+      </span>
+      <span className="recipe-chip">
+        站点元数据 {value.options.checks === "web_metadata" ? "开启" : "关闭"}
+      </span>
+    </div>
+  );
+}
+
+function TaskNotes({ values }: { values: string[] }) {
+  const [open, setOpen] = useState(false);
+  const notes = useMemo(
+    () =>
+      values.map((text) => ({ text, human: humanizeTaskNote(text) })),
+    [values],
+  );
+  if (!notes.length) return null;
+  const hasRaw = notes.some((note) => note.human !== note.text);
+  return (
+    <div className="task-issue">
+      <Pill tone="warning">任务说明与来源</Pill>
+      <div className="task-issue-body">
+        {notes.map((note, index) => (
+          <p key={index}>{note.human}</p>
+        ))}
+        {hasRaw && (
+          <button
+            className="text-link"
+            onClick={() => setOpen((value) => !value)}
+          >
+            {open ? "收起技术原文" : "查看技术原文"}
+          </button>
+        )}
+        {open && (
+          <pre className="task-raw">{notes.map((note) => note.text).join("\n\n")}</pre>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function TaskDetailPage({
   kind,
@@ -45,21 +169,40 @@ export default function TaskDetailPage({
   const stream = useTaskStream(kind, id);
   const [busy, setBusy] = useState(false);
   const { run, query, results, pipeline, connection, error } = stream;
-  const ended = run && isTerminal(run.status);
+  const ended = !!run && isTerminal(run.status);
+  const plan = exportPlan(run?.status ?? "queued");
   const retryOf =
     kind === "collection" ? (run as Run | undefined)?.icp_retry_of : undefined;
-  const exportAll = async () => {
+  const pipelineAge = pipeline
+    ? Date.now() - Date.parse(pipeline.observed_at)
+    : 0;
+  const stale =
+    connection === "reconnecting" ||
+    (!!run && !ended && pipelineAge > 15000);
+  const notes = useMemo(
+    () =>
+      [...new Set([run?.error, ...(query?.source_errors ?? [])].filter(
+        (value): value is string => !!value && !!value.trim(),
+      ))],
+    [run?.error, query?.source_errors],
+  );
+  const exportAll = async (mode: ExportMode, success: string) => {
     setBusy(true);
     try {
-      if (kind === "collection") exportQuery(await getQuery(id));
+      const options = {
+        partial: mode !== "complete",
+        status: run?.status,
+        mode,
+      };
+      if (kind === "collection") exportQuery(await getQuery(id), options);
       else {
         const [next, all] = await Promise.all([
           getSubdomainRun(id),
-          getAllSubdomainResults(id),
+          getAllSubdomainResults(id, { allowPartial: mode !== "complete" }),
         ]);
-        exportSubdomains(next, all.items);
+        exportSubdomains(next, all.items, options);
       }
-      message.success("完整 Excel 已导出");
+      message.success(success);
     } catch (error) {
       message.error(errorText(error));
     } finally {
@@ -87,7 +230,7 @@ export default function TaskDetailPage({
           size="small"
           icon={<ArrowLeftOutlined />}
           onClick={() =>
-            onNavigate(sessionStorage.getItem("tasks-return") ?? "tasks")
+            onNavigate(safeStorage.getSession("tasks-return") ?? "tasks")
           }
         >
           返回任务列表
@@ -95,49 +238,46 @@ export default function TaskDetailPage({
         {retryOf && <a href={`#tasks/collection/${retryOf}`}>返回原任务 →</a>}
       </div>
       <PageHeading
-        eyebrow={
-          kind === "collection"
-            ? "ENTERPRISE → ICP SCAN"
-            : "SUBDOMAIN INTELLIGENCE SCAN"
-        }
         title={
           run
             ? kind === "collection"
               ? (run as Run).keyword
               : (run as SubdomainRun).title ||
                 (run as SubdomainRun).domains.join("、")
-            : "正在加载扫描"
+            : error
+              ? "无法加载任务"
+              : "正在加载扫描"
         }
         description={
           run && (
-            <span className="detail-meta">
-              <TaskStatus status={run.status} />
-              <Pill
-                tone={
-                  connection === "live"
-                    ? "success"
-                    : connection === "reconnecting"
-                      ? "warning"
-                      : "neutral"
-                }
-                pulse={connection === "live"}
-              >
-                {connection === "live"
-                  ? "实时同步"
-                  : connection === "ended"
-                    ? "已结束"
-                    : connection === "reconnecting"
-                      ? "重连中"
-                      : "连接中"}
-              </Pill>
-              <span>
-                耗时{" "}
-                {pipeline
-                  ? `${Math.round(pipeline.elapsed_ms / 1000)} 秒`
-                  : formatDuration(run.started_at, run.finished_at)}
+            <div className="detail-description">
+              <span className="detail-meta">
+                <TaskStatus status={run.status} />
+                <Pill
+                  tone={
+                    connection === "live"
+                      ? "success"
+                      : connection === "reconnecting"
+                        ? "warning"
+                        : "neutral"
+                  }
+                  pulse={connection === "live"}
+                >
+                  {connection === "live"
+                    ? "实时同步"
+                    : connection === "ended"
+                      ? "已结束"
+                      : connection === "reconnecting"
+                        ? "重连中"
+                        : "连接中"}
+                </Pill>
+                <span>
+                  耗时 {formatDuration(run.started_at, run.finished_at)}
+                </span>
+                <span>{formatDate(run.created_at)}</span>
               </span>
-              <span>{formatDate(run.created_at)}</span>
-            </span>
+              <RecipeChips run={run} kind={kind} />
+            </div>
           )
         }
         actions={
@@ -157,9 +297,9 @@ export default function TaskDetailPage({
               icon={<DownloadOutlined />}
               loading={busy}
               disabled={!run}
-              onClick={() => void exportAll()}
+              onClick={() => void exportAll(plan.mode, plan.success)}
             >
-              导出完整 Excel
+              {plan.label}
             </Button>
           </Space>
         }
@@ -173,23 +313,12 @@ export default function TaskDetailPage({
             <CopyCell value={id} mono />
             {retryOf && <Pill tone="info">备案补查任务</Pill>}
           </div>
-          {run.error && (
-            <div className="task-issue">
-              <Pill tone="warning">任务说明</Pill>
-              <Typography.Paragraph key={id} style={{ marginBottom: 0 }} ellipsis={{
-                rows: 2,
-                expandable: "collapsible",
-                symbol: (expanded) => expanded ? "收起" : "展开全部",
-              }}>
-                {run.error}
-              </Typography.Paragraph>
-            </div>
-          )}
+          <TaskNotes values={notes} />
           <PipelineMonitor
             pipeline={pipeline}
             kind={kind}
             run={run}
-            stale={connection === "reconnecting"}
+            stale={stale}
           />
           {kind === "collection" && query ? (
             <CollectionResults
@@ -203,14 +332,6 @@ export default function TaskDetailPage({
               streamed={results}
             />
           ) : null}
-          {!!query?.source_errors.length && (
-            <div className="source-errors">
-              <Pill tone="warning">来源说明</Pill>
-              {query.source_errors.map((value, index) => (
-                <p key={index}>{value}</p>
-              ))}
-            </div>
-          )}
         </>
       )}
     </div>

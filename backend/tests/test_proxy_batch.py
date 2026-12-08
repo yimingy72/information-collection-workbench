@@ -10,7 +10,7 @@ from app.proxy_pool import parse_proxy_batch
 
 
 def test_batch_accepts_text_and_hunter_json_without_interpreting_metadata():
-    text = '# note\nhttp://user:p%40ss@proxy.test:8080\n\nsocks5://[2001:db8::1]:1080\n'
+    text = '# note\nhttp://user:p%40ss@proxy.test:8080\n\nsocks5://[2606:4700:4700::1111]:1080\n'
     values, errors = parse_proxy_batch(text)
     assert errors == []
     assert [v['scheme'] for v in values] == ['http', 'socks5']

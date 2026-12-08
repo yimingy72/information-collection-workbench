@@ -163,11 +163,12 @@ class HunterProxyPoolService:
         return await self.repo.get_proxy_pool_settings()
 
     async def balance(self) -> dict[str, Any]:
-        settings = await self.settings()
-        key = str(settings.get("hunter_key") or "").strip()
+        stored = await self.settings()
+        egress = settings.hunter_egress_mode
+        key = str(stored.get("hunter_key") or "").strip()
         if not key:
             return {"configured": False, "rest_free_point": None,
-                    "day_free_point": None, "rest_equity_point": None}
+                    "day_free_point": None, "rest_equity_point": None, "egress": egress}
         try:
             async with self._hunter_client() as client:
                 await acquire_hunter_slot(self.repo, hunter_key_scope(key))
@@ -183,7 +184,7 @@ class HunterProxyPoolService:
             raise HunterProxyPoolError(str(exc)) from exc
         except (httpx.HTTPError, OSError) as exc:
             raise HunterProxyPoolError(_safe_error(exc)) from None
-        return {"configured": True, **points}
+        return {"configured": True, **points, "egress": egress}
 
     async def fetch_query(
         self,

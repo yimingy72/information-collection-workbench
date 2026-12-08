@@ -97,6 +97,12 @@ services:
       ICP_PROBE_CONCURRENCY: ${ICP_PROBE_CONCURRENCY:-20}
       ICP_PROBE_CONNECT_TIMEOUT_SECONDS: ${ICP_PROBE_CONNECT_TIMEOUT_SECONDS:-3}
       ICP_PROBE_HTTP_TIMEOUT_SECONDS: ${ICP_PROBE_HTTP_TIMEOUT_SECONDS:-8}
+      # Optional FOFA/Hunter credential master key shared by API and worker.
+      # Empty is valid: enterprise/ICP/proxy paths keep running and only a
+      # previously stored ciphertext degrades to "reconfigure this source".
+      SUBDOMAIN_CREDENTIALS_KEY: ${SUBDOMAIN_CREDENTIALS_KEY:-}
+      SUBDOMAIN_CREDENTIALS_KEY_FILE: ${SUBDOMAIN_CREDENTIALS_KEY_FILE:-}
+      SUBDOMAIN_CREDENTIALS_ENV: ${SUBDOMAIN_CREDENTIALS_ENV:-production}
     ports:
     - 127.0.0.1:8000:8000
     extra_hosts:
@@ -174,6 +180,10 @@ services:
       ICP_PROBE_CONCURRENCY: ${ICP_PROBE_CONCURRENCY:-20}
       ICP_PROBE_CONNECT_TIMEOUT_SECONDS: ${ICP_PROBE_CONNECT_TIMEOUT_SECONDS:-3}
       ICP_PROBE_HTTP_TIMEOUT_SECONDS: ${ICP_PROBE_HTTP_TIMEOUT_SECONDS:-8}
+      # Must match the api service byte-for-byte (or use the same 0600 file).
+      SUBDOMAIN_CREDENTIALS_KEY: ${SUBDOMAIN_CREDENTIALS_KEY:-}
+      SUBDOMAIN_CREDENTIALS_KEY_FILE: ${SUBDOMAIN_CREDENTIALS_KEY_FILE:-}
+      SUBDOMAIN_CREDENTIALS_ENV: ${SUBDOMAIN_CREDENTIALS_ENV:-production}
     extra_hosts:
     - host.docker.internal:host-gateway
     restart: unless-stopped

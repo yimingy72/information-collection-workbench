@@ -242,7 +242,7 @@ export type SubdomainRun = {
   finished_at?: string | null;
   pipeline?: Pipeline;
   selected_sources?: string[];
-  skipped_sources?: string[];
+  skipped_sources?: Array<{ source_id: string; reason: string }>;
 };
 
 export type SubdomainRunList = {

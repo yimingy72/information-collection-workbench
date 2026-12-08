@@ -4,7 +4,6 @@ import {
   ApiOutlined,
   ApartmentOutlined,
   AppstoreOutlined,
-  ArrowUpOutlined,
   DatabaseOutlined,
   MenuFoldOutlined,
   MenuOutlined,
@@ -42,7 +41,12 @@ export function AppShell({
   const mobile = !screens.lg;
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const selected = page.startsWith("tasks") ? "tasks" : page.split("?")[0];
+  const selected =
+    page.split("?")[0] === "not-found"
+      ? ""
+      : page.startsWith("tasks")
+        ? "tasks"
+        : page.split("?")[0];
   const items = [
     {
       type: "group" as const,
@@ -100,12 +104,7 @@ export function AppShell({
           </div>
           {menu}
           <div className="sidebar-footer">
-            {!collapsed && (
-              <>
-                <Pill tone="success">工作空间已就绪</Pill>
-                <p>所有 HTTP 查询均通过代理池</p>
-              </>
-            )}
+            {!collapsed && <Pill tone="success">工作空间已就绪</Pill>}
             <Button
               type="text"
               block
@@ -175,12 +174,6 @@ export function AppShell({
           </div>
         </Layout.Header>
         <Layout.Content className="app-main">{children}</Layout.Content>
-        <footer className="app-footer">
-          <span>情报工作台 · 授权范围内，完整性优先</span>
-          <a href="#overview">
-            <ArrowUpOutlined /> 返回总览
-          </a>
-        </footer>
       </Layout>
       <Drawer
         title="情报工作台"

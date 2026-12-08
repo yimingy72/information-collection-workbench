@@ -10,6 +10,54 @@ type ExportSheet = {
   widths?: number[]
 }
 
+export type ExportMode = 'complete' | 'snapshot' | 'partial'
+
+export type ExportOptions = {
+  /** Prefix the workbook name with -partial and add an evidence sheet. */
+  partial?: boolean
+  status?: string
+  mode?: ExportMode
+}
+
+const TERMINAL = new Set(['succeeded', 'partial', 'failed', 'cancelled'])
+
+/**
+ * One place decides whether a workbook is complete. Only a terminal task
+ * with status=succeeded may be labelled "完整 Excel". Running work is a
+ * snapshot; partial/failed/cancelled work is explicitly partial.
+ */
+export function exportPlan(status: string): {
+  mode: ExportMode
+  label: string
+  success: string
+  suffix: string
+  partial: boolean
+} {
+  if (status === 'succeeded')
+    return {
+      mode: 'complete',
+      label: '导出完整 Excel',
+      success: '完整 Excel 已导出',
+      suffix: '',
+      partial: false,
+    }
+  if (!TERMINAL.has(status))
+    return {
+      mode: 'snapshot',
+      label: '导出当前快照',
+      success: '当前快照已导出（部分结果，任务仍在运行）',
+      suffix: '-partial',
+      partial: true,
+    }
+  return {
+    mode: 'partial',
+    label: '导出部分结果',
+    success: '部分结果已导出（任务未完整成功）',
+    suffix: '-partial',
+    partial: true,
+  }
+}
+
 function escapeCell(value: string) {
   return String(value)
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
@@ -38,7 +86,26 @@ function safeFilename(value: string) {
   return value.replace(/[\\/:*?"<>|]/g, '_').trim() || '查询结果'
 }
 
-export function exportExcel(filename: string, sheets: ExportSheet[]) {
+export function exportExcel(
+  filename: string,
+  sheets: ExportSheet[],
+  options: ExportOptions = {},
+) {
+  const meta: ExportSheet[] = options.partial
+    ? [
+        {
+          name: '导出说明',
+          widths: [140, 420],
+          headers: ['项目', '内容'],
+          rows: [
+            ['任务状态', options.status || '未完成'],
+            ['导出模式', options.mode === 'snapshot' ? '运行中快照' : '部分结果'],
+            ['导出时间', formatDate(new Date().toISOString())],
+            ['完整性', '本工作簿不代表完整结果；完整结果须等待任务终态且完整成功后导出'],
+          ],
+        },
+      ]
+    : []
   const xml = `<?xml version="1.0"?>
 <?mso-application progid="Excel.Sheet"?>
 <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
@@ -49,18 +116,18 @@ export function exportExcel(filename: string, sheets: ExportSheet[]) {
       <Alignment ss:Horizontal="Center" ss:Vertical="Center"/>
     </Style>
   </Styles>
-  ${sheets.map(renderSheet).join('')}
+  ${[...meta, ...sheets].map(renderSheet).join('')}
 </Workbook>`
   const blob = new Blob([xml], { type: 'application/vnd.ms-excel' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = `${safeFilename(filename)}.xls`
+  link.download = `${safeFilename(filename)}${options.partial ? '-partial' : ''}.xls`
   link.click()
   URL.revokeObjectURL(url)
 }
 
-export function exportQuery(query: QueryView) {
+export function exportQuery(query: QueryView, options: ExportOptions = {}) {
   exportExcel(`${query.run.keyword}-查询结果`, [
     {
       name: '对外投资',
@@ -87,21 +154,25 @@ export function exportQuery(query: QueryView) {
         row.update_time,
       ]),
     },
-  ])
+  ], options)
 }
 
 // Keep the old named exports for any external callers; both now generate one
 // workbook containing the two result sheets.
-export function exportInvestments(query: QueryView) {
-  exportQuery(query)
+export function exportInvestments(query: QueryView, options: ExportOptions = {}) {
+  exportQuery(query, options)
 }
 
-export function exportIcp(query: QueryView) {
-  exportQuery(query)
+export function exportIcp(query: QueryView, options: ExportOptions = {}) {
+  exportQuery(query, options)
 }
 
 
-export function exportSubdomains(run: SubdomainRun, rows: SubdomainResult[]) {
+export function exportSubdomains(
+  run: SubdomainRun,
+  rows: SubdomainResult[],
+  options: ExportOptions = {},
+) {
   const filename = run.domains.length > 1
     ? `${run.domains[0]}等${run.domains.length}个主域名-子域名`
     : `${run.domains[0] || '子域名'}-查询结果`
@@ -123,5 +194,5 @@ export function exportSubdomains(run: SubdomainRun, rows: SubdomainResult[]) {
         formatDate(row.discovered_at),
       ]),
     },
-  ])
+  ], options)
 }

@@ -34,7 +34,7 @@ docker compose -p asset-workbench \
 若已按 [裸进程部署 YMICP](docs/OPERATIONS.md#裸进程部署-ymicp) 安装宿主服务，直接运行 `docker compose -p asset-workbench up -d --build` 即可，YMICP 不会作为容器启动。
 
 - 工作台：[http://127.0.0.1:8000](http://127.0.0.1:8000)
-- 健康检查：[http://127.0.0.1:8000/api/health](http://127.0.0.1:8000/api/health)
+- 健康检查：[http://127.0.0.1:8000/api/health](http://127.0.0.1:8000/api/health)（`status` 与只读 `credentials_key_ok`；后者为 false 不影响企业 / ICP / 代理池主流程）
 
 首次使用：
 
@@ -313,6 +313,7 @@ npm run build
 | `ICP_EGRESS_FAILURE_THRESHOLD` / `ICP_EGRESS_PROBE_FIRST_SECONDS` / `ICP_EGRESS_RECOVERY_SECONDS` / `ICP_EGRESS_SUCCESS_THRESHOLD` / `ICP_EGRESS_FAILURE_DECAY_SECONDS` | 3 / 60 / 600 / 2 / 300 | 出口健康：**只有连接级失败**（TCP 连不上、`ConnectError` / `ConnectTimeout` / `ProxyError`）累加连续失败，3 次标 `dead` 不再选路；429（任意文案）、403 / 5xx、创宇盾、页面超时只降级为 `suspect` 并换出口。连续失败超过 300 秒（30～3600）衰减为 0，不跨轮次累积。选路需要容量时首次恢复探测在 60 秒后，失败按 60 / 120 / 240 … 指数退避到 600 秒，探测成功立即复活并清零计数；失败过的出口连续成功 2 次回到 `healthy` |
 | `ICP_PROBE_ENABLED` / `ICP_PROBE_CONNECT_TIMEOUT_SECONDS` / `ICP_PROBE_HTTP_TIMEOUT_SECONDS` / `ICP_PROBE_CONCURRENCY` | true / 3 / 8 / 20 | 带共享租约的 TCP + ICP 官网探测，接受 200 / 521；不访问 IP 回显；只有连接级失败计入 dead 阈值 |
 | `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败多少次后置为 `dead` 并退出选路；此前只置 `error` 且仍参与选路。任何探测都不会修改 `enabled` |
+| `PROXY_ALLOW_PRIVATE_ENDPOINTS` | false | 手动代理默认拒绝环回、链路本地、云元数据与内网地址，防止配置入口变成 SSRF；确需连接内网代理时才设为 true，并保持 API 不暴露公网 |
 | `PROXY_PROBE_S1_TIMEOUT_SECONDS` / `PROXY_PROBE_S2_TIMEOUT_SECONDS` / `PROXY_PROBE_S1_RETRIES` | 4 / 6 / 1 | 两级通用测活单阶段超时；S1 只对连接级瞬时错误重试，协议拒绝不重试 |
 | `PROXY_PROBE_STAGE1_MAX_CONCURRENCY` / `PROXY_PROBE_STAGE2_MAX_CONCURRENCY` / `PROXY_PROBE_TYC_CONCURRENCY` | 40 / 16 / 3 | 写死并发上限；实际 S1 / S2 还受 `proxy_pool_settings.probe_concurrency` 收敛，TYC 能力检测单独限流 |
 | `PROXY_PROBE_DOMESTIC_FALLBACK` / `PROXY_PROBE_DOMESTIC_TARGET_HOST` / `PROXY_PROBE_DOMESTIC_TARGET_PORT` | true / `beian.miit.gov.cn` / 443 | 海外目标失败后的独立国内连通分支；通过后才进入 ICP / TYC 检测，不代表已通过备案业务 |
@@ -321,7 +322,7 @@ npm run build
 | `ICP_LANE_ADAPTIVE` / `ICP_LANE_COLD_RATIO_HIGH` / `ICP_LANE_COLD_RATIO_LOW` / `ICP_LANE_ADJUST_INTERVAL_SECONDS` / `ICP_LANE_WINDOW` | true / 0.30 / 0.10 / 30 / 50 | 按可避免 TTL 过期比例伸缩，排除 initial / uses / 未知慢页 |
 | `ICP_PAGE_TIMEOUT_SECONDS` / `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 30 / 28 / 28 | YMICP 硬超时必须低于后端页面超时；旧较大覆盖值自动钳制到后端上限减 2 秒 |
 | `ICP_RATE_LIMIT_MAX_PAUSES` / `PROXY_MAX_LATENCY_MS` / `HUNTER_DAILY_MAX_POINTS` | 6 / 8000 / 500 | 共享冷却恢复次数 / 主池候选延迟准入 / Hunter 每日累计预留上限 |
-| `HUNTER_EGRESS_MODE` | proxy | Hunter 出口：默认 `proxy` 必须使用检测成功且标注 cn 的手动代理；仅显式 `direct` 时本机直连，不读取代理池，要求本机公网出口在国内（国内机器建议 direct） |
+| `HUNTER_EGRESS_MODE` | proxy | Hunter 出口：默认 `proxy` 必须使用检测成功且标注 cn 的手动代理；仅显式 `direct` 时本机直连，不读取代理池，要求本机公网出口在国内（国内机器建议 direct）。余额接口的 `egress` 会如实返回当前模式 |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭 |
 | `ICP_COOLDOWN_MAX_REQUEUES` | 3（0～10） | 本轮内被全局冷却挡住的企业最多重新入队几次；超限才以“全局冷却重试 N 次后仍失败”记失败 |
@@ -351,7 +352,7 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)。
 
 默认启用 crt.sh、CertSpotter、HackerTarget、RapidDNS、urlscan、Wayback、DNS 记录与 SRV。IP138、查子域、Robtex、MySSL、Racent、Chaos 数据集为可选实验源；站点元数据须显式 `checks=web_metadata`。OTX 与 DNSDumpster 必须配置官方 API Key；23 个历史失效源已从目录与页面彻底移除，任务历史证据保留。其他测绘 / 情报源见后端目录接口，缺少必填凭证时零外网请求。子域名通用 HTTP 使用检测成功的手动入口及经两级测活并自动准入的 `global_ok` 持久池，支持通用 SOCKS4；overseas_pool 额外要求海外地域。Hunter 的 cn_pool 只接受明确国内的已验证手动入口或具有 `icp_ok` 的已批准非 SOCKS4 入口；unknown 不当作国内入口，公开通用候选不会因标注 cn 而进入 ICP / 天眼查 / Hunter。
 
-手动代理的原 POST / PUT `/api/v1/settings/manual-proxies[/{id}]` 兼容新增可选 `region_hint: cn|overseas|unknown`，由用户确认地域后设置；省略时保持原标记。不通过出口 IP 探测推断地域。
+手动代理的 POST / PUT `/api/v1/settings/manual-proxies[/{id}]` 支持可选 `region_hint: cn|overseas|unknown`，由用户确认地域后设置；省略时保持原标记。不通过出口 IP 探测推断地域。PUT 默认 `keep_password=true`：地址未携带新密码时保留数据库中的原密码；地址未携带 username 且未显式 `clear_password=true` 时同时保留原 username（避免只改端口后组装出 `:secret@host`）。只有提供新密码 / 新 username 或显式 `clear_password=true` 才覆盖；`clear_password=true` 与 URL 中的新密码同时提供会返回 422，而 `keep_password=false` 与 `clear_password=true` 可同时使用（均表示清空）。手动代理地址默认拒绝环回、链路本地、云元数据与内网目标（`PROXY_ALLOW_PRIVATE_ENDPOINTS=true` 才放行）。
 
 049 的池节点地域列为 `region`，050 的手动入口列为 `region_hint`；读取优先采用有效 `region`，unknown / 缺省再读有效 hint，不把 unknown 当 cn。总览的 routable / ready / cooling / probing / dead / disabled 与 cn_ready / global_ready 同时覆盖两类池；未批准公开候选不计为可路由。Hunter 子域采集和代理池使用同一加密 Key 与 `hunter:<SHA256(key)>` 共享发送槽，URL-safe base64 查询不传时间范围。
 
@@ -377,10 +378,10 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)。
 | `SUBDOMAIN_CREDENTIALS_ENV` | production | 仅显式 development / test 允许自动生成本地密钥 |
 | `SUBDOMAIN_CREDENTIALS_DEV_KEY_FILE` | ~/.local/share/asset-workbench/subdomain.key | 开发 / 测试稳定 0600 文件；多进程须共用同一路径 |
 
-生产缺密钥而需要加解密时返回清晰 503；损坏 / 错钥 / 跨源密文也返回 503，不回退旧明文。部署迁移、备份与离线基准见 [运行与排障](docs/OPERATIONS.md)。
+生产缺密钥时企业采集、ICP、代理池、设置页与 worker 循环继续运行；已存密文只让对应来源显示 `configured=false` 和 `credential_error`（`CREDENTIALS_KEY_UNAVAILABLE` / `CREDENTIALS_CORRUPTED`），单个源目录条目不会拖垮整个 `/settings/subdomain-sources`，清空该源凭证后可重新配置。`/api/health` 只读返回 `credentials_key_ok`，损坏 / 错钥 / 跨源密文不回退旧明文；`/api/v1/proxy-pool/settings` 返回具体错误码而不是笼统 503。部署迁移、备份与离线基准见 [运行与排障](docs/OPERATIONS.md)。
 
 
-批量导入 `/settings/manual-proxies/batch-import` 与 `/proxy-pool/manual` 新增 `only_healthy` 布尔参数（API 默认 false 兼容旧客户端，界面批量导入默认 true）；响应 `failed` 区分测活未通过 / 未验证的新候选与已存在项。共享冷却或数据库不可用不会删除既有手动配置。
+批量导入 `/settings/manual-proxies/batch-import` 与 `/proxy-pool/manual` 支持 `only_healthy` 布尔参数（API 默认 false 兼容旧客户端，界面批量导入默认 true）；只删除明确 `400/404/502` 的新候选（配置无效或连接 / 认证失败），遇到共享冷却 `429`、入口冷却 `409` 或限流服务 `503` 时保留为 `configured` 并在响应 `deferred_cooldown` 与 `notice` 中提示待复检，绝不把冷却中的正常代理误删。已有条目永远不在导入测活中删除。
 
 ### 运行中的天眼查入口恢复
 
