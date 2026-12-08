@@ -985,9 +985,15 @@ class AnonymousTianyancha:
                 raise
             except (TianyanchaLoginRequired, TianyanchaAccessDenied):
                 if path == INVEST_URL:
-                    # Serialize with budget reservations: already admitted work
-                    # finishes normally, and no new ticket follows this pause.
+                    # Record the refusal before waiting for the allocation lock.
+                    # A reservation still queued on that lock has not paid a
+                    # ticket yet, so it must see this pause instead of buying
+                    # one after the denial response. A claim already inside the
+                    # lock is admitted and still finishes normally.
+                    self._investment_denied_routes.add(route)
                     async with self._allocation_lock:
+                        # Keep the original ordering barrier for an already
+                        # started claim; the set write is idempotent.
                         self._investment_denied_routes.add(route)
                 raise
             except (TianyanchaInvestQuotaExhausted, TianyanchaRequestError,
