@@ -33,6 +33,20 @@ class _FakeLoop:
         return self.now
 
 
+class _ClockView:
+    """Real loop with a controllable ``time`` for cancellation ordering."""
+
+    def __init__(self, real, clock):
+        self._real = real
+        self._clock = clock
+
+    def time(self) -> float:
+        return self._clock.now
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
 @pytest.fixture
 def virtual_time(monkeypatch):
     loop = _FakeLoop()
@@ -151,21 +165,53 @@ async def test_all_cooling_waits_for_earliest_deadline(monkeypatch, virtual_time
 
 @pytest.mark.asyncio
 async def test_cancelling_collection_while_waiting_does_not_dispatch(monkeypatch):
+    """Cancel only after acquire reached its cooling wait, with time frozen.
+
+    The real-time sleep-based version raced a loaded host: a 50 ms sleep could
+    expire a 30 s cooldown and dispatch before cancellation.  This uses an
+    acquire barrier plus a frozen clock/deadline, so the cooldown cannot expire
+    regardless of scheduler latency.
+    """
     dispatched = []
+    entered_wait = asyncio.Event()
+    clock = _FakeLoop()
+    real_loop = asyncio.get_running_loop()
+    original_acquire = miit._IcpProxyPoolScheduler.acquire
 
     async def fetch(client, name, page, **kwargs):
         dispatched.append((kwargs.get("route_proxy"), 0.0))
         return {"rows": [], "pages": 1, "total": 0}
 
+    async def acquire_with_barrier(self, *args, **kwargs):
+        entered_wait.set()
+        return await original_acquire(self, *args, **kwargs)
+
+    monkeypatch.setattr(miit.asyncio, "get_running_loop", lambda: _ClockView(real_loop, clock))
+    monkeypatch.setattr(miit._IcpProxyPoolScheduler, "acquire", acquire_with_barrier)
     monkeypatch.setattr(miit, "_fetch_page", fetch)
     monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", False)
-    task = asyncio.create_task(_collect(monkeypatch, _Repo({"manual_proxies": [_manual("cooling.test", 30.0)],
-                                                            "proxy_pool_nodes": []}), dispatched))
-    await asyncio.sleep(0.05)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert dispatched == []
+    monkeypatch.setattr(miit.settings, "icp_proxy_request_gap_seconds", 0)
+    monkeypatch.setattr(miit.settings, "icp_batch_pause_seconds", 0)
+
+    task = asyncio.create_task(_collect(
+        monkeypatch,
+        _Repo({"manual_proxies": [_manual("cooling.test", 600.0)], "proxy_pool_nodes": []}),
+        dispatched,
+    ))
+    try:
+        await asyncio.wait_for(entered_wait.wait(), 1.0)
+        await asyncio.sleep(0)
+        assert clock.now == 100.0  # frozen: 600 s cooldown deadline is still 700
+        assert dispatched == []
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+        assert dispatched == []
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
