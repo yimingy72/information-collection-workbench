@@ -57,7 +57,7 @@ class InventoryRepo:
         return [row for key, row in self.nodes.items() if row["id"] in ids and key not in self.cooling
                 and row["next_probe_at"] <= datetime.now(timezone.utc)]
 
-    async def save_generic_probe_results(self, values, token):
+    async def save_generic_probe_results(self, values, token, probe_interval_seconds=1800):
         self.writes += bool(values)
         for value in values:
             row = self.nodes[value["endpoint_key"]]

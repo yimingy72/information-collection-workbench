@@ -354,7 +354,7 @@ SELECT * FROM proxy_pool_settings WHERE id=1;
 
 天眼查企业搜索恢复原 V4 POST，与连接能力检测共用 `Version: TYC-Web`、原headers、payload和搜索schema解析；投资investListV2契约不变，没有新增付费API或账号接入。检测为固定无实体匹配关键词、pageSize=1、5秒超时的单请求，不重试、跳转或切换连接。HTTP405记录方法 / 端点错误；网络、错误JSON / schema和裸302004为能力未知，不计连接失败。合法 `data.companyList` 才能通过，HTTP200 / `data.token` 不算成功。419 / bannedLocation、明确登录 / 访问拒绝和429结束本次检查；429返回解析后的完整Retry-After，不得换入口绕过。
 
-历史GET V4 405、V3错误或旧登录标签不再作为无限期全池锁。`tyc_checked_at` 现在记录每次尝试（包括未知），`tyc_ok` 仍只有真实成功才为true；后台每轮至多一个既有入口，失败结束本次检查，通常每入口30分钟后正常复检。429还须等待该入口更长Retry-After，API显式复检也不能提前发送；其它入口的独立正常状态不被该错误清除。成功复检自行清旧错误并恢复能力，不手改tyc_ok。本次无迁移和环境变量值变化；部署由获授权的独立发布步骤用 `Dockerfile.local` 重建api / worker。
+历史GET V4 405、V3错误或旧登录标签不再作为无限期全池锁。`tyc_checked_at` 记录每次尝试（包括未知），`tyc_ok` 仍只有真实成功才为true；后台每轮至多一个既有入口，失败结束本次检查，默认 6 小时基线加每入口最多 30 分钟确定性抖动后正常复检。429还须等待该入口更长Retry-After，API显式复检也不能提前发送；其它入口的独立正常状态不被该错误清除。成功复检自行清旧错误并恢复能力，不手改tyc_ok。迁移 057 为池节点增加 `tyc_checked_at`，429 冷却对持久池节点同样生效；部署由获授权的独立发布步骤用 `Dockerfile.local` 重建api / worker。
 
 2026-12-07 Item72：旧cf6781c任务 `6d733712-7c43-4e1b-9a31-a94618d5b4a0`（中国烟草总公司、depth3、51%、不含分支、invest）在32ms启动防线失败，未发业务搜索；当时33个启用手动入口tyc_ok=false，旧GET405导致tick提前返回。11:02:55Z的单次V3主体探针为HTTP200/state=error/302004，只有token无companyList；当时代码叫“登录”，该名称并非上游原因证据。本轮12:20:55Z在同一既有入口独立执行**一次原POST V4主体搜索**：原pageSize20/body/headers，无重试或跳转，682ms返回HTTP200/state=ok/errorCode空，companyList实际22条，精确匹配中国烟草总公司ID17267669。只读获取配置，未改线上代码、数据库、能力标记或任务；仅能证明该次主体搜索成功。完整三层任务仍须审核部署后以原参数新建任务ID，旧失败任务和已有结果保留。
 
@@ -374,7 +374,7 @@ docker compose -p asset-workbench exec -T api python -m app.proxy_sources_cli
 
 CLI 不接收来源 URL、节点、Key 或启停覆盖；只触发已配置且启用来源，免费先行，等待最多 600 秒并输出最终 run 摘要。可用 `--timeout 1200` 或 `--socket /absolute/path/admin.sock`。超时只报告 run_id，不取消任务也不重复提交。`added` 新增、`duplicate` 复用、`rejected` 候选淘汰、`retired` 本次结束时清理 dead 行、`cooldown_skipped` 墓碑跳过；每源 `protocols` 给 HTTP/SOCKS 各阶段与 `icp_verified`、`icp_latency_total_ms`（成功均值为总和除成功数），`failure_reasons` 仅安全类别，不含上游正文和凭证。`reserved_points` 是本次累计预留，`confirmed_points` 是明确实际消费，`unknown_charge_requests>0` 时实际总消费未知，不能写成零。
 
-正常免费刷新建议 1800 秒：通过既有 `PATCH /api/v1/proxy-sources/maximilianfeix` 只提交 `{"refresh_seconds":1800}`，保留原关闭状态；仅明确要求启用时另提交 `{"enabled":true}`。间隔支持 300–604800 秒，改动立即重算 next_due_at，保留失败退避；显式刷新也受至少 300 秒及已有 Retry-After / 失败退避限制。失败按间隔倍增至一天，上游更长 Retry-After 优先。304 复用正文不会反复探测健康节点，墓碑仍按 15 分钟 / 1 / 6 / 24 小时恢复，独立成功节点复检为 30 分钟。不要通过清缓存 / 墓碑、重复手动触发或增加出口绕过冷却。
+正常免费刷新建议 1800 秒：通过既有 `PATCH /api/v1/proxy-sources/maximilianfeix` 只提交 `{"refresh_seconds":1800}`，保留原关闭状态；仅明确要求启用时另提交 `{"enabled":true}`。间隔支持 300–604800 秒，改动立即重算 next_due_at，保留失败退避；显式刷新也受至少 300 秒及已有 Retry-After / 失败退避限制。失败按间隔倍增至一天，上游更长 Retry-After 优先。304 复用正文不会反复探测健康节点；墓碑按 15 分钟 / 1 / 6 小时封顶恢复，独立成功节点按 `probe_interval_seconds` 复检。不要通过清缓存 / 墓碑、重复手动触发或增加出口绕过冷却。
 
 自动 Hunter 必须显式配置 `HUNTER_SOURCE_DAILY_MAX_POINTS`（默认 0，建议初期 20，上限 500），API / worker 配置一致，并逐项确认 hunter 来源、所需查询启用及单页大小。共享账本仍受 `HUNTER_DAILY_MAX_POINTS` 和余额约束；此上限比较当天全部保守占用，不是额外 20 点，历史占用已超过 20 时当天自动采集会停止。不要重置预算，也不要迁移时开启所有付费查询。
 
@@ -382,11 +382,11 @@ CLI 不接收来源 URL、节点、Key 或启停覆盖；只触发已配置且�
 
 `GET /api/v1/proxy-sources` 查看高产公开聚合与 Hunter 两个固定渠道的配置、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。超时 ProxyScrape 与低效备用渠道已移除，历史任务保留。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。免费源使用镜像回退，`raw.githubusercontent` 在部分国内网络不可达：同一份清单按 jsDelivr → ghproxy → raw 顺序尝试，单地址只占共享 10 秒预算的均分；只有连接失败 / 超时或 404、410、5xx 才换下一个地址，403 / 429 / 跳转立即结束不换源，全部失败时错误里保留每个地址的结果，运行视图 `url_attempts` 记录本次每个地址的尝试。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
 
-`POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时复用缓存正文中的候选，按健康 / 冷却状态去重和重新验证；独立到期复检仍会进行。
+`POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。顶层 `stats` 每轮按当前 `per_source` 重建，失败转成功不会残留上一轮错误 / 退避，200 转 304 会更新当前缓存状态；多源混合没有单一 HTTP 状态 / 延迟时以 `per_source` 为准。ETag / Last-Modified / SHA256 未变化时复用缓存正文中的候选，按健康 / 冷却状态去重和重新验证；独立到期复检仍会进行。
 
 测通公开节点自动准入，无须人工二次批准。可用 `GET /api/v1/proxy-pool?capability=global_ok&protocol=socks4&region=overseas&limit=50&offset=0` 按服务器分页检查；`PATCH /api/v1/proxy-pool/{id}` 仅用于操作人额外变更准入。`sources[]` 包含全部来源，`counts` 是兼容的全池统计，`filtered_counts` 是当前筛选口径。SOCKS4 不支持 ICP / YMICP，不应添加到手动 ICP 引导区；准入 API 也不会增加业务能力。
 
-测活健康与采集观察分开：再次看到 active / dead 不会降级健康、清错误或清冷却。墓碑按 endpoint 跨来源、跨进程保留，首次 15 分钟，再失败为 1 / 6 / 24 小时，30 天后清理摘要；源 / 节点清理都不清 ICP 历史或 Hunter ledger。通用探测使用 250 并发 S1（2 秒）和 30 并发 S2（每目标 5 秒），单 IP 最多 2 并发。S2 的 TLS 失败应排查证书 / 主机名 / 真隧道，禁止关闭验证来提高存活率。通用测活不会触发 ICP 冷却。
+测活健康与采集观察分开：再次看到 active / dead 不会清错误或清冷却；探测成功一次才清零失败计数并删除墓碑。墓碑按 endpoint 跨来源、跨进程保留，首次 15 分钟，再失败为 1 / 6 小时封顶；`cleanup_days` 控制 dead 行保留天数，源 / 节点清理都不清 ICP 历史或 Hunter ledger。已有节点单次超时不会删除或写长墓碑，先递增 `fail_count` 并在 15 分钟后复测；连续 3 次连接级硬失败才 `dead`。通用探测的 S1 / S2 并发从 `probe_concurrency` 收敛（上限 40 / 16），S1 默认 4 秒并可对瞬时连接错误重试 1 次，S2 默认 6 秒，单 IP 最多 2 并发。S2 的 TLS 失败应排查证书 / 主机名 / 真隧道，禁止关闭验证来提高存活率。海外目标失败会独立尝试 `beian.miit.gov.cn:443`，通过后仍按共享 ICP 预算检测；通用测活不会触发 ICP 冷却。
 
 本地可复现验证（不发外网请求）：
 
@@ -660,7 +660,7 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 单独子域流式基准从 git 对象 34f8585 加载旧实现，输入 13 来源、20% 跨源重复与 50 ms HTTP 夹具，核对结果和 sources 并集；新引擎按其夹具中的健康入口数伸缩，不再是两侧固定 20 槽对照，不承诺所有负载达到 10 倍。DNS 记录 / SRV 回放单独核验旧 26 HTTP / 根、新 0 HTTP / 根。整体闸门请使用上面的 benchmark_10x_replay，隔离库全量验证同时设置 WORKBENCH_TEST_DATABASE_URL 与 PROXY_SOURCES_TEST_DATABASE_URL，均指向临时 *_test 库，完成后停止并清理自建临时集群。
 
 
-升级本次热修需应用 051 / 052，重建 `Dockerfile.local` 的 api / worker 及 `Dockerfile.ymicp` 的 YMICP，前端重新构建。同步设置所有进程 `ICP_GLOBAL_MAX_INFLIGHT`、`ICP_PAGE_TIMEOUT_SECONDS`；旧 88/60 秒 YMICP 硬超时会被新页面上限钳制。已验证健康池自动准入，旧手动入口由后台每 30 分钟补做天眼查地域验证，未通过不参与企业查询；ICP 继续按独立能力选路。无须重建数据库或清预算。
+升级本次热修需应用 051 / 052，重建 `Dockerfile.local` 的 api / worker 及 `Dockerfile.ymicp` 的 YMICP，前端重新构建。同步设置所有进程 `ICP_GLOBAL_MAX_INFLIGHT`、`ICP_PAGE_TIMEOUT_SECONDS`；旧 88/60 秒 YMICP 硬超时会被新页面上限钳制。已验证健康池自动准入，旧手动入口由后台默认每 6 小时（加确定性抖动）补做天眼查地域验证，未通过不参与企业查询；ICP 继续按独立能力选路。无须重建数据库或清预算。
 
 ### 企业任务只使用启动时入口
 

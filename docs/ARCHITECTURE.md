@@ -52,9 +52,9 @@
 
 `hunter_proxy_queries` 保存语法、名称、页数、每页条数、启用状态、`running_at` 租约以及最近一次拉取的命中数和上游 `total`。`proxy_pool_settings` 是单行策略表，保存拉取 / 复检间隔、探测并发、失败阈值、清理天数、最近任务时间和错误；Hunter Key 统一通过 `repository.get_hunter_api_key()` 解密 `subdomain_source_settings`，旧表秘密列事务迁移后清空，不保留可独立更新的副本。
 
-迁移 049 扩展节点的能力、健康、来源及探测租约；051 增加 Hunter `in_flight` 与端点 `rejected` 统计、手动入口 `tyc_ok / tyc_checked_at`，清理旧 dead 展示行和废弃配置。新公开 / Hunter 候选先进入有界探测管线，`save_verified_proxy_candidates` 只把成功者写入池并自动准入，失败只写冷却墓碑；稳定 UUID 保证首次 ICP 准入检测与入池后的业务使用同一预算键。已有未到复检期的健康节点只补来源关系，不重复测活。
+迁移 049 扩展节点的能力、健康、来源及探测租约；051 增加 Hunter `in_flight` 与端点 `rejected` 统计、手动入口 `tyc_ok / tyc_checked_at`，清理旧 dead 展示行和废弃配置；057 增加 `approval`、`hard_fail_count`、池节点 `tyc_checked_at`，并把既有墓碑冷却封顶到 6 小时。新公开 / Hunter 候选先进入有界探测管线，`save_verified_proxy_candidates` 只把具备 `global_ok` / `icp_ok` / `tyc_ok` 至少一项的候选写入或更新池并自动准入；已有节点单次超时不删除，先递增 `fail_count` 并按 15 分钟复测，连续 3 次连接级硬失败才 `dead` 并写墓碑。稳定 UUID 保证首次 ICP 准入检测与入池后的业务使用同一预算键；批量保存按 `endpoint_key` 一次预取，避免逐行 SELECT 和并发主键冲突。已有未到复检期的健康节点只补来源关系，不重复测活。
 
-`proxy_sources` 只保留 MaximilianFeix 高产聚合渠道与 Hunter。源任务仍使用 SKIP LOCKED、120 秒租约、25 秒心跳与 token fencing。端点并集独立统计新增、已存在、墓碑跳过与测活拒绝，拒绝候选不伪报新增；历史记录保留 30 天。
+`proxy_sources` 只保留 MaximilianFeix 高产聚合渠道与 Hunter。源任务仍使用 SKIP LOCKED、120 秒租约、25 秒心跳与 token fencing；通用探测另有 30 秒租约续租，避免大批量超过 120 秒后结果被静默丢弃。端点并集独立统计新增、已存在、墓碑跳过与测活拒绝，拒绝候选不伪报新增；历史记录保留 30 天。顶层 `proxy_source_runs.stats` 每轮只由本轮 `per_source` 与端点并集重建，不继承上一轮失败、HTTP 200 / 304 或延迟字段；多源运行时没有单一语义的 `http_status`、`p50_ms` 不会取某一个源的旧值。
 
 配置来源命令复用 inventory 的内核 UDS 身份门禁，创建同一个 `proxy_source_runs` 队列，免费源优先执行；不读取 inventory 文件。Hunter 适配器复用 `ingest_candidates` 与运行 fencing，查询 claim 原子检查启用与到期，减少两个入口重复付费。`HUNTER_SOURCE_DAILY_MAX_POINTS=0` 默认禁止来源自动收费；非零时在共享账本原子预留处同时比较全部 `spent + page_size`，不创建额外额度、不清历史账本。运行摘要区分 `reserved_points`、`confirmed_points`、`unknown_charge_requests`，协议阶段与安全错误类别位于 `per_source`。
 
@@ -62,11 +62,11 @@
 
 来源插件只负责候选，不访问业务目标。HTTP 清单通过已检测代理拉取，10 秒总预算、4 MiB 解压后体积上限、最多 30000 条、禁止重定向 / 自定义 URL；ETag / Last-Modified 与内容摘要复用未变清单正文，健康状态和墓碑避免重复探测。仅接受无凭据的公网数字 IP，拒绝私网、环回、链路本地、组播、非法端口与主机名，避免候选 DNS 重绑定。403 / 429 不进行 v3 回退或代理轮换；来源 429 按 Retry-After（至少 60 秒）推迟再刷新。
 
-两级探测使用容量 2000 的有界队列、250 / 30 worker，单 IP 同时最多 2 个。S1 在 2 秒内校验真实代理协议；S2 验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。CN HTTP / HTTPS CONNECT 与 SOCKS5 自动再验证 ICP / 天眼查能力，SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查检测复用 `AnonymousTianyancha` 客户端头、`search_payload` 和 `parse_search_response`，以固定无实体匹配关键词、pageSize=1、5 秒超时发一次原 V4 POST，绕开业务重试 / 切换循环。合法空 companyList 可证明搜索契约可用，缺失该列表或仅有 token 不可通过；419 / bannedLocation 不准入。
+两级探测使用容量 2000 的有界队列，worker 宽度按 `proxy_pool_settings.probe_concurrency` 收敛（S1 默认不超过 40、S2 不超过 16），单 IP 同时最多 2 个。S1 默认 4 秒（`PROXY_PROBE_S1_TIMEOUT_SECONDS` 可配）校验真实代理协议，只对瞬时连接错误重试 1 次；S2 默认 6 秒验证严格 TLS 与双目标 HTTPS 内容，累计延迟默认不得超过 8000ms。`global_ok` 不再是 `icp_ok` / `tyc_ok` 的前置通行证：海外目标失败或地域不是 `cn` 时，对 HTTP / HTTPS CONNECT / SOCKS5 独立尝试 `beian.miit.gov.cn:443`，通过后进入 ICP / 天眼查检测；SOCKS4 仅通用。ICP 官网检测持有 `SharedIcpLimiter` 页面租约并逐次消费 HTTP 预算，不做 ICP 出口回显；天眼查检测复用 `AnonymousTianyancha` 客户端头、`search_payload` 和 `parse_search_response`，以固定无实体匹配关键词、pageSize=1、5 秒超时发一次原 V4 POST，绕开业务重试 / 切换循环。合法空 companyList 可证明搜索契约可用，缺失该列表或仅有 token 不可通过；419 / bannedLocation 不准入。单条 TYC 失败只清 `tyc_ok` 并记录错误，不抛出终止整批；429 / Retry-After 用批内共享事件跳过后续 TYC，同时保留 global / ICP 结果。
 
-`tyc_ok` 只由真实成功响应授予。405 / 网络 / schema / 裸302004持久化未知，地域 / 明确登录 / 访问拒绝为未通过，二者均保持false，不改变通用健康、失败次数或用户enabled。复用现有 `tyc_checked_at` 记录每次真实尝试，日期不代表通过；无需迁移。后台每轮只选一个到期既有入口，失败结束本次检查，通常每入口30分钟复检；429的诊断含解析后Retry-After，`tianyancha_retry_after` 与尝试时间共同在API / worker跨进程约束本入口后续检测。移除基于任意 `last_error` 的无限期全池锁，旧GET405 / V3等错误也能按到期时间经当前契约复检、由真实成功清诊断并恢复准入；不会在一次受限调用内换入口或端点。
+`tyc_ok` 只由真实成功响应授予。405 / 网络 / schema / 裸302004持久化未知，地域 / 明确登录 / 访问拒绝为未通过，二者均保持false，不改变通用健康、失败次数或用户enabled。复用 `tyc_checked_at` 记录每次真实尝试，日期不代表通过；池节点同样在 057 获得该列。后台每轮只选一个到期既有入口，失败结束本次检查；默认 6 小时基线加每入口最多 30 分钟确定性抖动后允许正常复检。429 的诊断含解析后 Retry-After，`tianyancha_retry_after` 优先读 `tyc_checked_at`，池节点回退 `last_probe_at`，在 API / worker 跨进程约束本入口后续检测。批量 TYC 检测并发不超过 `PROXY_PROBE_TYC_CONCURRENCY`（默认 3）。移除基于任意 `last_error` 的无限期全池锁，旧 GET405 / V3 等错误也能按到期时间经当前契约复检、由真实成功清诊断并恢复准入；不会在一次受限调用内换入口或端点。
 
-新测通节点自动 `approved=true`。路由按 `global_ok` / `icp_ok` / `tyc_ok` 分离，并优先低延迟入口；天眼查不再仅凭 ICP 成功分配入口。SOCKS4 在 ICP / YMICP 路径硬拒。天眼查单页遭 419 时长冷却问题入口，并有界切换健康入口重试；总请求上限 80，企业遍历宽度 `min(上限,max(16,健康出口数*2))`，单企业分页窗口 `min(12,max(4,健康出口数//3))`，单出口投资 50/min 预算不变。
+新测通节点自动 `approved=true`；`approval` 列把用户意图与探测健康分开，人工拒绝写 `deny`，后续成功探测不会静默改回允许。路由按 `global_ok` / `icp_ok` / `tyc_ok` 分离，并优先低延迟入口；天眼查不再仅凭 ICP 成功分配入口。SOCKS4 在 ICP / YMICP 路径硬拒。天眼查单页遭 419 时长冷却问题入口，并有界切换健康入口重试；总请求上限 80，企业遍历宽度 `min(上限,max(16,健康出口数*2))`，单企业分页窗口 `min(12,max(4,健康出口数//3))`，单出口投资 50/min 预算不变。
 
 Hunter helper 统一 URL-safe base64、is_web=3 和无时间范围请求，但上游仍可能按权益积分计费。40204 不等于免费积分用尽。发送槽和日账本跨代理 / 子域名共用；观测前记录累计预留 / 在途检查点，校准时扣除旧在途与新增预留，并保留每日累计预留上限。崩溃的未知收费仍保守计费，不因余额刷新或重启清账。
 

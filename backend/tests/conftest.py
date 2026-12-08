@@ -12,3 +12,6 @@ from app.settings import settings
 @pytest.fixture(autouse=True)
 def _disable_live_icp_egress_probes(monkeypatch):
     monkeypatch.setattr(settings, "icp_probe_enabled", False, raising=False)
+    # Unit fixtures must never open a real CONNECT to beian.miit.gov.cn. Tests
+    # that exercise the independent mainland branch opt in and stub the probe.
+    monkeypatch.setattr(settings, "proxy_probe_domestic_fallback", False, raising=False)

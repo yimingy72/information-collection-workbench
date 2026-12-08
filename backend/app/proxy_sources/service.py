@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import re
 import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -13,11 +15,17 @@ from app.icp_budget import SharedIcpLimiter, IcpSharedRateLimited, icp_http_requ
 from app.proxy_pool import ICP_PROBE_URL, ProxyPoolTransport, parse_proxy_url, probe_icp_proxy, redact_proxy_error, require_proxy_urls
 from app.proxy_sources.base import Candidate, SourceHttpError, parse_candidate
 from app.proxy_sources.catalog import ProxySourceRegistry, default_registry
-from app.proxy_sources.prober import ProbeResult, TianyanchaCapabilityError, probe_candidates, tianyancha_retry_after, verify_tianyancha
+from app.proxy_sources.prober import (
+    ProbeResult, TianyanchaCapabilityError, domestic_reachable, probe_candidates, tianyancha_retry_after,
+    verify_tianyancha,
+)
+from app.settings import settings
 
 BLOCKED_RETRY_BASE_SECONDS = 300
 BLOCKED_RETRY_MAX_SECONDS = 3600
 MIN_SOURCE_GAP_SECONDS = 300
+DEFAULT_PROBE_INTERVAL_SECONDS = 1800
+PROBE_LEASE_HEARTBEAT_SECONDS = 30.0
 
 
 def _source_retry_at(stats: dict, last_run_at: datetime | None) -> datetime | None:
@@ -42,8 +50,168 @@ def _source_retry_at(stats: dict, last_run_at: datetime | None) -> datetime | No
 
 
 def counters() -> dict[str, Any]:
-    return dict.fromkeys(("raw", "fetched", "unique", "added", "duplicate", "cooldown_skipped",
-                          "stage1_done", "stage1_ok", "stage2_done", "tls_ok", "global_ok", "cn_ok", "errors", "rejected"), 0)
+    return dict.fromkeys((
+        "raw", "fetched", "unique", "added", "duplicate", "cooldown_skipped",
+        "stage1_done", "stage1_ok", "stage2_done", "tls_ok", "global_ok", "cn_ok",
+        "cn_candidates", "icp_attempted", "icp_verified", "tyc_attempted", "tyc_verified",
+        "tyc_rejected", "on_result_error", "errors", "rejected",
+    ), 0)
+
+
+def _probe_widths(pool_settings: dict) -> tuple[int, int]:
+    """Bounds come from the UI's probe_concurrency, never hardcoded bursts."""
+    base = max(1, int(pool_settings.get("probe_concurrency") or 20))
+    stage1 = max(1, min(settings.proxy_probe_stage1_max_concurrency, base))
+    stage2 = max(1, min(settings.proxy_probe_stage2_max_concurrency, (base + 1) // 2))
+    return stage1, stage2
+
+
+def _probe_interval(pool_settings: dict) -> int:
+    return max(60, int(pool_settings.get("probe_interval_seconds") or DEFAULT_PROBE_INTERVAL_SECONDS))
+
+
+def _cleanup_days(pool_settings: dict) -> int:
+    return max(1, int(pool_settings.get("cleanup_days") or 7))
+
+
+def _tyc_recheck_seconds(entry_id: Any) -> int:
+    """Six-hour baseline plus deterministic per-entry jitter.
+
+    Jitter is stable for one row, so repeated ticks cannot accidentally turn
+    over one real Tianyancha search per minute across the manual pool.
+    """
+    base = max(60, int(settings.manual_tyc_recheck_seconds))
+    jitter = max(0, int(settings.manual_tyc_recheck_jitter_seconds))
+    if not jitter:
+        return base
+    offset = int.from_bytes(hashlib.sha256(str(entry_id).encode()).digest()[:4], "big") % (jitter + 1)
+    return base + offset
+
+
+def _manual_tyc_due(row: dict, now: datetime) -> bool:
+    checked = row.get("tyc_checked_at")
+    if not checked:
+        return True
+    if tianyancha_retry_after(row, now):
+        return False
+    return (now - checked).total_seconds() >= _tyc_recheck_seconds(row.get("id"))
+
+
+def _merge_numeric_dicts(per_source: dict[str, dict], key: str) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for source in per_source.values():
+        if not isinstance(source, dict):
+            continue
+        values = source.get(key)
+        if not isinstance(values, dict):
+            continue
+        for name, count in values.items():
+            if isinstance(count, (int, float)):
+                merged[name] = merged.get(name, 0) + int(count)
+    return merged
+
+
+def _http_status(source: dict) -> int | None:
+    """Current HTTP status for one list fetch, never a previous run's value."""
+    attempts = source.get("url_attempts")
+    if isinstance(attempts, dict):
+        for detail in reversed(list(attempts.values())):
+            match = re.search(r"HTTP\s+(\d{3})", str(detail))
+            if match:
+                return int(match.group(1))
+    value = source.get("http_status")
+    return int(value) if isinstance(value, (int, float)) else None
+
+
+def _weighted_p50(values: list[tuple[int, int]]) -> int | None:
+    weighted = [(int(latency), max(1, int(weight))) for latency, weight in values
+                if isinstance(latency, (int, float))]
+    if not weighted:
+        return None
+    total = sum(weight for _, weight in weighted)
+    target = (total + 1) // 2
+    consumed = 0
+    for latency, weight in sorted(weighted):
+        consumed += weight
+        if consumed >= target:
+            return latency
+    return weighted[-1][0]
+
+
+def aggregate_run_stats(per_source: dict[str, dict], union_counts: dict | None = None,
+                        retired: int = 0) -> dict[str, Any]:
+    """Build the top-level run.stats from *this* run's per-source results only.
+
+    Never inherit ``proxy_sources.stats``: terminal status, retry/backoff and
+    HTTP-cache fields from a previous run used to leak into a later successful
+    run and made the top-level projection contradict per_source.
+    """
+    data = counters()
+    exact = union_counts or {}
+    for key in counters():
+        if key in exact:
+            data[key] = int(exact[key] or 0)
+        else:
+            data[key] = sum(int(v.get(key) or 0) for v in per_source.values()
+                            if isinstance(v, dict) and isinstance(v.get(key), (int, float)))
+    data["retired"] = int(retired)
+    data["protocols"] = _merge_numeric_dicts(per_source, "protocols")
+    data["failure_reasons"] = _merge_numeric_dicts(per_source, "failure_reasons")
+    for name in ("reserved_points", "confirmed_points", "unknown_charge_requests"):
+        data[name] = sum(int(v.get(name) or 0) for v in per_source.values() if isinstance(v, dict))
+    data["survival_rate"] = data["global_ok"] / data["stage1_done"] if data["stage1_done"] else 0
+    data["p50_ms"] = _weighted_p50([
+        (v.get("p50_ms"), v.get("stage1_done") or v.get("fetched") or 1)
+        for v in per_source.values() if isinstance(v, dict)
+    ])
+
+    reasons = []
+    retry_seconds = 0
+    failure_streak = 0
+    blocked_streak = 0
+    retry_reasons = set()
+    retry_ats = set()
+    for source in per_source.values():
+        if not isinstance(source, dict):
+            continue
+        if source.get("error"):
+            reasons.append(str(source["error"]))
+        retry_seconds = max(retry_seconds, int(source.get("retry_seconds") or 0))
+        failure_streak = max(failure_streak, int(source.get("failure_streak") or 0))
+        blocked_streak = max(blocked_streak, int(source.get("blocked_streak") or 0))
+        if source.get("retry_reason"):
+            retry_reasons.add(str(source["retry_reason"]))
+        if source.get("retry_at"):
+            retry_ats.add(str(source["retry_at"]))
+    data["error"] = "；".join(dict.fromkeys(reasons))[:1000]
+    data["retry_seconds"] = retry_seconds
+    data["failure_streak"] = failure_streak
+    data["blocked_streak"] = blocked_streak
+    data["retry_reason"] = (next(iter(retry_reasons)) if len(retry_reasons) == 1 else
+                            "mixed" if retry_reasons else "")
+    data["retry_at"] = next(iter(retry_ats)) if len(per_source) == 1 and len(retry_ats) == 1 else ""
+
+    lists = [(sid, v) for sid, v in per_source.items()
+             if isinstance(v, dict) and "not_modified" in v]
+    if lists:
+        data["not_modified"] = all(bool(v.get("not_modified")) for _, v in lists)
+        data["coverage_complete"] = all(v.get("coverage_complete", True) for _, v in lists)
+        data["coverage_note"] = "；".join(dict.fromkeys(
+            str(v.get("coverage_note") or "") for _, v in lists if v.get("coverage_note")))
+        attempts: dict[str, str] = {}
+        for _, source in lists:
+            values = source.get("url_attempts")
+            if isinstance(values, dict):
+                attempts.update({str(key): str(value) for key, value in values.items()})
+        data["url_attempts"] = attempts
+        statuses = {_http_status(v) for _, v in lists}
+        if len(lists) == 1:
+            status_value = next(iter(statuses))
+            if status_value is not None:
+                data["http_status"] = status_value
+        elif len(statuses) == 1 and None not in statuses:
+            data["http_status"] = next(iter(statuses))
+    return data
 
 
 def candidate_for_node(row, source_id):
@@ -71,45 +239,148 @@ class ProxySourceService:
         self.repo = repo
         self.registry = registry or default_registry()
 
-    async def admit_business(self, result: ProbeResult) -> None:
-        if not result.global_ok or result.region != "cn" or result.candidate.scheme == "socks4":
+    async def _pool_settings(self) -> dict:
+        getter = getattr(self.repo, "get_proxy_pool_settings", None)
+        return dict(await getter()) if getter is not None else {}
+
+    async def _tyc_cooldowns(self, endpoints: list[str]) -> dict[str, float]:
+        reader = getattr(self.repo, "proxy_pool_tyc_states", None)
+        if reader is None or not endpoints:
+            return {}
+        rows = await reader(endpoints)
+        return {row["endpoint_key"]: tianyancha_retry_after(dict(row)) for row in rows}
+
+    async def _record_tyc_failure(self, node_id, error: str) -> None:
+        try:
+            await self.repo.set_proxy_pool_tyc_failure(node_id, error=error)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The result row still persists tyc_checked_at/last_error below,
+            # so an as-yet-unwritten node is not silently forgotten.
             return
+
+    async def _record_tyc_success(self, node_id) -> None:
+        setter = getattr(self.repo, "set_proxy_pool_tyc_success", None)
+        if setter is None:
+            return
+        try:
+            await setter(node_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    async def admit_business(self, result: ProbeResult, *, tyc_block: asyncio.Event | None = None,
+                             tyc_semaphore: asyncio.Semaphore | None = None,
+                             tyc_cooldown: float = 0.0) -> None:
+        """Verify ICP/TYC independently of the overseas generic target.
+
+        A failed TYC check only clears ``tyc_ok``; it never aborts the batch.
+        A 429/Retry-After sets ``tyc_block`` so the remaining candidates in this
+        batch keep their global/ICP results without hammering the provider.
+        """
+        candidate = result.candidate
+        if candidate.scheme == "socks4":
+            # SOCKS4 has no remote DNS and is excluded from ICP/TYC routing.
+            return
+        if result.connection_failure:
+            # The proxy listener itself is unreachable. A second CONNECT to a
+            # mainland target would only repeat the same hard failure; a
+            # timeout stays eligible because it may be an overseas-only block.
+            return
+        if not (result.global_ok and result.region == "cn"):
+            if not settings.proxy_probe_domestic_fallback:
+                return
+            try:
+                await domestic_reachable(candidate)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            result.cn_ok = True
         # Candidate identity remains the same after admission, so ICP probes,
         # authentication and pages share this entry's database lease/budget.
-        node_id = await self.repo.proxy_candidate_id(result.candidate.endpoint_key)
+        node_id = await self.repo.proxy_candidate_id(candidate.endpoint_key)
         limiter = SharedIcpLimiter(self.repo.pool)
+
         async def operation():
             async with icp_http_request("GET", ICP_PROBE_URL):
-                return await probe_icp_proxy(result.candidate.url)
+                return await probe_icp_proxy(candidate.url)
+
+        result.icp_attempted = True
         try:
             result.icp_latency_ms = await limiter.run(f"proxy:{node_id}", operation)
             result.capabilities["icp_ok"] = True
+            if result.latency_ms is None and result.icp_latency_ms is not None:
+                result.latency_ms = result.icp_latency_ms
         except IcpSharedRateLimited as exc:
             if exc.upstream:
                 await limiter.cooldown(None, exc.delay)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             pass
+        if not result.capabilities["icp_ok"]:
+            return
+        if tyc_cooldown > 0:
+            result.tyc_error = f"天眼查能力冷却中：{tyc_cooldown:g} 秒后重试"
+            return
+        if tyc_block is not None and tyc_block.is_set():
+            result.tyc_error = "天眼查本批已触发限流，跳过后续能力检测"
+            return
+        result.tyc_attempted = True
+
+        async def check() -> bool:
+            return await verify_tianyancha(candidate.url)
+
         try:
-            result.capabilities["tyc_ok"] = await verify_tianyancha(result.candidate.url)
+            if tyc_semaphore is None:
+                ok = await check()
+            else:
+                async with tyc_semaphore:
+                    ok = await check()
+            result.capabilities["tyc_ok"] = ok
+            await self._record_tyc_success(node_id)
         except TianyanchaCapabilityError as exc:
             result.capabilities["tyc_ok"] = False
-            await self.repo.set_proxy_pool_tyc_failure(node_id, error=str(exc))
-            raise
+            result.tyc_error = str(exc)
+            await self._record_tyc_failure(node_id, str(exc))
+            if exc.http_status == 429 or exc.retry_after:
+                if tyc_block is not None:
+                    tyc_block.set()
 
     async def ingest_candidates(self, values: list[dict], source_id: str, query_id: str = "",
-                                *, on_result=None, run_id=None, token=None) -> list[dict]:
+                                *, on_result=None, run_id=None, token=None,
+                                on_result_error=None) -> list[dict]:
+        pool_settings = await self._pool_settings()
+        stage1_width, stage2_width = _probe_widths(pool_settings)
+        interval = _probe_interval(pool_settings)
         eligible = await self.repo.eligible_proxy_candidates(values)
         candidates = [c for row in eligible if (c := candidate_for_node(row, source_id))]
         saved = [dict(row) for row in await self.repo.verified_proxy_candidates(values)]
         if saved:
             await self.repo.link_verified_proxy_candidates([row["endpoint_key"] for row in saved], source_id, query_id)
+        cooldowns = await self._tyc_cooldowns([c.endpoint_key for c in candidates])
+        tyc_block = asyncio.Event()
+        tyc_semaphore = asyncio.Semaphore(max(1, settings.proxy_probe_tyc_concurrency))
+        admit_semaphore = asyncio.Semaphore(max(2, stage2_width))
+
         async def observed(result):
-            await self.admit_business(result)
-            rows = await self.repo.save_verified_proxy_candidates([result.row()], source_id, query_id, run_id=run_id, token=token)
+            async with admit_semaphore:
+                await self.admit_business(
+                    result, tyc_block=tyc_block, tyc_semaphore=tyc_semaphore,
+                    tyc_cooldown=cooldowns.get(result.candidate.endpoint_key, 0.0))
+            rows = await self.repo.save_verified_proxy_candidates(
+                [result.row()], source_id, query_id, run_id=run_id, token=token,
+                probe_interval_seconds=interval)
             saved.extend(dict(row) for row in rows)
             if on_result:
                 await on_result(result)
-        await probe_candidates(candidates, on_result=observed)
+
+        await probe_candidates(
+            candidates, stage1_concurrency=stage1_width, stage2_concurrency=stage2_width,
+            on_result=observed, on_result_error=on_result_error)
         return saved
 
     async def sources(self) -> list[dict]:
@@ -137,33 +408,64 @@ class ProxySourceService:
                 "message": "已启动后台采集与两级测活"}
 
     async def probe_nodes(self, nodes: list[dict], *, force: bool = False,
-                          token=None, on_result=None) -> dict:
+                          token=None, on_result=None, on_result_error=None) -> dict:
         token = token or uuid4()
+        pool_settings = await self._pool_settings()
+        stage1_width, stage2_width = _probe_widths(pool_settings)
+        interval = _probe_interval(pool_settings)
         claimed = await self.repo.claim_source_probe_nodes([n["id"] for n in nodes], token, force=force)
         by_endpoint = {n["endpoint_key"]: n for n in claimed}
         candidates = [c for n in claimed if (c := candidate_for_node(n, n["source"])) is not None]
+        cooldowns = await self._tyc_cooldowns([c.endpoint_key for c in candidates])
+        tyc_block = asyncio.Event()
+        tyc_semaphore = asyncio.Semaphore(max(1, settings.proxy_probe_tyc_concurrency))
+        admit_semaphore = asyncio.Semaphore(max(2, stage2_width))
         pending: list[dict] = []
         last_flush = asyncio.get_running_loop().time()
 
+        async def flush(batch: list[dict]) -> None:
+            await self.repo.save_generic_probe_results(
+                batch, token, probe_interval_seconds=interval)
+
         async def save(result: ProbeResult) -> None:
             nonlocal last_flush
-            await self.admit_business(result)
+            async with admit_semaphore:
+                await self.admit_business(
+                    result, tyc_block=tyc_block, tyc_semaphore=tyc_semaphore,
+                    tyc_cooldown=cooldowns.get(result.candidate.endpoint_key, 0.0))
             pending.append(result.row())
             if len(pending) >= 100 or asyncio.get_running_loop().time() - last_flush >= .5:
                 batch, pending[:] = list(pending), []
                 last_flush = asyncio.get_running_loop().time()
-                await self.repo.save_generic_probe_results(batch, token)
+                await flush(batch)
             if on_result:
                 await on_result(result)
 
-        results = await probe_candidates(candidates, on_result=save)
-        await self.repo.save_generic_probe_results(pending, token)
+        renew = getattr(self.repo, "renew_source_probe_leases", None)
+
+        async def heartbeat() -> None:
+            while True:
+                await asyncio.sleep(PROBE_LEASE_HEARTBEAT_SECONDS)
+                with contextlib.suppress(Exception):
+                    await renew(token)
+
+        heartbeat_task = asyncio.create_task(heartbeat()) if renew is not None else None
+        try:
+            results = await probe_candidates(
+                candidates, stage1_concurrency=stage1_width, stage2_concurrency=stage2_width,
+                on_result=save, on_result_error=on_result_error)
+            await flush(pending)
+        finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat_task
         saved = {n["id"]: dict(n) for n in await self.repo.proxy_pool_nodes_by_ids([n["id"] for n in claimed])}
         items = [{"id": by_endpoint[r.candidate.endpoint_key]["id"],
                   "status": saved.get(by_endpoint[r.candidate.endpoint_key]["id"], {}).get("status", "dead"),
                   "latency_ms": r.latency_ms,
-                  "error": r.error, "skipped": False, "success": r.global_ok} for r in results]
-        ok = sum(r.global_ok for r in results)
+                  "error": r.error or r.tyc_error, "skipped": False, "success": r.usable} for r in results]
+        ok = sum(r.usable for r in results)
         return {"items": items, "ok": ok, "failed": len(results) - ok,
                 "skipped": len(nodes) - len(results), "limited": False, "message": "通用两级检测完成"}
 
@@ -178,7 +480,9 @@ class ProxySourceService:
         if run is None:
             return False
         run_id = run["id"]
-        stats = {**counters(), **(run["stats"] or {})}
+        pool_settings = await self._pool_settings()
+        cleanup_days = _cleanup_days(pool_settings)
+        run_union: dict[str, int] = {}
         per_source = dict(run["per_source"] or {})
         seen: set[str] = set()
         heartbeat = asyncio.create_task(self._heartbeat(run_id, token))
@@ -186,7 +490,11 @@ class ProxySourceService:
         progress_lock = asyncio.Lock()
 
         async def snapshot(phase="probing"):
-            await self.repo.save_proxy_source_run(run_id, token, phase=phase, stats=stats, per_source=per_source)
+            # Rebuild from current per_source + the run's union table every
+            # time; a previous source or run must not leak status/HTTP fields.
+            await self.repo.save_proxy_source_run(
+                run_id, token, phase=phase,
+                stats=aggregate_run_stats(per_source, run_union), per_source=per_source)
 
         try:
             states = {r["id"]: dict(r) for r in await self.repo.list_proxy_sources()}
@@ -207,23 +515,24 @@ class ProxySourceService:
                 next_due_seconds = None
                 values = []
                 union_counts = {}
+                previous: dict = {}
                 try:
                     await snapshot("fetching")
                     if not states[source_id]["enabled"]:
                         local.update(status="blocked", skipped_reasons=["source_disabled"])
                         continue
                     state = states[source_id]
-                    stats = state.get("stats") or {}
+                    previous = state.get("stats") or {}
                     last_run_at = state.get("last_run_at")
                     now = datetime.now(timezone.utc)
-                    retry_until = _source_retry_at(stats, last_run_at)
+                    retry_until = _source_retry_at(previous, last_run_at)
                     if retry_until is not None and now < retry_until:
                         # Advance the countdown and the next allowed time before
                         # skipping. Leaving the old retry_seconds untouched is
                         # what let a fixed source stay pinned for a whole day.
                         remaining = max(1, int((retry_until-now).total_seconds() + .999))
-                        cooldown_reason = str(stats.get("retry_reason") or "cooldown")
-                        explicit_retry = bool(stats.get("retry_at")) or int(stats.get("retry_seconds") or 0) > 0
+                        cooldown_reason = str(previous.get("retry_reason") or "cooldown")
+                        explicit_retry = bool(previous.get("retry_at")) or int(previous.get("retry_seconds") or 0) > 0
                         local.update(status="blocked", skipped_reasons=["source_cooldown"],
                                      retry_seconds=remaining, retry_at=retry_until.isoformat(),
                                      retry_reason=cooldown_reason)
@@ -305,6 +614,9 @@ class ProxySourceService:
                             seen.add(endpoint)
                             unique_nodes.append(node)
 
+                    def note_result_error(_exc: Exception) -> None:
+                        local["on_result_error"] += 1
+
                     async def observed(result: ProbeResult):
                         nonlocal last_save
                         local["stage1_done"] += 1
@@ -313,17 +625,29 @@ class ProxySourceService:
                         local["tls_ok"] += result.tls_ok
                         local["global_ok"] += result.global_ok
                         local["cn_ok"] += result.global_ok and result.region == "cn"
+                        local["cn_candidates"] += bool(result.cn_ok or result.region == "cn")
+                        local["icp_attempted"] += result.icp_attempted
+                        local["icp_verified"] += bool(result.capabilities.get("icp_ok"))
+                        local["tyc_attempted"] += result.tyc_attempted
+                        local["tyc_verified"] += bool(result.capabilities.get("tyc_ok"))
+                        local["tyc_rejected"] += bool(result.tyc_attempted and not result.capabilities.get("tyc_ok"))
                         protocol = local.setdefault("protocols", {}).setdefault(result.candidate.scheme,
-                            {"tested": 0, "handshake": 0, "tls": 0, "verified": 0, "icp_verified": 0, "icp_latency_total_ms": 0})
+                            {"tested": 0, "handshake": 0, "tls": 0, "verified": 0, "icp_verified": 0,
+                             "tyc_attempted": 0, "tyc_verified": 0, "icp_latency_total_ms": 0})
                         for name, value in (("tested", 1), ("handshake", result.stage1_ok),
                                             ("tls", result.tls_ok), ("verified", result.global_ok),
                                             ("icp_verified", bool(result.capabilities.get("icp_ok"))),
+                                            ("tyc_attempted", result.tyc_attempted),
+                                            ("tyc_verified", bool(result.capabilities.get("tyc_ok"))),
                                             ("icp_latency_total_ms", result.icp_latency_ms or 0)):
                             protocol[name] += value
                         if result.error:
                             reasons = local.setdefault("failure_reasons", {})
                             reasons[result.error] = reasons.get(result.error, 0) + 1
-                        if not result.global_ok:
+                        if result.tyc_error:
+                            reasons = local.setdefault("failure_reasons", {})
+                            reasons[result.tyc_error] = reasons.get(result.tyc_error, 0) + 1
+                        if not result.usable:
                             membership[result.candidate.endpoint_key]["rejected"] = True
                             local["rejected"] += 1
                         if result.latency_ms is not None:
@@ -333,13 +657,12 @@ class ProxySourceService:
                             async with progress_lock:
                                 if now - last_save >= .5:
                                     last_save = now
-                                    for key in counters():
-                                        if key not in union_counts:
-                                            stats[key] = sum(v.get(key, 0) for v in per_source.values())
                                     await snapshot()
 
                     if values:
-                        admitted = await self.ingest_candidates(values, source_id, on_result=observed, run_id=run_id, token=token)
+                        admitted = await self.ingest_candidates(
+                            values, source_id, on_result=observed, run_id=run_id, token=token,
+                            on_result_error=note_result_error)
                         for row in admitted:
                             membership[row["endpoint_key"]] = {"endpoint_key": row["endpoint_key"],
                                 "added": row["added"], "cooldown_skipped": False}
@@ -350,9 +673,11 @@ class ProxySourceService:
                     # a second network probe, even across aggregate channels.
                     await self.repo.link_verified_proxy_candidates(list(membership), source_id)
                     union_counts = await self.repo.record_proxy_run_endpoints(run_id, token, list(membership.values()))
-                    stats.update(union_counts)
+                    run_union.clear()
+                    run_union.update(union_counts)
                     if unique_nodes:
-                        await self.probe_nodes(unique_nodes, token=token, on_result=observed)
+                        await self.probe_nodes(unique_nodes, token=token, on_result=observed,
+                                               on_result_error=note_result_error)
                     local["status"] = (("blocked" if retry_reason in {"blocked", "rate_limited"}
                                         and not local.get("fetched") else "partial")
                                        if error else "succeeded")
@@ -374,7 +699,6 @@ class ProxySourceService:
                 # one day. A missing key/proxy block is an environment issue, so
                 # it retries on a short exponential window instead of a full
                 # refresh interval; a real 429 keeps its upstream Retry-After.
-                previous = states[source_id].get("stats") or {}
                 prior_failure_streak = int(previous.get("failure_streak") or 0)
                 prior_blocked_streak = int(previous.get("blocked_streak") or 0)
                 if error:
@@ -402,19 +726,16 @@ class ProxySourceService:
                     retry = 0
                 local["retry_seconds"] = int(retry)
                 local["retry_at"] = (datetime.now(timezone.utc) + timedelta(seconds=int(retry))).isoformat() if retry else ""
-                for key in counters():
-                    if key not in {"unique", "added", "duplicate", "cooldown_skipped", "rejected"}:
-                        stats[key] = sum(v.get(key, 0) for v in per_source.values())
                 await self.repo.finish_proxy_source(source_id, run_id, token, stats=local, cache=cache,
                                                      error=error, retry_seconds=int(retry),
                                                      next_due_seconds=next_due_seconds)
                 await snapshot("source_done")
             statuses = {v["status"] for v in per_source.values()}
-            stats["retired"] = await self.repo.delete_dead_proxy_pool_nodes(0)
-            for name in ("reserved_points", "confirmed_points", "unknown_charge_requests"):
-                stats[name] = sum(v.get(name, 0) for v in per_source.values())
+            retired = await self.repo.delete_dead_proxy_pool_nodes(cleanup_days)
             status = "failed" if statuses == {"failed"} else "partial" if statuses & {"failed", "partial"} else "succeeded"
-            await self.repo.save_proxy_source_run(run_id, token, phase="done", stats=stats,
+            final_stats = aggregate_run_stats(per_source, run_union, retired)
+            final_stats["status"] = status
+            await self.repo.save_proxy_source_run(run_id, token, phase="done", stats=final_stats,
                                                    per_source=per_source, status=status)
             await self.repo.release_proxy_source_run(run_id, token)
         finally:
@@ -424,16 +745,17 @@ class ProxySourceService:
         return True
 
     async def tick(self) -> None:
+        pool_settings = await self._pool_settings()
+        cleanup_days = _cleanup_days(pool_settings)
         await self.repo.cleanup_proxy_source_runs()
-        await self.repo.delete_dead_proxy_pool_nodes(0)
+        await self.repo.delete_dead_proxy_pool_nodes(cleanup_days)
         now = datetime.now(timezone.utc)
         # Legacy manual entries must also prove mainland access before the
         # provider can use them; successful ICP tests alone are insufficient.
         config = await self.repo.get_runtime_config()
         pending = [row for row in config.get("manual_proxies", [])
                    if row.get("enabled") and row.get("status") in {"ok", "ready"}
-                   and not tianyancha_retry_after(row, now)
-                   and (not row.get("tyc_checked_at") or (now-row["tyc_checked_at"]).total_seconds() >= 1800)]
+                   and _manual_tyc_due(row, now)]
         from app.proxy_pool import manual_proxy_url
         # One scheduled entry, never an in-call fallback to another exit.
         # Persisted errors cannot lock the pool forever; the attempt timestamp
@@ -447,16 +769,15 @@ class ProxySourceService:
                 # Capability failure must not starve independent source refresh.
                 continue
             await self.repo.set_manual_proxy_tyc_result(row["id"], ok, row["updated_at"])
-        settings = await self.repo.get_proxy_pool_settings()
         due = [r["id"] for r in await self.repo.list_proxy_sources()
                if r["enabled"] and not r["running_run_id"] and r["next_due_at"] <= now
-               and (r["id"] != "hunter" or settings.get("hunter_key"))]
+               and (r["id"] != "hunter" or pool_settings.get("hunter_key"))]
         if due:
             await self.enqueue(due)
         # Source errors are isolated per source; a dead Hunter bootstrap cannot
         # prevent already queued public sources from being processed.
         await self.execute_one()
-        rows = await self.repo.due_generic_proxy_nodes()
+        rows = await self.repo.due_generic_proxy_nodes(_probe_interval(pool_settings))
         if rows:
             await self.probe_nodes([dict(row) for row in rows])
-        await self.repo.delete_dead_proxy_pool_nodes(0)
+        await self.repo.delete_dead_proxy_pool_nodes(cleanup_days)

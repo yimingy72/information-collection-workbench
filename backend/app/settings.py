@@ -68,6 +68,32 @@ class Settings(BaseSettings):
     icp_global_max_inflight: int = Field(default=0, ge=0, le=256)
     icp_page_timeout_seconds: float = Field(default=30.0, ge=10.0, le=90.0)
     proxy_max_latency_ms: int = Field(default=8000, ge=500, le=30000)
+    # Two-stage generic probing. A public proxy on a consumer line needs more
+    # than the former two seconds to complete a CONNECT/SOCKS handshake, and a
+    # fixed 250-way burst on a 2-vCPU host caused mostly self-inflicted
+    # timeouts. These values are process defaults; the pool UI's
+    # probe_concurrency narrows the worker widths further.
+    proxy_probe_s1_timeout_seconds: float = Field(default=4.0, ge=1.0, le=20.0)
+    proxy_probe_s2_timeout_seconds: float = Field(default=6.0, ge=1.0, le=30.0)
+    # One immediate retry only for a transient connect-level failure. A real
+    # protocol answer (HTTP 407, bad CONNECT banner) is never retried.
+    proxy_probe_s1_retries: int = Field(default=1, ge=0, le=3)
+    proxy_probe_stage1_max_concurrency: int = Field(default=40, ge=1, le=64)
+    proxy_probe_stage2_max_concurrency: int = Field(default=16, ge=1, le=32)
+    # A TYC capability check is a real provider search: keep the batch burst
+    # tiny and independent from generic connectivity concurrency.
+    proxy_probe_tyc_concurrency: int = Field(default=3, ge=1, le=8)
+    # Independent mainland reachability branch. A proxy that cannot reach
+    # Cloudflare's overseas targets can still reach beian.miit.gov.cn and be
+    # useful for ICP/TYC; this branch is what breaks the region=='cn' deadlock.
+    proxy_probe_domestic_fallback: bool = True
+    proxy_probe_domestic_target_host: str = "beian.miit.gov.cn"
+    proxy_probe_domestic_target_port: int = Field(default=443, ge=1, le=65535)
+    # TYC capability rechecks were one real search per minute across the
+    # manual pool. Six hours plus per-entry jitter keeps the same keyword from
+    # looking like a scraper while still bounding staleness.
+    manual_tyc_recheck_seconds: int = Field(default=21600, ge=900, le=86400)
+    manual_tyc_recheck_jitter_seconds: int = Field(default=1800, ge=0, le=7200)
     # Manual proxy entries are server-side dial targets. Loopback, link-local,
     # cloud metadata and private ranges are rejected unless an operator has a
     # legitimate private-network proxy and opts in explicitly.

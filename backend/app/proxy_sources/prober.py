@@ -6,6 +6,7 @@ import base64
 import ipaddress
 import logging
 import re
+import socket
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,10 +25,15 @@ from app.proxy_pool import proxy_http_transport, proxy_tls_context
 from app.proxy_sources.base import Candidate
 from app.settings import settings
 
+# The overseas target is a stable, numeric IPv4 so SOCKS4 never needs DNS.
+# Timing and concurrency defaults come from settings; the module constants
+# remain patchable for local/timeout tests.
 S1_TARGET = ("1.1.1.1", 443)  # numeric IPv4, including for SOCKS4 (not SOCKS4a)
 GENERIC_TARGETS = ("https://www.cloudflare.com/cdn-cgi/trace", "https://example.com/")
-S1_TIMEOUT = 2.0
-S2_TIMEOUT = 5.0
+S1_TIMEOUT = settings.proxy_probe_s1_timeout_seconds
+S2_TIMEOUT = settings.proxy_probe_s2_timeout_seconds
+DEFAULT_STAGE1_CONCURRENCY = 20
+DEFAULT_STAGE2_CONCURRENCY = 8
 TYC_PROBE_KEYWORD = "workbench-egress-validation"
 log = logging.getLogger(__name__)
 
@@ -46,8 +52,13 @@ class TianyanchaCapabilityError(RuntimeError):
 
 def tianyancha_retry_after(row: dict, now: datetime | None = None) -> float:
     """Honor this entry's persisted 429, including across API/worker processes."""
-    error = str(row.get("last_error") or "")
-    checked = row.get("tyc_checked_at") or row.get("last_tested_at")
+    error = str(row.get("tyc_error") or row.get("last_error") or "")
+    # Manual rows persist last_tested_at; pool rows have last_probe_at and,
+    # after migration 057, tyc_checked_at. Falling back to last_probe_at is
+    # what makes a 429 on a persistent pool node actually suppress the next
+    # capability check.
+    checked = (row.get("tyc_checked_at") or row.get("last_probe_at")
+               or row.get("last_tested_at"))
     match = re.search(r"retry_after=([0-9.e+\-]+)", error)
     if not error.startswith("天眼查能力") or "HTTP 429" not in error or not match or not checked:
         return 0.0
@@ -125,27 +136,63 @@ class ProbeResult:
     latency_ms: int | None = None
     icp_latency_ms: int | None = None
     error: str = ""
+    # A timeout is not proof that the listener is gone; only a refused/reset
+    # connection is a hard failure eligible for the dead threshold.
+    connection_failure: bool = False
+    cn_ok: bool = False
+    icp_attempted: bool = False
+    tyc_attempted: bool = False
+    tyc_error: str = ""
     capabilities: dict[str, bool] = field(default_factory=lambda: {
         "global_ok": False, "icp_ok": False, "tyc_ok": False})
 
+    @property
+    def usable(self) -> bool:
+        """Any independently verified business capability, not only global."""
+        return bool(self.global_ok or self.capabilities.get("icp_ok") or self.capabilities.get("tyc_ok"))
+
     def row(self) -> dict:
         return {**self.candidate.row(), "stage1_ok": self.stage1_ok, "tls_ok": self.tls_ok,
-                "global_ok": self.global_ok, "region": self.region, "latency_ms": self.latency_ms,
-                "error": self.error, "capabilities": self.capabilities}
+                "global_ok": self.global_ok, "region": self.region,
+                "latency_ms": self.latency_ms if self.latency_ms is not None else self.icp_latency_ms,
+                "error": self.error, "capabilities": self.capabilities,
+                "connection_failure": self.connection_failure, "cn_ok": self.cn_ok,
+                "icp_attempted": self.icp_attempted, "tyc_attempted": self.tyc_attempted,
+                "tyc_error": self.tyc_error}
 
 
-async def protocol_handshake(candidate: Candidate) -> None:
-    """Check the actual unauthenticated proxy protocol, never just TCP/SYN."""
+async def _numeric_ipv4(host: str) -> str:
+    """SOCKS4 cannot carry a hostname; resolve it with the system resolver."""
+    try:
+        return str(ipaddress.IPv4Address(host))
+    except ipaddress.AddressValueError:
+        pass
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None, family=socket.AF_INET,
+                                                        type=socket.SOCK_STREAM)
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if address.is_global and not address.is_multicast:
+            return str(address)
+    raise ValueError("代理探测目标没有可用的公网 IPv4 地址")
+
+
+async def _tunnel_handshake(candidate: Candidate, target: tuple[str, int], timeout: float) -> None:
+    """Check a real proxy tunnel to exactly one numeric/host target."""
     # Defense in depth: callers cannot send a crafted hostname/private target
     # past the list parser by constructing a Candidate directly.
     if not candidate.proxy_url:
         address = ipaddress.ip_address(candidate.host)
         if not address.is_global or address.is_multicast or "%" in candidate.host:
             raise ValueError("候选必须为公网 IP")
-    async with asyncio.timeout(S1_TIMEOUT):
+    host, port = target
+    async with asyncio.timeout(timeout):
         if candidate.scheme in {"socks4", "socks5"}:
+            dest_host = host
+            if candidate.scheme == "socks4":
+                # SOCKS4 is IPv4-only and has no remote DNS (no SOCKS4a here).
+                dest_host = await _numeric_ipv4(host)
             sock = await Proxy.from_url(candidate.url, rdns=False).connect(
-                dest_host=S1_TARGET[0], dest_port=S1_TARGET[1], timeout=S1_TIMEOUT)
+                dest_host=dest_host, dest_port=port, timeout=timeout)
             sock.close()
             return
         if candidate.scheme not in {"http", "https"}:
@@ -155,7 +202,7 @@ async def protocol_handshake(candidate: Candidate) -> None:
             reader, writer = await asyncio.open_connection(
                 candidate.host, candidate.port, limit=8192,
                 ssl=proxy_tls_context() if candidate.scheme == "https" else None)
-            authority = f"{S1_TARGET[0]}:{S1_TARGET[1]}"
+            authority = f"{host}:{port}"
             auth = ""
             parsed = urlsplit(candidate.url)
             if parsed.username:
@@ -180,7 +227,44 @@ async def protocol_handshake(candidate: Candidate) -> None:
         finally:
             if writer is not None:
                 writer.close()
-                # Do not let a hostile TLS shutdown extend the 2s probe budget.
+                # Do not let a hostile TLS shutdown extend the probe budget.
+
+
+async def protocol_handshake(candidate: Candidate) -> None:
+    """Check the actual proxy protocol against the generic overseas target."""
+    await _tunnel_handshake(candidate, S1_TARGET, S1_TIMEOUT)
+
+
+async def domestic_handshake(candidate: Candidate) -> None:
+    """Independent mainland branch: prove a tunnel to the ICP homepage host."""
+    await _tunnel_handshake(
+        candidate,
+        (settings.proxy_probe_domestic_target_host, settings.proxy_probe_domestic_target_port),
+        S1_TIMEOUT,
+    )
+
+
+async def with_s1_retry(operation: Callable[[], Awaitable[None]]) -> None:
+    """Retry once only for a transient connect-level failure.
+
+    A protocol answer (HTTP 407, malformed CONNECT banner, SOCKS auth reply)
+    is evidence about the entry and must not be retried as if it were a blip.
+    """
+    attempts = max(0, int(settings.proxy_probe_s1_retries)) + 1
+    for attempt in range(attempts):
+        try:
+            await operation()
+            return
+        except asyncio.CancelledError:
+            raise
+        except (TimeoutError, OSError):
+            if attempt + 1 >= attempts:
+                raise
+            await asyncio.sleep(.15)
+
+
+async def domestic_reachable(candidate: Candidate) -> None:
+    await with_s1_retry(lambda: domestic_handshake(candidate))
 
 
 async def verified_https(candidate: Candidate) -> ProbeResult:
@@ -229,15 +313,18 @@ async def verified_https(candidate: Candidate) -> ProbeResult:
 
 
 async def probe_candidates(
-    candidates: Iterable[Candidate], *, stage1_concurrency: int = 250,
-    stage2_concurrency: int = 30,
+    candidates: Iterable[Candidate], *,
+    stage1_concurrency: int = DEFAULT_STAGE1_CONCURRENCY,
+    stage2_concurrency: int = DEFAULT_STAGE2_CONCURRENCY,
     handshake: Callable[[Candidate], Awaitable[None]] = protocol_handshake,
     verify: Callable[[Candidate], Awaitable[ProbeResult]] = verified_https,
     on_result: Callable[[ProbeResult], Awaitable[None]] | None = None,
+    on_result_error: Callable[[Exception], None] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> list[ProbeResult]:
     """Finite queues and fixed workers: never create one task per dead proxy."""
-    width1 = max(1, min(500, int(stage1_concurrency)))
-    width2 = max(1, min(50, int(stage2_concurrency)))
+    width1 = max(1, min(settings.proxy_probe_stage1_max_concurrency, int(stage1_concurrency)))
+    width2 = max(1, min(settings.proxy_probe_stage2_max_concurrency, int(stage2_concurrency)))
     queue1: asyncio.Queue[Candidate | None] = asyncio.Queue(2000)
     queue2: asyncio.Queue[Candidate | None] = asyncio.Queue(2000)
     per_ip: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(2))
@@ -246,17 +333,32 @@ async def probe_candidates(
     async def emit(result: ProbeResult) -> None:
         results.append(result)
         if on_result:
-            await on_result(result)
+            try:
+                await on_result(result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # a callback bug must never kill the batch
+                if stats is not None:
+                    stats["on_result_error"] = stats.get("on_result_error", 0) + 1
+                log.warning("代理探测结果回调失败（%s）", type(exc).__name__)
+                if on_result_error is not None:
+                    on_result_error(exc)
 
     async def stage1() -> None:
         while (candidate := await queue1.get()) is not None:
             try:
                 async with per_ip[candidate.host]:
-                    async with asyncio.timeout(S1_TIMEOUT):
-                        await handshake(candidate)
+                    async def attempt() -> None:
+                        async with asyncio.timeout(S1_TIMEOUT):
+                            await handshake(candidate)
+                    await with_s1_retry(attempt)
             except Exception as exc:
                 reason = "timeout" if isinstance(exc, TimeoutError) else "protocol_or_connect"
-                await emit(ProbeResult(candidate, error=f"handshake:{reason}:{type(exc).__name__}"))
+                await emit(ProbeResult(
+                    candidate, error=f"handshake:{reason}:{type(exc).__name__}",
+                    connection_failure=(
+                        not isinstance(exc, TimeoutError) and isinstance(exc, OSError)),
+                ))
             else:
                 await queue2.put(candidate)
 

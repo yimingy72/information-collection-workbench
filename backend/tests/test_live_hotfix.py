@@ -94,7 +94,7 @@ async def test_hunter_balance_calibrates_false_zero_without_erasing_concurrent_r
 async def test_only_verified_candidates_enter_pool_and_business_admission_is_separate(pg_repo, monkeypatch):
     candidates = [Candidate("http", "1.1.1.1", 3128), Candidate("socks5", "2.2.2.2", 1080),
                   Candidate("socks4", "3.3.3.3", 1080), Candidate("http", "4.4.4.4", 8080)]
-    async def probes(items, *, on_result):
+    async def probes(items, *, on_result, **kwargs):
         results = []
         for candidate in items:
             ok = candidate.host != "4.4.4.4"
@@ -249,7 +249,7 @@ async def test_manual_only_healthy_import_deletes_explicit_failure_but_keeps_coo
 
 
 @pytest.mark.asyncio
-async def test_candidate_admission_is_fenced_and_failed_rediscovery_removes_display_row(pg_repo):
+async def test_candidate_admission_is_fenced_and_failed_rediscovery_keeps_progressive_row(pg_repo):
     token = uuid4()
     await pg_repo.enqueue_proxy_source_run(["maximilianfeix"])
     run = await pg_repo.claim_proxy_source_run(token)
@@ -263,9 +263,13 @@ async def test_candidate_admission_is_fenced_and_failed_rediscovery_removes_disp
     bad = ProbeResult(candidate).row()
     assert await pg_repo.save_verified_proxy_candidates([dict(bad)], "maximilianfeix", run_id=run["id"], token=uuid4()) == []
     assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_dead_tombstones") == 0
-    await pg_repo.save_verified_proxy_candidates([bad], "maximilianfeix", run_id=run["id"], token=token)
-    assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_pool_nodes") == 0
-    assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_dead_tombstones") == 1
+    assert await pg_repo.save_verified_proxy_candidates([bad], "maximilianfeix", run_id=run["id"], token=token) == []
+    # A single failed rediscovery is not proof of death: keep the row,
+    # increment the failure counter and retest in 15 minutes without a
+    # tombstone or a 24-hour exclusion.
+    kept = await pg_repo.pool.fetchrow("SELECT * FROM proxy_pool_nodes")
+    assert kept["status"] == "active" and kept["fail_count"] == 1 and kept["hard_fail_count"] == 0
+    assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_dead_tombstones") == 0
 
 
 @pytest.mark.asyncio

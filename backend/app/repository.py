@@ -1558,12 +1558,25 @@ class Repository(ScanTelemetryRepository):
                    last_error=CASE WHEN $4<>'' OR last_error LIKE '天眼查能力%' THEN $4 ELSE last_error END
                WHERE id=$1 AND updated_at=$3""", proxy_id, success, revision, error)
 
-    async def set_proxy_pool_tyc_failure(self, proxy_id, *, error: str) -> None:
+    async def set_proxy_pool_tyc_failure(self, proxy_id, *, error: str) -> bool:
         # An aborted recheck must not leave an old TYC success routable.
-        await self.pool.execute(
+        # RETURNING makes an unpersisted node an explicit miss; the same
+        # failure is then persisted with the candidate row by
+        # save_verified_proxy_candidates instead of being silently dropped.
+        return bool(await self.pool.fetchval(
             """UPDATE proxy_pool_nodes
-               SET capabilities=capabilities || '{"tyc_ok":false}'::jsonb, last_error=$2
-               WHERE id=$1""", proxy_id, error)
+               SET capabilities=capabilities || '{"tyc_ok":false}'::jsonb,
+                   last_error=$2, tyc_error=$2, tyc_checked_at=clock_timestamp()
+               WHERE id=$1 RETURNING TRUE""", proxy_id, error))
+
+    async def set_proxy_pool_tyc_success(self, proxy_id) -> bool:
+        # Keep unrelated probe errors; only a prior TYC diagnostic is cleared.
+        return bool(await self.pool.fetchval(
+            """UPDATE proxy_pool_nodes
+               SET capabilities=capabilities || '{"tyc_ok":true}'::jsonb,
+                   tyc_checked_at=clock_timestamp(), tyc_error='',
+                   last_error=CASE WHEN last_error LIKE '天眼查能力%' THEN '' ELSE last_error END
+               WHERE id=$1 RETURNING TRUE""", proxy_id))
 
     async def migrate_legacy_subdomain_credentials(self, source_id: str):
         from app.subdomain_engine.catalog import get_spec
@@ -1835,6 +1848,9 @@ class Repository(ScanTelemetryRepository):
             """SELECT * FROM proxy_pool_nodes
                 WHERE source IN ('hunter','manual') AND scheme<>'socks4'
                   AND (capabilities->>'icp_ok')='true' AND approved
+                  -- Generic two-stage probing owns rows it already scheduled;
+                  -- legacy ICP probing remains only for rows it never touched.
+                  AND next_probe_at IS NULL
                   AND ((status='probing' AND (last_probe_at IS NULL
                        OR last_probe_at < now() - $1 * interval '1 second'))
                    OR (status='active' AND (last_probe_at IS NULL
@@ -1858,7 +1874,7 @@ class Repository(ScanTelemetryRepository):
             """INSERT INTO proxy_pool_nodes
                  (url, scheme, endpoint_key, source, hunter_query, status, last_error, approved, capabilities)
                SELECT p.url, p.scheme, regexp_replace(p.url,'^socks5h:','socks5:'),
-                      'manual', '', 'probing', '', TRUE,
+                      'manual', '', 'probing', '', FALSE,
                       jsonb_build_object('global_ok',false,'icp_ok',false,'tyc_ok',false)
                  FROM jsonb_to_recordset($1::jsonb) AS p(url TEXT, scheme TEXT)
                ON CONFLICT (url) DO NOTHING
@@ -1884,6 +1900,7 @@ class Repository(ScanTelemetryRepository):
                       latency_ms=CASE WHEN $2 THEN $3 ELSE latency_ms END,
                       success_count=success_count + CASE WHEN $2 THEN 1 ELSE 0 END,
                       fail_count=CASE WHEN $2 THEN 0 ELSE fail_count + 1 END,
+                      hard_fail_count=CASE WHEN $2 THEN 0 ELSE hard_fail_count + 1 END,
                       last_probe_at=now(),
                       last_ok_at=CASE WHEN $2 THEN now() ELSE last_ok_at END,
                       last_error=$4,
@@ -1897,7 +1914,10 @@ class Repository(ScanTelemetryRepository):
                  SELECT endpoint_key,now()+interval '15 minutes' FROM updated WHERE status='dead' AND NOT $2
                  ON CONFLICT(endpoint_key) DO UPDATE SET failures=proxy_dead_tombstones.failures+1,
                    last_failed_at=now(),cooldown_until=now()+CASE proxy_dead_tombstones.failures
-                     WHEN 1 THEN interval '1 hour' WHEN 2 THEN interval '6 hours' ELSE interval '24 hours' END
+                     WHEN 1 THEN interval '1 hour' WHEN 2 THEN interval '6 hours' ELSE interval '6 hours' END
+               ), cleared AS (
+                 DELETE FROM proxy_dead_tombstones t USING updated u
+                  WHERE $2 AND t.endpoint_key=u.endpoint_key
                ) SELECT * FROM updated""",
             node_id, success, latency_ms, error, failure_threshold,
         )
@@ -2066,22 +2086,32 @@ class Repository(ScanTelemetryRepository):
                SELECT id,$2,$3 FROM proxy_pool_nodes WHERE endpoint_key=ANY($1::text[]) AND status='active'
                ON CONFLICT(node_id,source_id,query_id) DO UPDATE SET last_seen=now()""", endpoints, source_id, query_id)
 
+    async def proxy_pool_tyc_states(self, endpoints: list[str]) -> list[asyncpg.Record]:
+        if not endpoints:
+            return []
+        return await self.pool.fetch(
+            """SELECT endpoint_key,last_error,tyc_error,tyc_checked_at,last_probe_at FROM proxy_pool_nodes
+               WHERE endpoint_key=ANY($1::text[])
+                 AND (tyc_error LIKE '天眼查能力%' OR last_error LIKE '天眼查能力%')""", endpoints)
+
     async def eligible_proxy_candidates(self, values: list[dict]) -> list[dict]:
         return await self.pool.fetch(
             """SELECT DISTINCT regexp_replace(p.url,'^socks5h:','socks5:') AS url,p.scheme
                FROM jsonb_to_recordset($1::jsonb) p(url text,scheme text)
                WHERE NOT EXISTS (SELECT 1 FROM proxy_dead_tombstones t
                  WHERE t.endpoint_key=regexp_replace(p.url,'^socks5h:','socks5:') AND t.cooldown_until>now())
-               AND NOT EXISTS (SELECT 1 FROM proxy_pool_nodes n WHERE n.endpoint_key=regexp_replace(p.url,'^socks5h:','socks5:')
-                 AND n.status='active' AND n.capabilities->>'global_ok'='true' AND n.next_probe_at>now())""",
+               AND NOT EXISTS (SELECT 1 FROM proxy_pool_nodes n
+                 WHERE n.endpoint_key=regexp_replace(p.url,'^socks5h:','socks5:')
+                   AND n.status='active' AND n.next_probe_at>now())""",
             json.dumps(values))
 
     async def verified_proxy_candidates(self, values: list[dict]) -> list[asyncpg.Record]:
         return await self.pool.fetch(
             """SELECT *,false AS added,false AS cooldown_skipped FROM proxy_pool_nodes n
-               WHERE endpoint_key=ANY($1::text[]) AND status='active' AND capabilities->>'global_ok'='true'
+               WHERE endpoint_key=ANY($1::text[]) AND status='active'
                  AND next_probe_at>now() AND NOT EXISTS(SELECT 1 FROM proxy_dead_tombstones t
-                   WHERE t.endpoint_key=n.endpoint_key AND t.cooldown_until>now())""", [row["url"].replace("socks5h:", "socks5:", 1) for row in values])
+                   WHERE t.endpoint_key=n.endpoint_key AND t.cooldown_until>now())""",
+            [row["url"].replace("socks5h:", "socks5:", 1) for row in values])
 
     async def proxy_candidate_membership(self, values: list[dict]) -> list[asyncpg.Record]:
         return await self.pool.fetch(
@@ -2090,43 +2120,138 @@ class Repository(ScanTelemetryRepository):
                 LEFT JOIN proxy_dead_tombstones t ON t.endpoint_key=p.url""", json.dumps(values))
 
     async def save_verified_proxy_candidates(self, values: list[dict], source_id: str, query_id: str = "",
-                                              *, run_id: UUID | None = None, token: UUID | None = None) -> list[asyncpg.Record]:
+                                              *, run_id: UUID | None = None, token: UUID | None = None,
+                                              probe_interval_seconds: int = 1800) -> list[asyncpg.Record]:
+        if not values:
+            return []
+        # One prefetch by endpoint instead of a SELECT per candidate. Besides
+        # removing the N+1 (416 rows used to mean 416 round trips), it lets
+        # concurrent callers reuse the same deterministic id and settle a race
+        # through ON CONFLICT instead of proxy_pool_nodes_pkey.
+        endpoints = list({row["endpoint_key"] for row in values})
+        existing = await self.pool.fetch(
+            """SELECT DISTINCT ON (endpoint_key) endpoint_key,id,url,scheme
+                 FROM proxy_pool_nodes WHERE endpoint_key=ANY($1::text[])
+                ORDER BY endpoint_key,created_at,id""", endpoints)
+        by_endpoint = {row["endpoint_key"]: row for row in existing}
         for row in values:
-            existing = await self.pool.fetchrow(
-                "SELECT id,url,scheme FROM proxy_pool_nodes WHERE endpoint_key=$1 ORDER BY created_at,id LIMIT 1", row["endpoint_key"])
-            if existing:
-                row.update(id=str(existing["id"]), url=existing["url"], scheme=existing["scheme"])
+            current = by_endpoint.get(row["endpoint_key"])
+            if current is not None:
+                row.update(id=str(current["id"]), url=current["url"], scheme=current["scheme"])
             else:
-                row["id"] = str(await self.proxy_candidate_id(row["endpoint_key"]))
+                row["id"] = str(uuid5(NAMESPACE_URL, "icw-proxy:" + row["endpoint_key"]))
+        interval = max(60, int(probe_interval_seconds))
         return await self.pool.fetch(
             """WITH input AS (
                  SELECT * FROM jsonb_to_recordset($1::jsonb) p(id uuid,url text,scheme text,endpoint_key text,
-                   global_ok bool,stage1_ok bool,tls_ok bool,capabilities jsonb,region text,latency_ms int,error text)
+                   global_ok bool,stage1_ok bool,tls_ok bool,capabilities jsonb,region text,latency_ms int,error text,
+                   connection_failure bool,icp_attempted bool,tyc_attempted bool,tyc_error text)
                   WHERE $4::uuid IS NULL OR EXISTS(SELECT 1 FROM proxy_source_runs
                     WHERE id=$4 AND worker_token=$5 AND lease_until>now())
+               ), prior AS (
+                 SELECT n.endpoint_key,n.id AS existing_id,n.url AS existing_url,n.scheme AS existing_scheme,
+                        n.approval,n.fail_count AS prior_fail_count,
+                        n.hard_fail_count AS prior_hard_fail_count
+                   FROM proxy_pool_nodes n JOIN input p USING(endpoint_key)
+                  ORDER BY n.endpoint_key
+                  FOR UPDATE OF n
+               ), evaluated AS (
+                 SELECT p.*,pr.existing_id,pr.existing_url,pr.existing_scheme,
+                        COALESCE(pr.prior_fail_count,0) AS prior_fail_count,
+                        COALESCE(pr.prior_hard_fail_count,0) AS prior_hard_fail_count,
+                        COALESCE(pr.approval,'auto') AS prior_approval,
+                        (p.global_ok
+                         OR COALESCE((p.capabilities->>'icp_ok')::boolean,false)
+                         OR COALESCE((p.capabilities->>'tyc_ok')::boolean,false)) AS fresh_ok
+                   FROM input p LEFT JOIN prior pr USING(endpoint_key)
+               ), updated AS (
+                 UPDATE proxy_pool_nodes n SET
+                   capabilities=n.capabilities || jsonb_build_object('global_ok',e.global_ok)
+                     || CASE WHEN e.icp_attempted OR COALESCE((e.capabilities->>'icp_ok')::boolean,false)
+                          THEN jsonb_build_object('icp_ok',
+                          COALESCE((e.capabilities->>'icp_ok')::boolean,false)) ELSE '{}'::jsonb END
+                     || CASE WHEN e.tyc_attempted OR COALESCE((e.capabilities->>'tyc_ok')::boolean,false)
+                          THEN jsonb_build_object('tyc_ok',
+                          COALESCE((e.capabilities->>'tyc_ok')::boolean,false)) ELSE '{}'::jsonb END,
+                   status=CASE WHEN e.fresh_ok THEN 'active'
+                               WHEN e.connection_failure AND e.prior_hard_fail_count+1>=3 THEN 'dead'
+                               WHEN n.status='dead' THEN 'dead' ELSE 'active' END,
+                   approved=CASE WHEN e.fresh_ok AND n.approval<>'deny' THEN TRUE ELSE n.approved END,
+                   fail_count=CASE WHEN e.fresh_ok THEN 0 ELSE n.fail_count+1 END,
+                   hard_fail_count=CASE WHEN e.fresh_ok THEN 0
+                     WHEN e.connection_failure THEN n.hard_fail_count+1 ELSE n.hard_fail_count END,
+                   success_count=n.success_count+CASE WHEN e.fresh_ok THEN 1 ELSE 0 END,
+                   stage1_ok=e.stage1_ok,tls_ok=e.tls_ok,
+                   region=CASE WHEN e.global_ok THEN COALESCE(NULLIF(e.region,''),n.region) ELSE n.region END,
+                   latency_ms=CASE WHEN e.global_ok AND e.latency_ms IS NOT NULL THEN e.latency_ms ELSE n.latency_ms END,
+                   last_probe_at=now(),
+                   last_ok_at=CASE WHEN e.fresh_ok THEN now() ELSE n.last_ok_at END,
+                   last_error=CASE WHEN e.fresh_ok AND COALESCE(e.tyc_error,'')='' THEN ''
+                     ELSE COALESCE(NULLIF(concat_ws('；',NULLIF(e.error,''),
+                       NULLIF(e.tyc_error,'')),''),'') END,
+                   tyc_checked_at=CASE WHEN e.tyc_attempted THEN now() ELSE n.tyc_checked_at END,
+                   tyc_error=CASE WHEN e.tyc_attempted THEN COALESCE(e.tyc_error,'') ELSE n.tyc_error END,
+                   disabled_at=CASE WHEN e.fresh_ok THEN NULL
+                     WHEN e.connection_failure AND e.prior_hard_fail_count+1>=3
+                       THEN COALESCE(n.disabled_at,now()) ELSE n.disabled_at END,
+                   next_probe_at=now()+CASE WHEN e.fresh_ok THEN $6 * interval '1 second'
+                     ELSE LEAST($6,900) * interval '1 second' END,
+                   probe_token=NULL,probe_lease_until=NULL,last_seen=now()
+                  FROM evaluated e
+                 WHERE n.endpoint_key=e.endpoint_key AND e.existing_id IS NOT NULL
+                 RETURNING n.*,false AS added,e.fresh_ok
+               ), inserted AS (
+                 INSERT INTO proxy_pool_nodes(id,url,scheme,endpoint_key,source,hunter_query,status,approved,approval,
+                   capabilities,region,latency_ms,stage1_ok,tls_ok,last_probe_at,last_ok_at,next_probe_at,
+                   success_count,fail_count,hard_fail_count,last_error,tyc_checked_at,tyc_error)
+                 SELECT e.id,e.url,e.scheme,e.endpoint_key,$2,$3,'active',TRUE,'auto',
+                   jsonb_build_object('global_ok',e.global_ok,
+                     'icp_ok',COALESCE((e.capabilities->>'icp_ok')::boolean,false),
+                     'tyc_ok',COALESCE((e.capabilities->>'tyc_ok')::boolean,false)),
+                   COALESCE(NULLIF(e.region,''),'unknown'),e.latency_ms,e.stage1_ok,e.tls_ok,
+                   now(),now(),now()+$6*interval '1 second',1,0,0,
+                   CASE WHEN e.fresh_ok AND COALESCE(e.tyc_error,'')='' THEN ''
+                     ELSE COALESCE(NULLIF(concat_ws('；',NULLIF(e.error,''),
+                       NULLIF(e.tyc_error,'')),''),'') END,
+                   CASE WHEN e.tyc_attempted THEN now() END,
+                   CASE WHEN e.tyc_attempted THEN COALESCE(e.tyc_error,'') ELSE '' END
+                   FROM evaluated e WHERE e.existing_id IS NULL AND e.fresh_ok
+                 ON CONFLICT (id) DO UPDATE SET
+                   status='active',
+                   approved=CASE WHEN proxy_pool_nodes.approval='deny' THEN FALSE ELSE TRUE END,
+                   capabilities=proxy_pool_nodes.capabilities || EXCLUDED.capabilities,
+                   region=EXCLUDED.region,latency_ms=EXCLUDED.latency_ms,
+                   stage1_ok=EXCLUDED.stage1_ok,tls_ok=EXCLUDED.tls_ok,
+                   last_seen=now(),last_probe_at=now(),last_ok_at=now(),
+                   next_probe_at=EXCLUDED.next_probe_at,
+                   success_count=proxy_pool_nodes.success_count+1,
+                   fail_count=0,hard_fail_count=0,disabled_at=NULL,
+                   tyc_checked_at=COALESCE(EXCLUDED.tyc_checked_at,proxy_pool_nodes.tyc_checked_at),
+                   tyc_error=CASE WHEN EXCLUDED.tyc_checked_at IS NOT NULL THEN EXCLUDED.tyc_error
+                     ELSE proxy_pool_nodes.tyc_error END,
+                   last_error=EXCLUDED.last_error
+                 RETURNING *, (xmax=0) AS added,TRUE AS fresh_ok
+               ), saved AS (
+                 SELECT * FROM updated WHERE fresh_ok
+                 UNION ALL SELECT * FROM inserted
                ), failed AS (
                  INSERT INTO proxy_dead_tombstones(endpoint_key,cooldown_until)
-                 SELECT endpoint_key,now()+interval '15 minutes' FROM input WHERE NOT global_ok
+                 SELECT e.endpoint_key,now()+interval '15 minutes' FROM evaluated e
+                  WHERE NOT e.fresh_ok
+                    AND (e.existing_id IS NULL
+                         OR (e.connection_failure AND e.prior_hard_fail_count+1>=3))
                  ON CONFLICT(endpoint_key) DO UPDATE SET failures=proxy_dead_tombstones.failures+1,
                    last_failed_at=now(),cooldown_until=now()+CASE proxy_dead_tombstones.failures
-                     WHEN 1 THEN interval '1 hour' WHEN 2 THEN interval '6 hours' ELSE interval '24 hours' END
-               ), removed AS (
-                 DELETE FROM proxy_pool_nodes n USING input p
-                  WHERE n.endpoint_key=p.endpoint_key AND NOT p.global_ok
-               ), saved AS (
-                 INSERT INTO proxy_pool_nodes(id,url,scheme,endpoint_key,source,hunter_query,status,approved,
-                   capabilities,region,latency_ms,stage1_ok,tls_ok,last_probe_at,last_ok_at,next_probe_at,success_count)
-                 SELECT id,url,scheme,endpoint_key,$2,$3,'active',true,capabilities,region,latency_ms,
-                   stage1_ok,tls_ok,now(),now(),now()+interval '30 minutes',1 FROM input WHERE global_ok
-                 ON CONFLICT(url) DO UPDATE SET status='active',approved=true,capabilities=EXCLUDED.capabilities,
-                   region=EXCLUDED.region,latency_ms=EXCLUDED.latency_ms,stage1_ok=true,tls_ok=true,
-                   last_seen=now(),last_probe_at=now(),last_ok_at=now(),next_probe_at=EXCLUDED.next_probe_at,
-                   success_count=proxy_pool_nodes.success_count+1,fail_count=0,disabled_at=NULL,last_error=''
-                 RETURNING *, (xmax=0) AS added
+                     WHEN 1 THEN interval '1 hour' WHEN 2 THEN interval '6 hours' ELSE interval '6 hours' END
+               ), cleared AS (
+                 DELETE FROM proxy_dead_tombstones t USING evaluated e
+                  WHERE e.fresh_ok AND t.endpoint_key=e.endpoint_key
                ), linked AS (
-                 INSERT INTO proxy_node_sources(node_id,source_id,query_id) SELECT id,$2,$3 FROM saved
+                 INSERT INTO proxy_node_sources(node_id,source_id,query_id)
+                 SELECT id,$2,$3 FROM saved
                  ON CONFLICT(node_id,source_id,query_id) DO UPDATE SET last_seen=now()
-               ) SELECT saved.*,false AS cooldown_skipped FROM saved""", json.dumps(values), source_id, query_id, run_id, token)
+               ) SELECT saved.*,false AS cooldown_skipped FROM saved""",
+            json.dumps(values), source_id, query_id, run_id, token, interval)
 
     async def list_proxy_sources(self) -> list[asyncpg.Record]:
         return await self.pool.fetch("SELECT * FROM proxy_sources ORDER BY id")
@@ -2258,9 +2383,14 @@ class Repository(ScanTelemetryRepository):
         return dict(row)
 
     async def approve_generic_proxy(self, node_id: UUID, approved: bool) -> asyncpg.Record | None:
+        # approval records operator intent separately from probe health. A
+        # later successful probe never flips an explicit deny back to allowed.
         return await self.pool.fetchrow(
-            """UPDATE proxy_pool_nodes SET approved=$2 WHERE id=$1
-               AND (NOT $2 OR (status='active' AND capabilities->>'global_ok'='true')) RETURNING *""", node_id, approved)
+            """UPDATE proxy_pool_nodes SET approved=$2,
+                   approval=CASE WHEN $2 THEN 'allow' ELSE 'deny' END
+               WHERE id=$1 AND (NOT $2 OR (status='active' AND (
+                     capabilities->>'global_ok'='true' OR capabilities->>'icp_ok'='true'
+                     OR capabilities->>'tyc_ok'='true'))) RETURNING *""", node_id, approved)
 
     async def cleanup_proxy_source_runs(self) -> None:
         await self.pool.execute("DELETE FROM proxy_source_runs WHERE finished_at<now()-interval '30 days'")
@@ -2280,43 +2410,96 @@ class Repository(ScanTelemetryRepository):
                                   WHERE t.endpoint_key=n.endpoint_key AND t.cooldown_until>now())
                RETURNING n.*""", node_ids, token, force)
 
-    async def due_generic_proxy_nodes(self, limit: int = 500) -> list[asyncpg.Record]:
-        return await self.pool.fetch(
-            """SELECT * FROM proxy_pool_nodes n WHERE (next_probe_at IS NULL OR next_probe_at<=now())
-                AND (probe_lease_until IS NULL OR probe_lease_until<now())
-                AND NOT EXISTS (SELECT 1 FROM proxy_dead_tombstones t
-                  WHERE t.endpoint_key=n.endpoint_key AND t.cooldown_until>now())
-               ORDER BY next_probe_at NULLS FIRST,created_at,id LIMIT $1""", limit)
+    async def renew_source_probe_leases(self, token: UUID, seconds: int = 120) -> int:
+        # Probing a large batch can exceed the 120 s claim lease; a heartbeat
+        # keeps every still-running worker's results writable instead of
+        # silently discarding them when probe_lease_until passes.
+        return int(await self.pool.fetchval(
+            """WITH renewed AS (
+                 UPDATE proxy_pool_nodes SET probe_lease_until=now()+$2*interval '1 second'
+                  WHERE probe_token=$1
+                 RETURNING 1)
+               SELECT count(*) FROM renewed""", token, max(30, int(seconds))) or 0)
 
-    async def save_generic_probe_results(self, values: list[dict], token: UUID) -> None:
+    async def due_generic_proxy_nodes(self, interval_seconds: int = 1800,
+                                      limit: int = 500) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            """SELECT * FROM proxy_pool_nodes n
+                WHERE CASE WHEN next_probe_at IS NOT NULL THEN next_probe_at<=now()
+                           ELSE (last_probe_at IS NULL
+                                 OR last_probe_at<=now()-$1*interval '1 second') END
+                  AND (probe_lease_until IS NULL OR probe_lease_until<now())
+                  AND NOT EXISTS (SELECT 1 FROM proxy_dead_tombstones t
+                    WHERE t.endpoint_key=n.endpoint_key AND t.cooldown_until>now())
+                ORDER BY next_probe_at NULLS FIRST,created_at,id LIMIT $2""",
+            max(0, int(interval_seconds)), limit)
+
+    async def save_generic_probe_results(self, values: list[dict], token: UUID,
+                                         probe_interval_seconds: int = 1800) -> None:
         if not values:
             return
+        interval = max(60, int(probe_interval_seconds))
         await self.pool.execute(
-            """WITH updated AS (
+            """WITH input AS (
+                 SELECT * FROM jsonb_to_recordset($1::jsonb) p(endpoint_key text,stage1_ok bool,tls_ok bool,
+                   global_ok bool,region text,latency_ms int,error text,capabilities jsonb,
+                   connection_failure bool,icp_attempted bool,tyc_attempted bool,tyc_error text)
+               ), evaluated AS (
+                 SELECT p.*,n.status AS prior_status,n.approval,
+                        n.fail_count AS prior_fail_count,n.hard_fail_count AS prior_hard_fail_count,
+                        n.capabilities AS prior_capabilities,
+                        (p.global_ok
+                         OR COALESCE((p.capabilities->>'icp_ok')::boolean,false)
+                         OR COALESCE((p.capabilities->>'tyc_ok')::boolean,false)) AS fresh_ok
+                   FROM input p JOIN proxy_pool_nodes n USING(endpoint_key)
+                  WHERE n.probe_token=$2 AND n.probe_lease_until>now()
+               ), updated AS (
                  UPDATE proxy_pool_nodes n SET
-                   stage1_ok=p.stage1_ok,tls_ok=p.tls_ok,
-                   capabilities=COALESCE(p.capabilities,jsonb_set(n.capabilities,'{global_ok}',to_jsonb(p.global_ok))), approved=p.global_ok,
-                   region=CASE WHEN p.global_ok THEN p.region ELSE n.region END,
-                   latency_ms=CASE WHEN p.global_ok THEN p.latency_ms ELSE n.latency_ms END,
-                   status=CASE WHEN p.global_ok THEN 'active'
-                          WHEN n.status='active' AND n.fail_count<2 THEN 'active' ELSE 'dead' END,
-                   success_count=n.success_count+CASE WHEN p.global_ok THEN 1 ELSE 0 END,
-                   fail_count=CASE WHEN p.global_ok THEN 0 ELSE n.fail_count+1 END,
-                   last_probe_at=now(),last_ok_at=CASE WHEN p.global_ok THEN now() ELSE n.last_ok_at END,
-                   last_error=p.error,probe_token=NULL,probe_lease_until=NULL,
-                   next_probe_at=now()+CASE WHEN p.global_ok THEN interval '30 minutes' ELSE interval '15 minutes' END,
-                   disabled_at=CASE WHEN p.global_ok THEN NULL
-                     WHEN n.status<>'active' OR n.fail_count>=2 THEN COALESCE(n.disabled_at,now()) ELSE n.disabled_at END
-                 FROM jsonb_to_recordset($1::jsonb) p(endpoint_key text,stage1_ok bool,tls_ok bool,
-                       global_ok bool,region text,latency_ms int,error text,capabilities jsonb)
-                 WHERE n.endpoint_key=p.endpoint_key AND n.probe_token=$2 AND n.probe_lease_until>now()
-                 RETURNING n.endpoint_key,n.status
-               ) INSERT INTO proxy_dead_tombstones(endpoint_key,cooldown_until)
+                   stage1_ok=e.stage1_ok,tls_ok=e.tls_ok,
+                   capabilities=e.prior_capabilities || jsonb_build_object('global_ok',e.global_ok)
+                     || CASE WHEN e.icp_attempted OR COALESCE((e.capabilities->>'icp_ok')::boolean,false)
+                          THEN jsonb_build_object('icp_ok',
+                          COALESCE((e.capabilities->>'icp_ok')::boolean,false)) ELSE '{}'::jsonb END
+                     || CASE WHEN e.tyc_attempted OR COALESCE((e.capabilities->>'tyc_ok')::boolean,false)
+                          THEN jsonb_build_object('tyc_ok',
+                          COALESCE((e.capabilities->>'tyc_ok')::boolean,false)) ELSE '{}'::jsonb END,
+                   region=CASE WHEN e.global_ok THEN COALESCE(NULLIF(e.region,''),n.region) ELSE n.region END,
+                   latency_ms=CASE WHEN e.global_ok AND e.latency_ms IS NOT NULL THEN e.latency_ms ELSE n.latency_ms END,
+                   status=CASE WHEN e.fresh_ok THEN 'active'
+                               WHEN e.connection_failure AND e.prior_hard_fail_count+1>=3 THEN 'dead'
+                               WHEN e.prior_status IN ('probing','dead') THEN e.prior_status
+                               ELSE 'active' END,
+                   approved=CASE WHEN e.fresh_ok AND e.approval<>'deny' THEN TRUE ELSE n.approved END,
+                   success_count=n.success_count+CASE WHEN e.fresh_ok THEN 1 ELSE 0 END,
+                   fail_count=CASE WHEN e.fresh_ok THEN 0 ELSE n.fail_count+1 END,
+                   hard_fail_count=CASE WHEN e.fresh_ok THEN 0
+                     WHEN e.connection_failure THEN n.hard_fail_count+1 ELSE n.hard_fail_count END,
+                   last_probe_at=now(),
+                   last_ok_at=CASE WHEN e.fresh_ok THEN now() ELSE n.last_ok_at END,
+                   last_error=CASE WHEN e.fresh_ok AND COALESCE(e.tyc_error,'')='' THEN ''
+                     ELSE COALESCE(NULLIF(concat_ws('；',NULLIF(e.error,''),
+                       NULLIF(e.tyc_error,'')),''),'') END,
+                   tyc_checked_at=CASE WHEN e.tyc_attempted THEN now() ELSE n.tyc_checked_at END,
+                   tyc_error=CASE WHEN e.tyc_attempted THEN COALESCE(e.tyc_error,'') ELSE n.tyc_error END,
+                   probe_token=NULL,probe_lease_until=NULL,
+                   next_probe_at=now()+CASE WHEN e.fresh_ok THEN $3*interval '1 second'
+                     ELSE LEAST($3,900)*interval '1 second' END,
+                   disabled_at=CASE WHEN e.fresh_ok THEN NULL
+                     WHEN e.connection_failure AND e.prior_hard_fail_count+1>=3
+                       THEN COALESCE(n.disabled_at,now()) ELSE n.disabled_at END
+                  FROM evaluated e WHERE n.endpoint_key=e.endpoint_key
+                 RETURNING n.endpoint_key,n.status,e.fresh_ok
+               ), tombstone AS (
+                 INSERT INTO proxy_dead_tombstones(endpoint_key,cooldown_until)
                  SELECT DISTINCT endpoint_key,now()+interval '15 minutes' FROM updated WHERE status='dead'
                  ON CONFLICT(endpoint_key) DO UPDATE SET failures=proxy_dead_tombstones.failures+1,
                    last_failed_at=now(),cooldown_until=now()+CASE proxy_dead_tombstones.failures
-                     WHEN 1 THEN interval '1 hour' WHEN 2 THEN interval '6 hours' ELSE interval '24 hours' END""",
-            json.dumps(values), token)
+                     WHEN 1 THEN interval '1 hour' WHEN 2 THEN interval '6 hours' ELSE interval '6 hours' END
+               ), cleared AS (
+                 DELETE FROM proxy_dead_tombstones t USING updated u
+                  WHERE u.fresh_ok AND t.endpoint_key=u.endpoint_key
+               ) SELECT count(*) FROM updated""",
+            json.dumps(values), token, interval)
 
     async def reserve_hunter_slot(self, scope: str, interval: float) -> float:
         delay = await self.pool.fetchval(
