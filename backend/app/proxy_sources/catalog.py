@@ -28,13 +28,20 @@ class ProxySourceRegistry:
 
 def default_registry() -> ProxySourceRegistry:
     registry = ProxySourceRegistry()
-    raw = "https://raw.githubusercontent.com"
 
-    def add(source_id, path, protocol="mixed", tier="B", enabled=True):
-        registry.register(ListSource(source_id, source_id, ((f"{raw}/{path}", protocol),),
+    def add(source_id, owner, repo, branch, path, protocol="mixed", tier="B", enabled=True):
+        # Mirrors are tried in order and the original raw address stays last:
+        # it is unreachable from some mainland networks but fastest abroad.
+        # Each mirror serves byte-identical content for the same commit.
+        relative = f"{owner}/{repo}@{branch}/{path}"
+        upstream = f"{owner}/{repo}/{branch}/{path}"
+        urls = (f"https://cdn.jsdelivr.net/gh/{relative}",
+                f"https://ghproxy.net/https://raw.githubusercontent.com/{upstream}",
+                f"https://raw.githubusercontent.com/{upstream}")
+        registry.register(ListSource(source_id, source_id, ((urls, protocol),),
                                      tier=tier, enabled=enabled))
 
-    add("maximilianfeix", "maximilianfeix/free-proxy-list/main/all.txt", tier="A")
+    add("maximilianfeix", "maximilianfeix", "free-proxy-list", "main", "all.txt", tier="A")
     registry.get("maximilianfeix").label = "全网高产免费代理聚合"
     registry.register(HunterSource())
     return registry

@@ -379,7 +379,7 @@ CLI 不接收来源 URL、节点、Key 或启停覆盖；只触发已配置且�
 
 首次上线小样：先运行免费源并读结果，再读已有 Hunter 余额与当前 UTC 日共享账本（不打印 Key），确认没有未知在途、余额明确且允许的最坏预留不超过剩余小样额度。只选 `HTTP CONNECT 精准 常用口 1/3`，确认 page_size=10、pages=1，单次通过正式服务执行；实际 / 未知消费按保守上限计，总上限 20 权益，效果差即停，不循环扩页。若当天既有占用已超过自动低预算，保持自动关闭，由协调者用正式 `fetch_query(query, daily_limit=当日现有spent+本次最多10点, background_probe=False)` 执行一次已授权人工小样（仍受共享总日限、余额、发送槽）；不临时改线上代码。未知余额 / 在途或预算不足则停止收费请求。只有上游余额差或明确消费字段是实际收费证据；记录 raw→候选→握手→TLS→通用→ICP 成功与 ICP 延迟。HTTP 失败或 ICP=0 就停止，不能把本地夹具产出当线上新增，不触发完整企业任务。
 
-`GET /api/v1/proxy-sources` 查看高产公开聚合与 Hunter 两个固定渠道的配置、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。超时 ProxyScrape 与低效备用渠道已移除，历史任务保留。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
+`GET /api/v1/proxy-sources` 查看高产公开聚合与 Hunter 两个固定渠道的配置、运行与产出；`PATCH /api/v1/proxy-sources/{id}` 修改 `enabled` / `refresh_seconds`。超时 ProxyScrape 与低效备用渠道已移除，历史任务保留。所有列表 HTTP 抓取也必须有已检测入口；没有引导入口时会明确失败，不能用直连补池。免费源使用镜像回退，`raw.githubusercontent` 在部分国内网络不可达：同一份清单按 jsDelivr → ghproxy → raw 顺序尝试，单地址只占共享 10 秒预算的均分；只有连接失败 / 超时或 404、410、5xx 才换下一个地址，403 / 429 / 跳转立即结束不换源，全部失败时错误里保留每个地址的结果，运行视图 `url_attempts` 记录本次每个地址的尝试。Hunter 仅用操作人确认的国内手动引导或已批准的 CN 业务入口，不能因为公开候选宣称 CN 就调用 Hunter。
 
 `POST /api/v1/proxy-sources/{id}/refresh` 或 `/proxy-sources/refresh-all` 返回 202 与持久 `run_id`；worker 每分钟领取，API 重启不会丢队列。相同进行中请求复用已有任务，重叠不同来源任务返回 409 后等待现有任务结束再重试。`GET /api/v1/proxy-source-runs/{id}` 查看 fetched / unique / added / duplicate / cooldown_skipped / 两级检测计数、各来源错误和覆盖上限。源抓取失败不抹掉已保存的节点。ETag / Last-Modified / SHA256 未变化时复用缓存正文中的候选，按健康 / 冷却状态去重和重新验证；独立到期复检仍会进行。
 

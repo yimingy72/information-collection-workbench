@@ -13,7 +13,7 @@ from app import main
 from app.hunter import acquire_hunter_slot, hunter_key_scope
 from app.proxy_pool import ProxyPoolError, ProxyPoolTransport, parse_proxy_url, probe_icp_proxy, require_proxy_urls, proxy_tls_context
 from app.proxy_sources import prober
-from app.proxy_sources.base import Candidate, ListSource, SourceHttpError, parse_candidate
+from app.proxy_sources.base import Candidate, ListSource, SourceFetchError, SourceHttpError, parse_candidate
 from app.proxy_sources.catalog import default_registry
 from app.proxy_sources.prober import ProbeResult, probe_candidates, protocol_handshake, verified_https
 from app.proxy_sources.service import ProxySourceService
@@ -26,6 +26,17 @@ def test_catalog_is_curated_and_standbys_are_disabled():
     assert all(s.enabled for s in sources.values())
     assert not {"clarketm", "checkerproxy", "ErcinDedeoglu"} & sources.keys()
     assert sources["maximilianfeix"].label == "全网高产免费代理聚合"
+
+
+def test_catalog_keeps_raw_githubusercontent_as_the_last_mirror():
+    source = default_registry().get("maximilianfeix")
+    ((urls, protocol),) = source.endpoints
+    assert protocol == "mixed"
+    assert urls == (
+        "https://cdn.jsdelivr.net/gh/maximilianfeix/free-proxy-list@main/all.txt",
+        "https://ghproxy.net/https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/all.txt",
+        "https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/all.txt")
+    assert source.protocols == ("http", "https", "socks4", "socks5")
 
 
 @pytest.mark.parametrize("value", ["127.0.0.1:80", "10.0.0.1:80", "169.254.169.254:80",
@@ -94,6 +105,88 @@ async def test_proxyscrape_fallback_never_bypasses_403_429_or_redirects(status, 
             with pytest.raises(SourceHttpError):
                 await source.fetch(client, {})
             assert len(requests) == 1
+
+
+MIRRORS = ("https://cdn.test/jsdelivr/list.txt",
+           "https://ghproxy.test/https://raw.githubusercontent.com/list.txt",
+           "https://raw.githubusercontent.com/list.txt")
+
+
+@pytest.mark.asyncio
+async def test_blocked_mirror_falls_back_and_still_deduplicates_candidates():
+    requests = []
+    def handler(request):
+        requests.append(str(request.url))
+        if len(requests) == 1:
+            raise httpx.ConnectError("network unreachable", request=request)
+        return httpx.Response(200, text="socks5://8.8.8.8:1080\nhttp://1.1.1.1:8080\nsocks5://8.8.8.8:1080\n")
+    source = ListSource("fixture", "fixture", ((MIRRORS, "mixed"),))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        batch = await source.fetch(client, {})
+    assert requests == list(MIRRORS[:2])
+    assert batch.raw == 3 and len(batch.candidates) == 2
+    assert {c.endpoint_key for c in batch.candidates} == {"socks5://8.8.8.8:1080", "http://1.1.1.1:8080"}
+    assert batch.attempts == [(MIRRORS[0], "连接失败 ConnectError"), (MIRRORS[1], "HTTP 200")]
+
+
+@pytest.mark.asyncio
+async def test_later_mirror_serves_the_list_when_earlier_ones_are_transiently_down():
+    def handler(request):
+        return httpx.Response(503) if str(request.url) == MIRRORS[0] else httpx.Response(200, text="1.1.1.1:8080")
+    source = ListSource("fixture", "fixture", ((MIRRORS[:2], "http"),))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        batch = await source.fetch(client, {})
+    assert len(batch.candidates) == 1
+    assert batch.attempts[:2] == [(MIRRORS[0], "HTTP 503"), (MIRRORS[1], "HTTP 200")]
+    # Only the address that answered owns the conditional-cache row.
+    assert list(batch.cache) == [MIRRORS[1]]
+
+
+@pytest.mark.asyncio
+async def test_every_failed_mirror_is_named_in_the_error():
+    def handler(request):
+        if str(request.url) == MIRRORS[0]:
+            return httpx.Response(502)
+        if str(request.url) == MIRRORS[1]:
+            raise httpx.ConnectError("blocked", request=request)
+        raise httpx.ReadTimeout("silent", request=request)
+    source = ListSource("fixture", "fixture", ((MIRRORS, "http"),))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(SourceFetchError) as caught:
+            await source.fetch(client, {})
+    message = str(caught.value)
+    assert all(url in message for url in MIRRORS)
+    assert "HTTP 502" in message and "ConnectError" in message and "ReadTimeout" in message
+    assert [url for url, _ in caught.value.attempts] == list(MIRRORS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 429, 302])
+async def test_mirror_fallback_never_bypasses_denial_or_redirect(status):
+    requests = []
+    def handler(request):
+        requests.append(str(request.url))
+        return httpx.Response(status)
+    source = ListSource("fixture", "fixture", ((MIRRORS, "http"),))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(SourceHttpError):
+            await source.fetch(client, {})
+    assert requests == [MIRRORS[0]]
+
+
+@pytest.mark.asyncio
+async def test_silent_mirror_timeout_leaves_budget_for_the_next_address(monkeypatch):
+    from app.proxy_sources import base
+    monkeypatch.setattr(base, "SOURCE_TIMEOUT", .4)
+    async def handler(request):
+        if str(request.url) == MIRRORS[0]:
+            await asyncio.sleep(2)
+        return httpx.Response(200, text="1.1.1.1:8080")
+    source = ListSource("fixture", "fixture", ((MIRRORS[:2], "http"),))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        batch = await asyncio.wait_for(source.fetch(client, {}), 1)
+    assert len(batch.candidates) == 1
+    assert batch.attempts == [(MIRRORS[0], "超时"), (MIRRORS[1], "HTTP 200")]
 
 
 @pytest.mark.asyncio

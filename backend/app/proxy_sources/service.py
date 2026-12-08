@@ -285,6 +285,10 @@ class ProxySourceService:
                         local["not_modified"] = batch.not_modified
                         local["coverage_complete"] = batch.coverage_complete
                         local["coverage_note"] = batch.coverage_note
+                        # Mirror order and every attempt stay visible on the
+                        # run row, so a blocked address is diagnosed from
+                        # data instead of a single redacted message.
+                        local["url_attempts"] = dict(batch.attempts)
                         cache = batch.cache
                         nodes = []
                         membership = {row["endpoint_key"]: dict(row) for row in
@@ -358,6 +362,9 @@ class ProxySourceService:
                     error = redact_proxy_error(exc)
                     local["status"] = "failed"
                     local["errors"] += 1
+                    attempts = getattr(exc, "attempts", None)
+                    if attempts:
+                        local["url_attempts"] = dict(attempts)
                     if isinstance(exc, SourceHttpError) and exc.status == 429:
                         retry = max(60, int(retry_after_seconds(exc.retry_after or "60")))
                     local["error"] = error

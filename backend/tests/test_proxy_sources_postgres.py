@@ -262,6 +262,54 @@ async def test_multi_source_pipeline_unions_counts_probes_once_and_never_uses_ic
 
 
 @pytest.mark.asyncio
+async def test_mirror_attempts_are_persisted_on_the_source_run(pg_repo, monkeypatch):
+    import httpx
+
+    from app.proxy_sources import service as module
+    from app.proxy_sources.base import ListSource
+    from app.proxy_sources.catalog import ProxySourceRegistry
+    from app.proxy_sources.prober import ProbeResult, probe_candidates
+    repo = pg_repo
+    await repo.pool.execute("UPDATE proxy_sources SET enabled=(id='maximilianfeix')")
+    mirrors = ("https://cdn.mirror.test/list.txt", "https://raw.githubusercontent.com/list.txt")
+
+    def handler(request):
+        if str(request.url) == mirrors[0]:
+            raise httpx.ConnectError("blocked", request=request)
+        return httpx.Response(200, text="http://1.1.1.1:8080\nhttp://1.1.1.1:8080\n")
+
+    registry = ProxySourceRegistry()
+    registry.register(ListSource("maximilianfeix", "mirror fixture", ((mirrors, "http"),)))
+
+    async def runtime():
+        return {"manual_proxies": [{"enabled": True, "status": "ok", "scheme": "http",
+                                    "host": "bootstrap.test", "port": 8080}]}
+
+    async def handshake(candidate):
+        return None
+
+    async def verify(candidate):
+        return ProbeResult(candidate, stage1_ok=True, tls_ok=True, global_ok=True, region="overseas",
+                           capabilities={"global_ok": True, "icp_ok": False, "tyc_ok": False})
+
+    async def local_probe(candidates, **kwargs):
+        return await probe_candidates(candidates, handshake=handshake, verify=verify, **kwargs)
+
+    monkeypatch.setattr(repo, "get_runtime_config", runtime)
+    monkeypatch.setattr(module, "ProxyPoolTransport", lambda _: httpx.MockTransport(handler))
+    monkeypatch.setattr(module, "probe_candidates", local_probe)
+    run = await repo.enqueue_proxy_source_run(["maximilianfeix"])
+    assert await module.ProxySourceService(repo, registry).execute_one()
+    result = await repo.get_proxy_source_run(run["id"])
+    source = result["per_source"]["maximilianfeix"]
+    assert source["status"] == "succeeded" and source["added"] == 1
+    assert source["url_attempts"] == {mirrors[0]: "连接失败 ConnectError", mirrors[1]: "HTTP 200"}
+    assert result["stats"]["unique"] == 1
+    rows = await repo.list_proxy_sources()
+    assert next(r for r in rows if r["id"] == "maximilianfeix")["stats"]["url_attempts"] == source["url_attempts"]
+
+
+@pytest.mark.asyncio
 async def test_legacy_dead_results_create_tombstones_and_approval_does_not_grant_icp(pg_repo):
     row = (await pg_repo.insert_manual_proxy_pool_nodes([value()]))[0]
     failed = await pg_repo.set_proxy_pool_probe_result(row["id"], success=False,
