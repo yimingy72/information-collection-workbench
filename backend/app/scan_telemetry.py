@@ -66,7 +66,8 @@ class ScanTelemetryRepository:
         return int(await self.pool.fetchval(
             """SELECT
                  (SELECT count(*) FROM scan_stage_items WHERE run_id=$1 AND run_kind='collection'
-                   AND state IN ('queued','running','failed')) +
+                   AND state IN ('queued','running','failed')
+                   AND NOT (stage='_coverage' AND item_key LIKE '%:holding_percent_unknown')) +
                  (SELECT count(*) FROM icp_company_queries WHERE run_id=$1 AND
                    (status<>'complete' OR reported_total IS NULL OR record_count<>reported_total))""", run_id,
         ))
@@ -84,6 +85,8 @@ class ScanTelemetryRepository:
                         AND updated_at>clock_timestamp()-interval '30 seconds') / 30.0 rate_per_sec,
                       min(started_at) started_at, max(updated_at) updated_at
                  FROM scan_stage_items i WHERE run_id=$1 AND run_kind=$2
+                   -- Upstream missing holding_percent is a data attribute, never a coverage failure.
+                   AND NOT (stage='_coverage' AND item_key LIKE '%:holding_percent_unknown')
                    -- A failed page already represents this company's coverage gap.
                    -- Match the full provider/company key, never a name or prefix.
                    AND NOT (stage='_coverage' AND state='failed' AND item_key IN (
@@ -150,7 +153,9 @@ class ScanTelemetryRepository:
                           count(*) FILTER(WHERE status='running') inflight,
                           count(*) FILTER(WHERE status IN ('complete','incomplete')
                             AND updated_at>clock_timestamp()-interval '30 seconds') recent_completed,
-                          (SELECT count(*) FROM results WHERE run_id=$1) persisted
+                          (SELECT count(*) FROM results WHERE run_id=$1) persisted,
+                          (SELECT count(*) FROM relationships WHERE run_id=$1
+                            AND holding_percent IS NULL) unknown_holding_percent_count
                      FROM icp_company_queries WHERE run_id=$1""", run_id,
             )))
         else:

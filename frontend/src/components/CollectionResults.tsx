@@ -28,7 +28,7 @@ import {
   number,
 } from "./ui";
 import { TableFrame } from "./TableFrame";
-import { formatPercent, sourceTags } from "../formatters";
+import { formatHoldingPercent, sourceTags } from "../formatters";
 import { useDebounce, useResource } from "../hooks/useResource";
 import type {
   IcpCompany,
@@ -461,6 +461,70 @@ function IcpCompanies({
   );
 }
 
+export function filterAndSortInvestments(
+  investments: InvestmentRow[],
+  {
+    term = "",
+    holdingFilter = "all",
+    depthFilter = "all",
+    sort = null,
+  }: {
+    term?: string;
+    holdingFilter?: string;
+    depthFilter?: string;
+    sort?: SortState;
+  } = {},
+) {
+  const normalizedTerm = term.trim().toLowerCase();
+  const rows = investments.filter((row) => {
+    if (
+      normalizedTerm &&
+      !`${row.parent_name} ${row.child_name} ${row.source}`
+        .toLowerCase()
+        .includes(normalizedTerm)
+    )
+      return false;
+    if (holdingFilter !== "all") {
+      if (holdingFilter === "unknown") {
+        if (row.holding_percent != null) return false;
+      } else {
+        if (row.holding_percent == null) return false;
+        const holding = Number(row.holding_percent);
+        if (!Number.isFinite(holding)) return false;
+        if (holdingFilter === "100" && holding < 100) return false;
+        if (holdingFilter !== "100" && holding < Number(holdingFilter))
+          return false;
+      }
+    }
+    if (depthFilter !== "all") {
+      if (depthFilter === "3" && row.depth < 3) return false;
+      if (depthFilter !== "3" && row.depth !== Number(depthFilter))
+        return false;
+    }
+    return true;
+  });
+  if (!sort) return rows;
+  return [...rows].sort((a, b) => {
+    if (sort.key === "holding_percent") {
+      const left = a.holding_percent == null ? null : Number(a.holding_percent);
+      const right = b.holding_percent == null ? null : Number(b.holding_percent);
+      if (left === null && right === null) return 0;
+      if (left === null) return 1;
+      if (right === null) return -1;
+      return sort.order === "descend" ? right - left : left - right;
+    }
+    if (sort.key === "depth") {
+      const left = Number(a.depth ?? 0);
+      const right = Number(b.depth ?? 0);
+      return sort.order === "descend" ? right - left : left - right;
+    }
+    const left = String(a[sort.key as keyof InvestmentRow] ?? "");
+    const right = String(b[sort.key as keyof InvestmentRow] ?? "");
+    const result = left.localeCompare(right, "zh-CN");
+    return sort.order === "descend" ? -result : result;
+  });
+}
+
 export function CollectionResults({
   query,
   onRetry,
@@ -531,42 +595,23 @@ export function CollectionResults({
     });
   }, [query.icp_records, icpTerm, icpSort]);
 
-  const filteredInvestments = useMemo(() => {
-    const rows = query.investments.filter((row) => {
-      if (
-        investTerm &&
-        !`${row.parent_name} ${row.child_name} ${row.source}`
-          .toLowerCase()
-          .includes(investTerm)
-      )
-        return false;
-      const holding = Number(row.holding_percent);
-      if (holdingFilter !== "all") {
-        if (!Number.isFinite(holding)) return false;
-        if (holdingFilter === "100" && holding < 100) return false;
-        if (holdingFilter !== "100" && holding < Number(holdingFilter))
-          return false;
-      }
-      if (depthFilter !== "all") {
-        if (depthFilter === "3" && row.depth < 3) return false;
-        if (depthFilter !== "3" && row.depth !== Number(depthFilter))
-          return false;
-      }
-      return true;
-    });
-    if (!investSort) return rows;
-    return [...rows].sort((a, b) => {
-      if (investSort.key === "holding_percent" || investSort.key === "depth") {
-        const left = Number(a[investSort.key] ?? 0);
-        const right = Number(b[investSort.key] ?? 0);
-        return investSort.order === "descend" ? right - left : left - right;
-      }
-      const left = String(a[investSort.key as keyof InvestmentRow] ?? "");
-      const right = String(b[investSort.key as keyof InvestmentRow] ?? "");
-      const result = left.localeCompare(right, "zh-CN");
-      return investSort.order === "descend" ? -result : result;
-    });
-  }, [query.investments, investTerm, holdingFilter, depthFilter, investSort]);
+  const filteredInvestments = useMemo(
+    () =>
+      filterAndSortInvestments(query.investments, {
+        term: investTerm,
+        holdingFilter,
+        depthFilter,
+        sort: investSort,
+      }),
+    [query.investments, investTerm, holdingFilter, depthFilter, investSort],
+  );
+
+  const unknownHoldingCount = useMemo(
+    () =>
+      query.unknown_holding_percent_count ??
+      query.investments.filter((row) => row.holding_percent == null).length,
+    [query.unknown_holding_percent_count, query.investments],
+  );
 
   const treeData = useMemo(
     () => (tree ? investmentTree(filteredInvestments) : []),
@@ -601,12 +646,14 @@ export function CollectionResults({
       title: "直接持股",
       dataIndex: "holding_percent",
       key: "holding_percent",
-      width: 100,
+      width: 108,
       align: "right",
       sorter: !tree,
       sortOrder: investSort?.key === "holding_percent" ? investSort.order : null,
       render: (value: number | string | null) => (
-        <span className="numeric">{formatPercent(value)}</span>
+        <span className={value == null ? "secondary" : "numeric"}>
+          {formatHoldingPercent(value)}
+        </span>
       ),
     },
     {
@@ -772,6 +819,7 @@ export function CollectionResults({
                       { label: "≥20%", value: "20" },
                       { label: "≥51%", value: "51" },
                       { label: "全资 100%", value: "100" },
+                      { label: "比例未知", value: "unknown" },
                     ]}
                     onChange={(value) => {
                       setHoldingFilter(value);
@@ -803,6 +851,11 @@ export function CollectionResults({
                       setPage(1);
                     }}
                   />
+                  {unknownHoldingCount > 0 && (
+                    <span className="secondary toolbar-hint">
+                      含比例未知 {number(unknownHoldingCount)} 条
+                    </span>
+                  )}
                 </>
               )}
             </div>
@@ -909,7 +962,7 @@ export function CollectionResults({
                           row.parent_name,
                           row.child_name,
                           row.depth,
-                          row.holding_percent,
+                          row.holding_percent ?? "unknown",
                         ].join("\0")
                   }
                   columns={investments}

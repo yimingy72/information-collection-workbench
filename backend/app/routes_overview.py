@@ -178,6 +178,7 @@ def build_progress(run, kind, work, counts, pool, now=None):
                           pending_items=pending, incomplete_items=incomplete, details=details),
         pool=dict(routable=pool["routable"], healthy=pool["ready"], cooling=pool["cooling"],
                   dead=pool["dead"], active_lanes=pool["active_lanes"]),
+        unknown_holding_percent_count=int(counts.get("unknown_holding_percent_count") or 0) if kind == "collection" else 0,
     )
 
 

@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 
-from app.collector import RunSpec, collect_run
+from app.collector import RunSpec, collect_run, format_run_error
 from app.routes_overview import overview_router, api_error
 from app.event_hub import (
     COLLECTION_EVENTS_CHANNEL,
@@ -386,6 +386,7 @@ def relationship_item(row: asyncpg.Record) -> RelationshipItem:
     data = dict(row)
     data.pop("raw_payload", None)
     data["source"] = _source_from(payload)
+    data["holding_unknown"] = data.get("holding_percent") is None
     return RelationshipItem(**data)
 
 
@@ -541,12 +542,12 @@ async def run_query(request: CollectionRequest) -> QueryResponse:
         )
         errors.extend(await collect_run(store, providers, spec))
         status = "partial" if errors else "succeeded"
-        await store.finish(run_id, status, "；".join(errors) if errors else None)
+        await store.finish(run_id, status, format_run_error(errors))
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         has_results = await store.has_results(run_id)
-        await store.finish(run_id, "partial" if has_results else "failed", str(exc))
+        await store.finish(run_id, "partial" if has_results else "failed", format_run_error([str(exc)]))
         if not has_results:
             raise HTTPException(502, str(exc)) from exc
     finally:
@@ -578,7 +579,9 @@ async def query_view(run_id: UUID, extra_errors: list[str] | None = None) -> Que
     investments = _merge_investments([
         InvestmentRow(
             parent_name=item["parent_name"], child_name=item["child_name"],
-            holding_percent=item["holding_percent"], depth=item["depth"],
+            holding_percent=item["holding_percent"],
+            holding_unknown=item["holding_percent"] is None,
+            depth=item["depth"],
             source=_source_from(item["raw_payload"] if "raw_payload" in item.keys() else {}),
         )
         for item in rels
@@ -605,12 +608,16 @@ async def query_view(run_id: UUID, extra_errors: list[str] | None = None) -> Que
         for part in str(row["error"]).split("ICP备案",1)[0].strip('；').split("；"):
             if part and part not in errors:
                 errors.append(part)
+    unknown_holding_percent_count = sum(
+        1 for item in investments if item.holding_percent is None
+    )
     return QueryResponse(
         run=run_summary(row),
         investments=investments,
         shareholders=shareholders,
         icp_records=icp_records,
         source_errors=errors,
+        unknown_holding_percent_count=unknown_holding_percent_count,
         relationship_cursor=relationship_cursor,
         result_cursor=result_cursor,
     )
@@ -795,6 +802,7 @@ async def stream_collection_results(
                             parent_name=item["parent_name"],
                             child_name=item["child_name"],
                             holding_percent=item["holding_percent"],
+                            holding_unknown=item["holding_percent"] is None,
                             depth=item["depth"],
                             source=_source_from(item["raw_payload"]),
                         ).model_dump(mode="json")

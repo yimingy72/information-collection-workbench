@@ -126,6 +126,7 @@ class RelationshipItem(BaseModel):
     child_name: str
     relation_type: str
     holding_percent: Decimal | None
+    holding_unknown: bool = False
     depth: int
     reference: str
     source_url: str
@@ -144,6 +145,7 @@ class InvestmentRow(BaseModel):
     parent_name: str
     child_name: str
     holding_percent: Decimal | None
+    holding_unknown: bool = False
     depth: int
     source: str
 
@@ -164,6 +166,7 @@ class QueryResponse(BaseModel):
     shareholders: list[ShareholderRow]
     icp_records: list[IcpRow]
     source_errors: list[str]
+    unknown_holding_percent_count: int = 0
     relationship_cursor: int = 0
     result_cursor: int = 0
 
@@ -712,6 +715,7 @@ class PipelineProgress(BaseModel):
     stages: list[PipelineStage]
     completeness: PipelineCompleteness
     pool: PipelinePool
+    unknown_holding_percent_count: int = 0
 
 
 class OverviewRuns(BaseModel):

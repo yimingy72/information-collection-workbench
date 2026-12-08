@@ -107,6 +107,7 @@ export type InvestmentRow = {
   parent_name: string;
   child_name: string;
   holding_percent?: number | string | null;
+  holding_unknown?: boolean;
   depth: number;
   source: string;
 };
@@ -134,6 +135,7 @@ export type QueryView = {
   shareholders: ShareholderRow[];
   icp_records: IcpRow[];
   source_errors: string[];
+  unknown_holding_percent_count?: number;
   relationship_cursor: number;
   result_cursor: number;
 };
@@ -450,6 +452,7 @@ export type Pipeline = {
   elapsed_ms: number;
   producer_sealed: boolean;
   stages: Stage[];
+  unknown_holding_percent_count?: number;
   completeness: {
     complete: boolean;
     pending_items: number;

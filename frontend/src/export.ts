@@ -1,4 +1,4 @@
-import { formatDate, formatPercent, sourceTags } from './formatters'
+import { formatDate, formatHoldingPercent, sourceTags } from './formatters'
 import type { QueryView, SubdomainResult, SubdomainRun } from './types'
 
 type ExportValue = string | number
@@ -136,7 +136,7 @@ export function exportQuery(query: QueryView, options: ExportOptions = {}) {
       rows: query.investments.map((row) => [
         row.parent_name,
         row.child_name,
-        formatPercent(row.holding_percent, 2),
+        formatHoldingPercent(row.holding_percent, 2),
         `${row.depth} 层`,
         sourceTags(row.source).join('、'),
       ]),
