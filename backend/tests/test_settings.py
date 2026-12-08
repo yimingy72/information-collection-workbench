@@ -28,6 +28,19 @@ def test_icp_cooldown_requeue_budget_defaults_to_three(monkeypatch):
         Settings(_env_file=None, icp_cooldown_max_requeues=11)
 
 
+def test_hunter_source_daily_max_points_defaults_and_bounds(monkeypatch):
+    monkeypatch.delenv("HUNTER_SOURCE_DAILY_MAX_POINTS", raising=False)
+    # 0 keeps automatic source billing off; the operator ceiling is 500.
+    assert Settings(_env_file=None).hunter_source_daily_max_points == 0
+    assert Settings(_env_file=None, hunter_source_daily_max_points=0).hunter_source_daily_max_points == 0
+    assert Settings(_env_file=None, hunter_source_daily_max_points=500).hunter_source_daily_max_points == 500
+    monkeypatch.setenv("HUNTER_SOURCE_DAILY_MAX_POINTS", "500")
+    assert Settings(_env_file=None).hunter_source_daily_max_points == 500
+    for value in (-1, 501):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, hunter_source_daily_max_points=value)
+
+
 def test_proxy_disable_after_failures_defaults_and_bounds(monkeypatch):
     monkeypatch.delenv("PROXY_DISABLE_AFTER_FAILURES", raising=False)
     assert Settings(_env_file=None).proxy_disable_after_failures == 5

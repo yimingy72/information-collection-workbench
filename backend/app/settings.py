@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     proxy_max_latency_ms: int = Field(default=8000, ge=500, le=30000)
     hunter_daily_max_points: int = Field(default=500, ge=10, le=5000)
     # Source refresh requires explicit opt-in in addition to source/query switches.
-    hunter_source_daily_max_points: int = Field(default=0, ge=0, le=100)
+    hunter_source_daily_max_points: int = Field(default=0, ge=0, le=500)
     icp_cache_enabled: bool = True
     icp_cache_ttl_hours: int = 24
     icp_zero_cache_ttl_hours: int = 6
