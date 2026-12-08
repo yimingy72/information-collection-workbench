@@ -209,7 +209,7 @@ ICP 单页大小为 26，按“域名 + 服务备案号”去重，无域名记�
 
 投资关系按层并发处理，按最浅深度遍历共享企业；已知总数后定向恢复缺页。ICP 与投资发现重叠执行，入口释放会主动唤醒等待任务，不必等待整批最慢企业结束。
 
-ICP 每次企业尝试保留 80 秒预算，冷页面 / 热页面超时上限为 30 / 20 秒，更早到期的企业预算优先生效。默认最多 2 次企业尝试，退避 0.5 秒；主队列结束后对仍失败主体再补查 1 轮。完整快照缓存默认 24 小时，明确零结果缓存 6 小时；只有版本、有效期、去重数量和权威总数均匹配才复用，失败与部分结果不写完整缓存。
+ICP 每次企业尝试保留 80 秒**活跃查询**预算（`route_wait`、`cooldown_wait` 与排队等待不再计入该 80 秒；等待路由超时独立为 `ICP_ROUTE_WAIT_TIMEOUT_SECONDS=120` 秒），冷页面 / 热页面超时上限为 45 / 30 秒，更早到期的活跃预算优先生效。默认最多 2 次企业尝试，退避 0.5 秒；主队列结束后对仍可重试的失败主体执行有界自适应尾部收敛（避开此前失败出口、吸纳运行期新路由，并在连续零进展 / 总轮次 / 总时长或全池真实 429 隔离时熔断停止），不再固定二轮后放弃。本地共享冷却、路由冷却、等待路由超时与上游 HTTP 429 严格区分归因。完整快照缓存默认 24 小时，明确零结果缓存 6 小时；只有版本、有效期、去重数量和权威总数均匹配才复用，失败与部分结果不写完整缓存。
 
 每个主体的最终状态都会落库，不再只有成功路径：`pending`（排队 / 查询中）、`complete`（有备案记录）、`zero`（上游明确返回 total=0）、`failed`（补查后仍失败并附原因）。列表接口按 run_id 返回 `pending_state_count` / `complete_state_count` / `zero_state_count` / `failed_state_count` / `unknown_state_count`，五者之和等于 `all_count`；补查成功后失败计数随之下降。
 
@@ -320,14 +320,15 @@ npm run build
 | `PROXY_PROBE_STAGE1_MAX_CONCURRENCY` / `PROXY_PROBE_STAGE2_MAX_CONCURRENCY` / `PROXY_PROBE_TYC_CONCURRENCY` | 40 / 16 / 3 | 写死并发上限；实际 S1 / S2 还受 `proxy_pool_settings.probe_concurrency` 收敛，TYC 能力检测单独限流 |
 | `PROXY_PROBE_DOMESTIC_FALLBACK` / `PROXY_PROBE_DOMESTIC_TARGET_HOST` / `PROXY_PROBE_DOMESTIC_TARGET_PORT` | true / `beian.miit.gov.cn` / 443 | 海外目标失败后的独立国内连通分支；通过后才进入 ICP / TYC 检测，不代表已通过备案业务 |
 | `MANUAL_TYC_RECHECK_SECONDS` / `MANUAL_TYC_RECHECK_JITTER_SECONDS` | 21600 / 1800 | 手动入口后台 TYC 复检基线 6 小时，加每入口最多 30 分钟确定性抖动；429 仍按 Retry-After |
-| `ICP_CONCURRENCY` / `ICP_GLOBAL_MAX_INFLIGHT` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 256 / 0 / 4 / 30 | 本地安全上限 / 跨进程容量（0 按健康池自动）/ 预热并发 / 超时；每入口预算不变 |
+| `ICP_CONCURRENCY` / `ICP_GLOBAL_MAX_INFLIGHT` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 256 / 0 / 8 / 45 | 本地安全上限 / 跨进程容量（0 按健康池自动）/ 预热并发 / 超时；每入口预算不变 |
 | `ICP_RUNTIME_ROUTE_REFRESH_SECONDS` | 30（1～300） | 运行中重读轻量代理资格的快照间隔；只在有积压时触发，新增/撤销入口仍走既有 probe / warmup 和共享预算 |
 | `ICP_LANE_ADAPTIVE` / `ICP_LANE_COLD_RATIO_HIGH` / `ICP_LANE_COLD_RATIO_LOW` / `ICP_LANE_ADJUST_INTERVAL_SECONDS` / `ICP_LANE_WINDOW` | true / 0.30 / 0.10 / 30 / 50 | 按可避免 TTL 过期比例伸缩，排除 initial / uses / 未知慢页 |
-| `ICP_PAGE_TIMEOUT_SECONDS` / `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 30 / 28 / 28 | YMICP 硬超时必须低于后端页面超时；旧较大覆盖值自动钳制到后端上限减 2 秒 |
-| `ICP_RATE_LIMIT_MAX_PAUSES` / `PROXY_MAX_LATENCY_MS` / `HUNTER_DAILY_MAX_POINTS` | 6 / 8000 / 500 | 共享冷却恢复次数 / 主池候选延迟准入 / Hunter 每日累计预留上限 |
+| `ICP_PAGE_TIMEOUT_SECONDS` / `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 45 / 43 / 40 | YMICP 硬超时必须低于后端页面超时；旧较大覆盖值自动钳制到后端上限减 2 秒 |
+| `ICP_RATE_LIMIT_MAX_PAUSES` / `PROXY_MAX_LATENCY_MS` / `HUNTER_DAILY_MAX_POINTS` | 6 / 8000 / 500 | 共享冷却恢复次数（仅统计真实上游 429） / 主池候选延迟准入 / Hunter 每日累计预留上限 |
 | `HUNTER_EGRESS_MODE` | proxy | Hunter 出口：默认 `proxy` 必须使用检测成功且标注 cn 的手动代理；仅显式 `direct` 时本机直连，不读取代理池，要求本机公网出口在国内（国内机器建议 direct）。余额接口的 `egress` 会如实返回当前模式 |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
-| `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭 |
+| `ICP_COMPANY_RETRY_ROUNDS` | 1 | 主队列结束后是否开启有界自适应尾部收敛（0 关闭，>=1 开启） |
+| `ICP_CONVERGENCE_MAX_ROUNDS` / `ICP_CONVERGENCE_ZERO_PROGRESS_ROUNDS` / `ICP_CONVERGENCE_MAX_SECONDS` / `ICP_ROUTE_WAIT_TIMEOUT_SECONDS` | 15 / 3 / 1800 / 120 | 自适应收敛最大轮次 / 连续零进展熔断轮数 / 收敛总墙钟上限 / 等待路由独立超时 |
 | `ICP_COOLDOWN_MAX_REQUEUES` | 3（0～10） | 本轮内被全局冷却挡住的企业最多重新入队几次；超限才以“全局冷却重试 N 次后仍失败”记失败 |
 | `ICP_CACHE_ENABLED` | true | 复用经完整性验证的缓存 |
 | `ICP_CACHE_TTL_HOURS` / `ICP_ZERO_CACHE_TTL_HOURS` | 24 / 6 | 非零 / 零结果缓存小时数 |

@@ -348,3 +348,33 @@ def test_icp_adaptive_lane_accepts_inclusive_bounds():
 def test_icp_adaptive_lane_rejects_out_of_range(field, value):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: value})
+
+
+def test_icp_convergence_and_timeout_settings_defaults_and_bounds(monkeypatch):
+    for name in (
+        "ICP_PAGE_TIMEOUT_SECONDS",
+        "ICP_WARMUP_CONCURRENCY",
+        "ICP_CONVERGENCE_MAX_ROUNDS",
+        "ICP_CONVERGENCE_ZERO_PROGRESS_ROUNDS",
+        "ICP_CONVERGENCE_MAX_SECONDS",
+        "ICP_ROUTE_WAIT_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    configured = Settings(_env_file=None)
+    assert configured.icp_page_timeout_seconds == 45.0
+    assert configured.icp_warmup_concurrency == 8
+    assert configured.icp_convergence_max_rounds == 15
+    assert configured.icp_convergence_zero_progress_rounds == 3
+    assert configured.icp_convergence_max_seconds == 1800.0
+    assert configured.icp_route_wait_timeout_seconds == 120.0
+
+    for bad_field, bad_val in (
+        ("icp_convergence_max_rounds", 0),
+        ("icp_convergence_max_rounds", 51),
+        ("icp_convergence_zero_progress_rounds", 0),
+        ("icp_convergence_zero_progress_rounds", 11),
+        ("icp_convergence_max_seconds", 9.0),
+        ("icp_route_wait_timeout_seconds", 4.0),
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **{bad_field: bad_val})

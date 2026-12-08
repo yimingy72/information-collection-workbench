@@ -65,7 +65,11 @@ class IcpSharedRateLimited(IcpBudgetError):
     def __init__(self, delay: float = 8.0, *, upstream: bool = False):
         self.delay = retry_after_seconds(delay)
         self.upstream = upstream
-        super().__init__(f"HTTP 429：ICP 共享冷却中；retry_after={self.delay:g}")
+        if upstream:
+            message = f"HTTP 429：上游 ICP 共享冷却中；retry_after={self.delay:g}"
+        else:
+            message = f"ICP 本地共享冷却等待中（非上游 429）；retry_after={self.delay:g}"
+        super().__init__(message)
 
 
 class IcpProxyCooling(IcpBudgetError):

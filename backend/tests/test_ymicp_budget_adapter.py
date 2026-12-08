@@ -262,6 +262,44 @@ async def test_rate_limit_diagnostics_keep_original_reason_without_proxy_credent
 
 
 @pytest.mark.asyncio
+async def test_ymicp_patched_routes_and_waf_html_detection(monkeypatch):
+    import sys
+    import types
+    import importlib.util
+    from pathlib import Path
+
+    # Verify query_routes_patched tags upstream_429 vs local_shared_cooldown in rate_limit_origin
+    fake_aiohttp = types.ModuleType("aiohttp")
+    fake_aiohttp.web = types.SimpleNamespace(
+        RouteTableDef=lambda: types.SimpleNamespace(view=lambda *_a, **_kw: (lambda fn: fn)),
+        json_response=lambda payload, status=200: {"payload": payload, "status": status},
+    )
+    fake_icp_api = types.ModuleType("icpApi")
+    fake_icp_api.wj = lambda data: data
+    fake_icp_api.jsondump = lambda fn: fn
+    monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
+    monkeypatch.setitem(sys.modules, "icpApi", fake_icp_api)
+    monkeypatch.setitem(sys.modules, "icp_budget", icp_budget)
+
+    adapter_path = Path(__file__).parents[2] / "scripts/ymicp_icp_budget.py"
+    a_spec = importlib.util.spec_from_file_location("ymicp_budget_adapter_test2", adapter_path)
+    a_mod = importlib.util.module_from_spec(a_spec)
+    a_spec.loader.exec_module(a_mod)
+    monkeypatch.setitem(sys.modules, "ymicp_icp_budget", a_mod)
+
+    routes_path = Path(__file__).parents[2] / "scripts/query_routes_patched.py"
+    source = routes_path.read_text(encoding="utf-8")
+    assert '"rate_limit_origin": "upstream_429" if exc.upstream else "local_shared_cooldown"' in source
+    assert 'float(os.getenv("YMICP_QUERY_HARD_TIMEOUT_SECONDS", "43"))' in source
+    assert 'float(os.getenv("ICP_PAGE_TIMEOUT_SECONDS", "45"))' in source
+
+    ymicp_path = Path(__file__).parents[2] / "scripts/ymicp_patched.py"
+    ymicp_src = ymicp_path.read_text(encoding="utf-8")
+    assert "当前访问疑似黑客攻击" in ymicp_src
+    assert ymicp_src.count("当前访问已被创宇盾拦截") >= 2
+
+
+@pytest.mark.asyncio
 async def test_global_cooldown_during_authentication_does_not_quarantine_that_entry(adapter):
     req, events = request()
     async def stopped_inside_page():

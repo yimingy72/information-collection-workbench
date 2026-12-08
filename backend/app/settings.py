@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     # Extra full retry rounds for companies that still failed after the rolling
     # queue (and its in-round retries) drained. 0 disables the second pass.
     icp_company_retry_rounds: int = Field(default=1, ge=0, le=3)
+    icp_convergence_max_rounds: int = Field(default=15, ge=1, le=50)
+    icp_convergence_zero_progress_rounds: int = Field(default=3, ge=1, le=10)
+    icp_convergence_max_seconds: float = Field(default=1800.0, ge=10.0, le=7200.0)
+    icp_route_wait_timeout_seconds: float = Field(default=120.0, ge=5.0, le=600.0)
+    icp_warmup_concurrency: int = Field(default=8, ge=1, le=32)
     # A global (shared) ICP cooldown is a throttle, not an enterprise failure.
     # One enterprise may be pushed back into the queue this many times within
     # the same round before the deferred attempt is reported as a real failure.
@@ -66,7 +71,7 @@ class Settings(BaseSettings):
     icp_rate_limit_max_pauses: int = Field(default=6, ge=0, le=30)
     # 0 follows the verified pool width; a positive value is an operator cap.
     icp_global_max_inflight: int = Field(default=0, ge=0, le=256)
-    icp_page_timeout_seconds: float = Field(default=30.0, ge=10.0, le=90.0)
+    icp_page_timeout_seconds: float = Field(default=45.0, ge=10.0, le=90.0)
     proxy_max_latency_ms: int = Field(default=8000, ge=500, le=30000)
     # Two-stage generic probing. A public proxy on a consumer line needs more
     # than the former two seconds to complete a CONNECT/SOCKS handshake, and a

@@ -176,7 +176,7 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 企业 / 子域 SSE 满批立即续读，终态直到空批才发送带 watermark 的 done。运行态转终态先从零重读一次，解决序号先分配、事务后提交导致的低序号遗漏；这是幂等快照重放，不是新的事务 outbox 或进程重启检查点。投资预算领取只在短数据库调用内持连接，等待与退避不持 HTTP semaphore。ICP 页面、认证、JS、探测仍由原共享 PostgreSQL 预算约束，认证诊断区分 initial / ttl / uses / route_change / upstream_reject。
 
-每次投资请求先取得共享物理并发许可，再领取入口预算并立即发送；等待不持许可。ICP 缩容只依据明确 `auth_reason=ttl` 的可避免过期比例，initial、uses、未知慢页均不作为缩容证据。原始冷页比例单独记录；日志增加 `avoidable_ttl_expiry_ratio`。慢页（总耗时 >20 秒或认证 >15 秒）将该入口延后 60 秒，超时同样换入口；backend 默认页面 30 秒，YMICP 默认 28 秒并受后端超时约束，避免残留慢握手占租约。
+每次投资请求先取得共享物理并发许可，再领取入口预算并立即发送；等待不持许可。ICP 缩容只依据明确 `auth_reason=ttl` 的可避免过期比例，initial、uses、未知慢页均不作为缩容证据。原始冷页比例单独记录；日志增加 `avoidable_ttl_expiry_ratio`。backend 默认冷页面 45 秒 / 热页面 30 秒，YMICP 默认查询硬超时 43 秒、预热 40 秒并受后端超时约束，避免慢握手在 28 秒被提前取消；慢冷页与超时后切出口不再施加 60 秒自损冷却，预热完成后才激活车道以避免与线上查询在 PostgreSQL 共享页租约上冲突。`route_wait`（独立超时 120 秒）与 `cooldown_wait` 不计入单企业 80 秒活跃查询预算。
 
 `_icp_span` 每个 ICP 收集器只写入开始/结束两次，记录其真实阶段跨度。未记录阶段起点的 DNS / HTTP / persist `elapsed_ms=0` 表示无可用阶段计时，不能替换为整个 run 耗时。旧任务缺少投资工作账本时总量仍为 null；旧 HTTP 结果无法证明失败尝试数时不推算最终 total。
 
@@ -188,7 +188,7 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 `Repository.get_proxy_runtime_config()` 复用原手动及持久池查询；`get_runtime_config()` 委托该接口并保留其它配置读取。worker 与同步查询把精简加载器传给 provider，刷新锁合并并发读取，成功或失败快照最多缓存一秒；能力写入不一定改变 updated_at，因此直接重算资格，保留原检测 CAS。刷新与投资预算选路共用分配锁；移除客户端进入退休队列，最后一个使用者负责关闭。共享额度和拒绝冷却独立于客户端生命周期。企业 frontier 与分页窗口滚动读取容量，缩容只停止补位，取消时回收全部子任务。没有新增迁移。
 
-ICP 消费器在输入、缓存恢复、主体队列、车道、路由、适配器请求和完整结果持久化边界记录单调时钟 span；YMICP 在共享页面预算进入 operation 的边界记录等待及 operation/释放耗时。不增加表或 SQL，不改变调度和租约释放路径。
+ICP 消费器在输入、缓存恢复、主体队列、`slot_wait`、车道、`route_wait`（不计入 80 秒活跃查询预算）、适配器请求和完整结果持久化边界记录单调时钟 span；`icp_company_failure` 与失败遥测清晰区分 `upstream_429` / `local_shared_cooldown` / `entry_cooling` / `route_wait_timeout` / `active_budget_timeout` / `waf_blocked` / `proxy_error` / `page_timeout` 来源，并发出 `icp_convergence_summary` 统计尾部收敛轮次与熔断原因；YMICP 在共享页面预算进入 operation 的边界记录等待及 operation/释放耗时。不增加表或 SQL，不改变租约释放与 5/8+0.4 秒规则。
 
 AnonymousTianyancha 把投资拒绝保存在单页请求的 `_InvestmentPageState`：`paused` 是该页当前轮已拒绝的出口，`denials` 保存每个出口最近10分钟内的拒绝时间戳、匿名 scope、真实 HTTP 状态、errorCode、文案哈希和累计次数，`asked` / `skipped` 记录实际付票询问与因419、投资冷却或预算而未询问的出口及原因，`attempts` 是已付票的物理尝试数。拒绝在等待 allocation lock 之前先写本页暂停并冷却出口，尚在队列、未领取预算票的同页分配会看到暂停而停止；已进入预算领取的分配先完成。拒绝路径每出口每轮至多询问一次，整轮拒绝后退避 60/120/240/480/600 秒再重排；传输/5xx 的通用重试仍受 provider retries 上界。每页最多8个有请求轮次或30分钟硬截止，先到先算；截止在每次 claim、allocation lock 等待和 transport 前检查，截止后不再领取新票或发送新包，已发出的在途请求正常完成并保留计费。到顶按 `retry_budget_exhausted` 结束并列出跳过出口，不能把它写成“全部出口拒绝”。终态同时写 `tyc_investment_page_terminal` 结构化证据（reason、complete、拒绝证据、skipped、in_flight；skipped.reason 含 not_asked / paid_but_not_sent / sent_without_denial / in_flight_before_deadline / egress_cooldown / investment_cooldown / budget_deferred）；暂停和证据不写数据库、不影响搜索/ICP或其它 provider 实例。
 

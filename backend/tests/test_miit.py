@@ -110,7 +110,7 @@ async def test_icp_429_stops_without_rotating_when_pause_budget_is_exhausted(mon
 
     async def fetch(client, keyword, page, **kwargs):
         calls.append(keyword)
-        raise miit.IcpRateLimited()
+        raise miit.IcpRateLimited(upstream=True)
 
     async def rotate(*args, **kwargs):
         raise AssertionError("ICP 429 must not rotate sessions")
@@ -154,7 +154,7 @@ async def test_icp_repeated_rate_limits_have_bounded_task_resumption(monkeypatch
     calls = []
     async def fetch(*args, **kwargs):
         calls.append(asyncio.get_running_loop().time())
-        raise miit.IcpRateLimited(1)
+        raise miit.IcpRateLimited(1, upstream=True)
     monkeypatch.setattr(miit, '_fetch_page', fetch)
     monkeypatch.setattr(miit, 'ICP_CONCURRENCY', 1)
     monkeypatch.setattr(miit, 'ICP_RATE_LIMIT_MAX_PAUSES', 1)
@@ -786,10 +786,11 @@ async def test_second_round_exhaustion_marks_the_final_failure(monkeypatch):
 
     errors = await miit._collect_icp(repo, uuid4(), ["坏公司"])
 
-    assert len(errors) == 1 and "二轮重试仍失败" in errors[0]
+    assert len(errors) == 1 and "自适应收敛重试 3 轮仍失败" in errors[0]
+    assert "连续 3 轮尾部收敛零进展，触发熔断停止" in errors[0]
     status, values = repo.final_state("坏公司")
     assert status == "incomplete"
-    assert "二轮重试仍失败" in values["reason"]
+    assert "自适应收敛重试 3 轮仍失败" in values["reason"]
     assert values["record_count"] == 0
     # The first-round failure reason must not survive the final write.
     assert len(repo.statuses["坏公司"]) >= 3
