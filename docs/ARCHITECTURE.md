@@ -193,6 +193,6 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 ICP 消费器在输入、缓存恢复、主体队列、车道、路由、适配器请求和完整结果持久化边界记录单调时钟 span；YMICP 在共享页面预算进入 operation 的边界记录等待及 operation/释放耗时。不增加表或 SQL，不改变调度和租约释放路径。
 
-AnonymousTianyancha 以实例内集合保存投资明确登录/HTTP401/403 拒绝的 route。暂停与预算分配共用 allocation lock，已有分配先完成，暂停生效后的新页不领票；刷新、client 退休/重建均不清该集合。在途请求保留，集合不写数据库、不影响搜索/ICP或其它实例；全暂停抛不可重试的 TianyanchaInvestmentRoutesPaused。
+AnonymousTianyancha 以实例内集合保存投资明确登录/HTTP401/403 拒绝的 route。拒绝在等待 allocation lock 之前先写入暂停集合：尚在队列、未领取预算票的分配会看到暂停而停止；已进入预算领取的分配先完成，之后不再为该 route 领票。刷新、client 退休/重建均不清该集合。在途请求保留，集合不写数据库、不影响搜索/ICP或其它实例；全暂停抛不可重试的 TianyanchaInvestmentRoutesPaused。
 
 ICP 失败后的备用入口探测/预热由现有激活任务统一管理；失败页先释放本地入口并允许重试已就绪入口，不再同步等待备用认证完成。共享页面租约、物理预算、认证及退避规则保持，任务结束或取消时回收备用激活。
