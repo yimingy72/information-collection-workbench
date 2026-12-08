@@ -749,6 +749,10 @@ class _IcpProxyPoolScheduler:
         # entry.  Retired lanes stay allocated until their in-flight page ends.
         self.retired: set[int] = set()
         self.scope_change_pending: dict[int, tuple[str, float, int]] = {}
+        # Lane readiness captured before a scope change. If the latest snapshot
+        # flips back to the still-current old scope while a page is busy, this
+        # restores only the old identity's admission state.
+        self.scope_change_ready: dict[int, list[bool]] = {}
         # The PostgreSQL budget is shared across tasks and processes.  A new
         # process should restore an entry that is still inside its shared
         # cooldown from the configuration snapshot instead of selecting it:
@@ -1126,6 +1130,7 @@ class _IcpProxyPoolScheduler:
             return False
         scope, cooldown, latency = pending
         self.scope_change_pending.pop(budget, None)
+        self.scope_change_ready.pop(budget, None)
         self.egress_scopes[budget] = scope
         # The old local window belonged to another PostgreSQL node. A new
         # identity starts its own local bookkeeping; PostgreSQL remains the
@@ -1187,6 +1192,7 @@ class _IcpProxyPoolScheduler:
                         self.egress_lifecycles[budget] += 1
                     self._retire_egress(budget)
                     self.scope_change_pending.pop(budget, None)
+                    self.scope_change_ready.pop(budget, None)
                     continue
                 new_scope = scopes.get(egress, "")
                 old_scope = self.egress_scopes[budget]
@@ -1198,6 +1204,7 @@ class _IcpProxyPoolScheduler:
                         self.egress_lifecycles[budget] += 1
                     self._retire_egress(budget)
                     self.scope_change_pending.pop(budget, None)
+                    self.scope_change_ready.pop(budget, None)
                     continue
                 if new_scope != old_scope:
                     changed.append(egress)
@@ -1207,6 +1214,11 @@ class _IcpProxyPoolScheduler:
                         # old identity. Repeated snapshots of the same pending
                         # scope do not churn the generation.
                         self.egress_lifecycles[budget] += 1
+                        self.scope_change_ready[budget] = [
+                            self.lane_ready[index]
+                            for index, value in enumerate(self.budget_indices)
+                            if value == budget
+                        ]
                     self.scope_change_pending[budget] = (
                         new_scope,
                         float(cooldowns.get(new_scope, 0.0)),
@@ -1215,6 +1227,19 @@ class _IcpProxyPoolScheduler:
                     self._retire_egress(budget)
                     self._apply_scope_change_if_idle(budget, now)
                 else:
+                    # The latest snapshot is back at the still-current old
+                    # scope. A delayed new-scope pending is stale and must not
+                    # be applied on release.
+                    pending = self.scope_change_pending.pop(budget, None)
+                    if pending is not None:
+                        ready_snapshot = self.scope_change_ready.pop(budget, None)
+                        if ready_snapshot is not None:
+                            positions = [
+                                index for index, value in enumerate(self.budget_indices)
+                                if value == budget
+                            ]
+                            for position, ready in zip(positions, ready_snapshot):
+                                self.lane_ready[position] = ready
                     if budget in self.retired:
                         self.egress_lifecycles[budget] += 1
                         self.retired.discard(budget)
@@ -3305,6 +3330,7 @@ async def _collect_icp_from_queue(
                 phase_spawn = spawn_to
                 spawn_to(initial_workers)
                 driver = asyncio.create_task(producer)
+                changed: asyncio.Task | None = None
                 try:
                     while True:
                         changed = asyncio.create_task(worker_changed.wait())
@@ -3314,6 +3340,7 @@ async def _collect_icp_from_queue(
                         )
                         changed.cancel()
                         await asyncio.gather(changed, return_exceptions=True)
+                        changed = None
                         worker_changed.clear()
                         for task in done:
                             if task is not changed:
@@ -3342,10 +3369,13 @@ async def _collect_icp_from_queue(
                             return
                 finally:
                     phase_spawn = None
-                    for task in [driver, *workers]:
+                    cleanup = [driver, *workers]
+                    if changed is not None:
+                        cleanup.append(changed)
+                    for task in cleanup:
                         if not task.done():
                             task.cancel()
-                    await asyncio.gather(driver, *workers, return_exceptions=True)
+                    await asyncio.gather(*cleanup, return_exceptions=True)
 
             async def ingest() -> None:
                 sentinel = False

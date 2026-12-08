@@ -468,3 +468,203 @@ async def test_dead_health_is_url_level_and_readd_does_not_revive_by_design():
     await s2.reconcile_routes([url], route_scopes={url: "proxy:stable"})
     await s2.activate_lane(0)
     assert not s2._ready(0, asyncio.get_running_loop().time())
+
+
+def _created_event_wait_leaks(baseline: set[asyncio.Task]) -> list[asyncio.Task]:
+    """Only tasks created after the baseline, never other tests' loop tasks."""
+    leaks = []
+    current = asyncio.current_task()
+    for task in asyncio.all_tasks():
+        if task in baseline or task is current or task.done():
+            continue
+        coro = task.get_coro()
+        if getattr(coro, "__qualname__", "") == "Event.wait":
+            leaks.append(task)
+        elif getattr(coro, "cr_code", None) is not None and coro.cr_code.co_name == "wait":
+            leaks.append(task)
+    return leaks
+
+
+@pytest.mark.asyncio
+async def test_cancel_cleans_run_phase_notification_task(monkeypatch):
+    repo = _Repo(_config(_manual("a.test")))
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(client, name, page, **kwargs):
+        if not first_started.is_set():
+            first_started.set()
+            await release.wait()
+        return {"rows": [], "pages": 1, "total": 0}
+
+    baseline = set(asyncio.all_tasks())
+    task = _prep(monkeypatch, repo, fetch, concurrency=2)
+    try:
+        await asyncio.wait_for(first_started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+        assert not _created_event_wait_leaks(baseline)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_normal_completion_cleans_run_phase_notification_task(monkeypatch):
+    repo = _Repo(_config(_manual("a.test")))
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(client, name, page, **kwargs):
+        if not first_started.is_set():
+            first_started.set()
+            await release.wait()
+        return {"rows": [], "pages": 1, "total": 0}
+
+    baseline = set(asyncio.all_tasks())
+    task = _prep(monkeypatch, repo, fetch, concurrency=2)
+    try:
+        await asyncio.wait_for(first_started.wait(), 2)
+        release.set()
+        assert await asyncio.wait_for(task, 5) == []
+        assert not _created_event_wait_leaks(baseline)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_error_exit_cleans_run_phase_notification_task(monkeypatch):
+    class BoomRepo(_Repo):
+        def __init__(self, config):
+            super().__init__(config)
+            self.boom = asyncio.Event()
+
+        async def update_icp_company(self, run_id, name, status, **values):
+            if name == "评审企业1" and status == "running":
+                self.boom.set()
+                raise RuntimeError("dynamic worker DB boom")
+            await super().update_icp_company(run_id, name, status, **values)
+
+    repo = BoomRepo(_config(_manual("a.test")))
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fetch(client, name, page, **kwargs):
+        if not first_started.is_set():
+            first_started.set()
+            await release_first.wait()
+        return {"rows": [], "pages": 1, "total": 0}
+
+    baseline = set(asyncio.all_tasks())
+    task = _prep(monkeypatch, repo, fetch, concurrency=2)
+    try:
+        await asyncio.wait_for(first_started.wait(), 2)
+        repo.config["manual_proxies"].append(_manual("b.test"))
+        await asyncio.wait_for(repo.boom.wait(), 2)
+        release_first.set()
+        result = await asyncio.wait_for(task, 5)
+        assert result
+        await asyncio.sleep(0)
+        assert not _created_event_wait_leaks(baseline)
+    finally:
+        release_first.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_scope_flip_back_while_busy_discards_stale_pending_and_keeps_old_state():
+    from app.miit import _IcpProxyPoolScheduler
+
+    url = "http://flip-state.test:8080"
+    s = _IcpProxyPoolScheduler(
+        [url], 5, pause_seconds=0, min_interval_seconds=0,
+        wait_for_activation=False,
+        route_scopes={url: "proxy:old"},
+        route_cooldowns={url: 0.0},
+        route_latencies={url: 1},
+    )
+    await s.activate_lane(0)
+    _, index, _ = await s.acquire(0)
+    now = asyncio.get_running_loop().time()
+    s.used[0] = 3
+    s.next_request_at[0] = now + 5.0
+    s.cooldown_until[0] = now + 30.0
+    s.burst_started[0] = now - 1.0
+    used, next_at, cooldown, burst = (
+        s.used[0], s.next_request_at[0], s.cooldown_until[0], s.burst_started[0],
+    )
+
+    report_new = await s.reconcile_routes(
+        [url], route_scopes={url: "proxy:new"},
+        route_cooldowns={url: 0.0}, route_latencies={url: 1},
+    )
+    assert report_new["scope_changed"] == [url]
+    assert 0 in s.retired and s.egress_scopes[0] == "proxy:old"
+    report_back = await s.reconcile_routes(
+        [url], route_scopes={url: "proxy:old"},
+        route_cooldowns={url: 0.0}, route_latencies={url: 1},
+    )
+    assert report_back["scope_changed"] == []
+    assert 0 not in s.retired
+    assert 0 not in s.scope_change_pending
+    assert s.lane_ready[index] is True
+    assert (s.used[0], s.next_request_at[0], s.cooldown_until[0], s.burst_started[0]) == (
+        used, next_at, cooldown, burst,
+    )
+    await s.release(index)
+    assert s.egress_scopes[0] == "proxy:old"
+    assert 0 not in s.scope_change_pending
+    assert s.used[0] == used and s.cooldown_until[0] == cooldown
+
+
+@pytest.mark.asyncio
+async def test_scope_flip_to_third_while_busy_applies_latest_identity_on_release():
+    from app.miit import _IcpProxyPoolScheduler
+
+    url = "http://flip-third.test:8080"
+    s = _IcpProxyPoolScheduler(
+        [url], 5, pause_seconds=0, min_interval_seconds=0,
+        wait_for_activation=False,
+        route_scopes={url: "proxy:old"}, route_cooldowns={url: 0.0},
+    )
+    _, index, _ = await s.acquire(0)
+    await s.reconcile_routes([url], route_scopes={url: "proxy:new"})
+    await s.reconcile_routes([url], route_scopes={url: "proxy:third"},
+                             route_cooldowns={"proxy:third": 0.0})
+    assert s.scope_change_pending[0][0] == "proxy:third"
+    await s.release(index)
+    assert s.egress_scopes[0] == "proxy:third"
+    assert 0 not in s.scope_change_pending
+    assert 0 not in s.retired
+    assert s.used[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_pending_scope_removed_while_busy_is_not_applied_on_release():
+    from app.miit import _IcpProxyPoolScheduler
+
+    url = "http://flip-remove.test:8080"
+    s = _IcpProxyPoolScheduler(
+        [url], 5, pause_seconds=0, min_interval_seconds=0,
+        wait_for_activation=False,
+        route_scopes={url: "proxy:old"}, route_cooldowns={url: 0.0},
+    )
+    _, index, _ = await s.acquire(0)
+    await s.reconcile_routes([url], route_scopes={url: "proxy:new"})
+    assert 0 in s.scope_change_pending
+    await s.reconcile_routes([])
+    assert 0 not in s.scope_change_pending
+    assert 0 in s.retired
+    await s.release(index)
+    assert s.egress_scopes[0] == "proxy:old"
+    assert 0 not in s.scope_change_pending
+    assert 0 in s.retired
