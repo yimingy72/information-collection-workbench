@@ -240,6 +240,35 @@ async def test_page_retry_keeps_one_packet_in_flight(setup, monkeypatch):
         await source.close()
 
 
+
+@pytest.mark.asyncio
+async def test_egress_banned_exit_does_not_stall_page_retry(setup, monkeypatch, caplog):
+    _, sleeps = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+    routes = MANY_ROUTES[:3]
+    banned = tyc.investment_scope(routes[0])
+
+    async def handler(request):
+        if sent[-1][0] == banned:
+            return httpx.Response(419)
+        return httpx.Response(403)
+
+    source = provider(handler, sent)
+    source._proxy_routes = routes
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        # A 419 exit is skipped rather than making the page wait for its
+        # one-hour egress cooldown. Only the two denying exits are evidence.
+        assert sleeps == [tyc.INVEST_PAGE_RETRY_BASE_SECONDS]
+        assert [item["scope"] for item in caught.value.evidence] == [
+            tyc.investment_scope(route) for route in routes[1:]
+        ]
+        assert len(sent) == 5
+    finally:
+        await source.close()
+
+
 @pytest.mark.asyncio
 async def test_cancellation_during_backoff_is_prompt(setup, monkeypatch, caplog):
     clock = FakeClock()

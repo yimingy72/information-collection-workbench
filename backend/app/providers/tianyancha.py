@@ -308,8 +308,11 @@ class TianyanchaInvestmentPageExhausted(ProviderError):
     def __init__(self, message: str, *, evidence: list[dict[str, Any]] | None = None,
                  attempts: int = 0) -> None:
         super().__init__(message)
-        self.error_code = "302004"
         self.evidence = evidence or []
+        self.error_code = (
+            str(self.evidence[-1].get("error_code") or self.evidence[-1].get("kind") or "")
+            if self.evidence else ""
+        )
         self.attempts = attempts
 
 
@@ -953,10 +956,15 @@ class AnonymousTianyancha:
                     candidate = routes[index]
                     if page is not None and candidate in page.paused:
                         continue
-                    remaining = max(
-                        egress_cooldown_remaining(candidate),
-                        investment_cooldown_remaining(candidate),
-                    )
+                    egress = egress_cooldown_remaining(candidate)
+                    if egress > 0:
+                        # A 419/WAF ban is not denial evidence for this page.
+                        # Skip it instead of making the page wait for an hour.
+                        if page is not None:
+                            continue
+                        cooling.append(egress)
+                        continue
+                    remaining = investment_cooldown_remaining(candidate)
                     if remaining:
                         cooling.append(remaining)
                         continue
