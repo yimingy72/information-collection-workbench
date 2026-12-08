@@ -691,6 +691,7 @@ class _IcpProxyPoolScheduler:
         # scope is supplied by the caller from the same manual/managed
         # precedence YMICP uses; it is never inferred from a route's shape.
         self.egress_scopes = [(route_scopes or {}).get(egress, "") for egress in self.egresses]
+        self.egress_lifecycles = [0 for _ in self.egresses]
         egress_index = {egress: index for index, egress in enumerate(self.egresses)}
         self.budget_indices = [egress_index[route] for route in self.routes]
         lane_slots: dict[str, int] = {}
@@ -807,6 +808,27 @@ class _IcpProxyPoolScheduler:
 
     def has_route(self, route: str) -> bool:
         return route in self.egresses
+
+    def route_token(self, route: str) -> tuple[str, int] | None:
+        """Return the current budget identity + lifecycle for a route."""
+        try:
+            index = self.routes.index(route)
+        except ValueError:
+            return None
+        budget = self.budget_indices[index]
+        return self.egress_scopes[budget], self.egress_lifecycles[budget]
+
+    def route_scope(self, route: str) -> str:
+        token = self.route_token(route)
+        return token[0] if token else ""
+
+    def token_is_current(self, route: str, token: tuple[str, int]) -> bool:
+        if not self.has_route(route):
+            return False
+        if self.route_token(route) != token:
+            return False
+        index = self.routes.index(route)
+        return self.budget_indices[index] not in self.retired
 
     def is_live_route(self, route: str) -> bool:
         try:
@@ -957,6 +979,20 @@ class _IcpProxyPoolScheduler:
             self.lane_ready[index] = True
             self.condition.notify_all()
             self.changed.set()
+
+    async def activate_route(
+        self, route: str, token: tuple[str, int],
+    ) -> bool:
+        """Atomically activate a route only if its identity is still current."""
+        async with self.condition:
+            if not self.token_is_current(route, token):
+                return False
+            for index, value in enumerate(self.routes):
+                if value == route:
+                    self.lane_ready[index] = True
+            self.condition.notify_all()
+            self.changed.set()
+            return True
 
     async def activate_all(self) -> None:
         """Safety net: never leave query workers waiting on warmup forever."""
@@ -1148,6 +1184,7 @@ class _IcpProxyPoolScheduler:
                 if egress not in desired:
                     if budget not in self.retired:
                         removed.append(egress)
+                        self.egress_lifecycles[budget] += 1
                     self._retire_egress(budget)
                     self.scope_change_pending.pop(budget, None)
                     continue
@@ -1158,11 +1195,18 @@ class _IcpProxyPoolScheduler:
                     # must not dispatch under an old/unknown budget.
                     if budget not in self.retired:
                         removed.append(egress)
+                        self.egress_lifecycles[budget] += 1
                     self._retire_egress(budget)
                     self.scope_change_pending.pop(budget, None)
                     continue
                 if new_scope != old_scope:
                     changed.append(egress)
+                    pending = self.scope_change_pending.get(budget)
+                    if pending is None or pending[0] != new_scope:
+                        # Invalidate any activation/probe that captured the
+                        # old identity. Repeated snapshots of the same pending
+                        # scope do not churn the generation.
+                        self.egress_lifecycles[budget] += 1
                     self.scope_change_pending[budget] = (
                         new_scope,
                         float(cooldowns.get(new_scope, 0.0)),
@@ -1172,6 +1216,7 @@ class _IcpProxyPoolScheduler:
                     self._apply_scope_change_if_idle(budget, now)
                 else:
                     if budget in self.retired:
+                        self.egress_lifecycles[budget] += 1
                         self.retired.discard(budget)
                     for index, value in enumerate(self.budget_indices):
                         if value == budget:
@@ -1244,6 +1289,7 @@ class _IcpProxyPoolScheduler:
         budget = len(self.egresses)
         self.egresses.append(egress)
         self.egress_scopes.append(scope)
+        self.egress_lifecycles.append(0)
         self.used.append(0)
         remaining = max(0.0, float(cooldown))
         self.cooldown_until.append(now + remaining if remaining > 0 else 0.0)
@@ -2202,6 +2248,8 @@ async def _collect_icp_from_queue(
         route_proxies = [route for route in route_proxies if route in verified_routes]
         if not route_proxies:
             return ["ICP 没有检测成功的代理入口，禁止发送查询"]
+    initial_route_set = set(route_proxies)
+    strict_warmup_routes: set[str] = set()
     route_proxy = ""
     route_label = "代理池"
     routes = [route for route in route_proxies for _ in range(settings.icp_proxy_concurrency_per_node)]
@@ -2690,8 +2738,16 @@ async def _collect_icp_from_queue(
             async def run_warmup() -> None:
                 tested: set[str] = set()
                 activation_running: set[str] = set()
-                activation_attempts: dict[str, int] = {}
-                activation_next_at: dict[str, float] = {}
+                # Keyed by (route, budget scope): a normal refresh/remove/readd
+                # of the same identity must not erase an explicit stop or reset
+                # the finite transient attempt budget.
+                activation_attempts: dict[tuple[str, str], int] = {}
+                activation_next_at: dict[tuple[str, str], float] = {}
+                # Explicit permission/validation stops are route-level: a
+                # remove/re-add or a scope snapshot must not turn 401/403/407
+                # into another probe. Transient exhaustion is identity-level.
+                activation_blocked: dict[str, str] = {}
+                activation_exhausted: set[tuple[str, str]] = set()
                 tasks: set[asyncio.Task] = set()
                 warm_slots = asyncio.Semaphore(max(1, ICP_WARMUP_CONCURRENCY))
                 refresh_wake = asyncio.Event()
@@ -2699,12 +2755,80 @@ async def _collect_icp_from_queue(
                 last_refresh_at = 0.0
                 last_refresh_request_at = 0.0
 
+                def activation_key(route: str) -> tuple[str, str]:
+                    # Empty scope is still a valid key for legacy/manual test
+                    # rows without an id; the route/lifecycle token remains the
+                    # authority for identity changes.
+                    return (route, proxy_pool_scheduler.route_scope(route))
+
                 def activation_due(route: str, now: float) -> bool:
+                    key = activation_key(route)
+                    if key is None or route in activation_blocked:
+                        return False
+                    if key in activation_exhausted:
+                        return False
+                    if not proxy_pool_scheduler.is_live_route(route):
+                        return False
                     return (
                         route not in tested
                         and route not in activation_running
-                        and activation_next_at.get(route, 0.0) <= now
+                        and activation_next_at.get(key, 0.0) <= now
                     )
+
+                def activation_terminal(route: str) -> bool:
+                    key = activation_key(route)
+                    return (
+                        route in tested
+                        or route in activation_blocked
+                        or key in activation_exhausted
+                        or not proxy_pool_scheduler.is_live_route(route)
+                    )
+
+                def note_activation_failure(
+                    route: str,
+                    token: tuple[str, int],
+                    failure: BaseException | None,
+                ) -> bool:
+                    """Record a failure for the captured identity; return retry?"""
+                    key = (route, token[0])
+                    if not _activation_failure_is_retryable(failure):
+                        reason = redact_proxy_error(failure) if failure else "probe failed"
+                        activation_blocked[route] = reason
+                        activation_next_at.pop(key, None)
+                        log.warning("icp_activation_blocked=%s", json.dumps({
+                            "run_id": str(run_id),
+                            "route": redact_proxy_url(route),
+                            "scope": token[0],
+                            "reason": reason,
+                        }, ensure_ascii=False))
+                        return False
+                    attempts = activation_attempts.get(key, 0) + 1
+                    activation_attempts[key] = attempts
+                    if attempts >= ICP_EGRESS_ACTIVATION_MAX_ATTEMPTS:
+                        reason = (
+                            f"transient attempts exhausted: {redact_proxy_error(failure) if failure else 'probe failed'}"
+                        )
+                        activation_exhausted.add(key)
+                        activation_next_at.pop(key, None)
+                        log.warning("icp_activation_dropped=%s", json.dumps({
+                            "run_id": str(run_id),
+                            "route": redact_proxy_url(route),
+                            "scope": token[0],
+                            "attempts": attempts,
+                            "reason": reason,
+                        }, ensure_ascii=False))
+                        return False
+                    delay = _activation_retry_delay(failure, attempts)
+                    activation_next_at[key] = _loop_time() + delay
+                    log.warning("icp_activation_retry=%s", json.dumps({
+                        "run_id": str(run_id),
+                        "route": redact_proxy_url(route),
+                        "scope": token[0],
+                        "attempt": attempts,
+                        "retry_in_seconds": delay,
+                        "reason": redact_proxy_error(failure) if failure else None,
+                    }, ensure_ascii=False))
+                    return True
 
                 async def refresh_runtime_routes() -> None:
                     nonlocal last_refresh_at
@@ -2749,7 +2873,6 @@ async def _collect_icp_from_queue(
                         route_scopes=scopes,
                         wait_for_activation=ICP_WARMUP_ENABLED or fresh_probe is not None,
                     )
-                    old_verified = set(verified_routes)
                     route_proxies[:] = fresh_proxies
                     verified_routes.clear()
                     verified_routes.update(fresh_verified)
@@ -2762,31 +2885,20 @@ async def _collect_icp_from_queue(
                     proxy_pool_scheduler.probe = fresh_probe or _skip_egress_probe
                     proxy_pool_scheduler.probe_available = fresh_probe is not None
                     active = set(fresh_proxies)
-                    for route in list(activation_next_at):
-                        if route not in active:
-                            activation_next_at.pop(route, None)
-                    for route in list(activation_attempts):
-                        if route not in active:
-                            activation_attempts.pop(route, None)
                     tested.intersection_update(active)
                     for route in report["added"]:
+                        strict_warmup_routes.add(route)
                         tested.discard(route)
-                        activation_attempts.pop(route, None)
-                        activation_next_at.pop(route, None)
                     for route in report["removed"]:
+                        strict_warmup_routes.add(route)
                         tested.discard(route)
-                        activation_attempts.pop(route, None)
-                        activation_next_at.pop(route, None)
                     for route in report["scope_changed"]:
+                        strict_warmup_routes.add(route)
                         tested.discard(route)
-                        activation_attempts.pop(route, None)
-                        activation_next_at.pop(route, None)
-                    for route in fresh_verified - old_verified:
-                        # A route that just became verified is eligible for a
-                        # fresh activation probe even if an old probe failed.
-                        tested.discard(route)
-                        activation_attempts.pop(route, None)
-                        activation_next_at.pop(route, None)
+                    # activation_attempts/next_at/blocked are keyed by
+                    # (route, scope). They intentionally survive ordinary
+                    # refresh, removal and same-scope re-add; a changed scope
+                    # gets a new key and may be probed as a new identity.
                     desired = min(
                         ICP_CONCURRENCY,
                         max(1, len(fresh_proxies) * lane_count),
@@ -2841,53 +2953,44 @@ async def _collect_icp_from_queue(
 
                 async def activate(route: str, *, preactivate: bool = True) -> None:
                     try:
-                        if not proxy_pool_scheduler.has_route(route) or not proxy_pool_scheduler.is_live_route(route):
+                        token = proxy_pool_scheduler.route_token(route)
+                        if token is None or not proxy_pool_scheduler.token_is_current(route, token):
                             return
                         if proxy_pool_scheduler.probe_available:
                             passed, failure = await proxy_pool_scheduler.probe_route(
                                 route, run_id=run_id
                             )
+                            current = proxy_pool_scheduler.token_is_current(route, token)
                             if not passed:
+                                # A failure belongs to the identity captured
+                                # before the probe. If the route was removed or
+                                # its scope changed meanwhile, retain the
+                                # terminal/transient state for the old key; a
+                                # new identity gets its own key and probe.
+                                if not current:
+                                    note_activation_failure(route, token, failure)
+                                    return
+                                known = route in verified_routes
+                                if not known:
+                                    retry = note_activation_failure(route, token, failure)
+                                    if retry:
+                                        return
+                                    return
                                 # Verified entries keep their original one-shot
                                 # behavior: a transient probe failure does not
                                 # discard a previously admitted entry.
-                                known = route in verified_routes
-                                if not known:
-                                    attempts = activation_attempts.get(route, 0) + 1
-                                    activation_attempts[route] = attempts
-                                    if (
-                                        _activation_failure_is_retryable(failure)
-                                        and attempts < ICP_EGRESS_ACTIVATION_MAX_ATTEMPTS
-                                    ):
-                                        delay = _activation_retry_delay(failure, attempts)
-                                        activation_next_at[route] = _loop_time() + delay
-                                        log.warning("icp_activation_retry=%s", json.dumps({
-                                            "run_id": str(run_id),
-                                            "route": redact_proxy_url(route),
-                                            "attempt": attempts,
-                                            "retry_in_seconds": delay,
-                                            "reason": redact_proxy_error(failure) if failure else None,
-                                        }, ensure_ascii=False))
-                                        return
-                                    tested.add(route)
-                                    activation_next_at.pop(route, None)
-                                    log.warning("icp_activation_dropped=%s", json.dumps({
-                                        "run_id": str(run_id),
-                                        "route": redact_proxy_url(route),
-                                        "attempts": attempts,
-                                        "reason": redact_proxy_error(failure) if failure else None,
-                                    }, ensure_ascii=False))
-                                    return
-                                if not proxy_pool_scheduler.is_live_route(route):
-                                    return
-                        if not proxy_pool_scheduler.is_live_route(route):
+                            elif not current:
+                                # The old probe may not admit the new identity.
+                                return
+                        if (
+                            not proxy_pool_scheduler.token_is_current(route, token)
+                            or not proxy_pool_scheduler.is_live_route(route)
+                        ):
                             return
                         if ICP_WARMUP_ENABLED:
-                            # Start warmup first, but do not hold the lane
-                            # behind the whole warmup. A live page may warm the
-                            # session itself; the warmup callback activates
-                            # lanes as each attempt ends, and the explicit
-                            # activation below keeps the original pipelining.
+                            # New/readded/scope-changed entries only become
+                            # selectable through warmup completion. Initial
+                            # entries keep the pre-existing pipelined behavior.
                             async with warm_slots:
                                 if not pending_names:
                                     return
@@ -2896,49 +2999,56 @@ async def _collect_icp_from_queue(
                                     if value == route
                                 ]
 
-                                async def ready(index, indices=indices):
+                                async def ready(index, indices=indices, token=token):
                                     if index < len(indices):
-                                        await proxy_pool_scheduler.activate_lane(indices[index])
+                                        await proxy_pool_scheduler.activate_route(
+                                            route, token
+                                        )
 
+                                skip_route = lambda value: not proxy_pool_scheduler.is_live_route(value)
                                 if preactivate:
                                     warm_task = asyncio.create_task(_warmup_ready_proxies(
                                         client,
                                         [proxy_pool_scheduler.routes[i] for i in indices],
                                         run_id=run_id,
                                         on_lane_ready=ready,
-                                        skip_route=lambda value: not proxy_pool_scheduler.is_live_route(value),
+                                        skip_route=skip_route,
                                     ))
                                     # Give the warmup task a chance to register
-                                    # its attempt before a live page can take
-                                    # the lane.
+                                    # its attempt before a live page can take the
+                                    # lane. Initial routes preserve the old
+                                    # pipelining; dynamic routes use the strict
+                                    # branch below.
                                     await asyncio.sleep(0)
-                                    if not proxy_pool_scheduler.is_live_route(route):
+                                    if not proxy_pool_scheduler.token_is_current(route, token):
                                         warm_task.cancel()
                                         await asyncio.gather(warm_task, return_exceptions=True)
                                         return
-                                    for index, value in enumerate(proxy_pool_scheduler.routes):
-                                        if value == route:
-                                            await proxy_pool_scheduler.activate_lane(index)
+                                    await proxy_pool_scheduler.activate_route(route, token)
                                     await warm_task
                                 else:
-                                    # A reserve lane must finish its warmup
-                                    # before it can steal a retry from an
-                                    # already-ready healthy lane.
+                                    # No pre-activation: warmup's on_lane_ready
+                                    # or its complete return is the only gate.
                                     await _warmup_ready_proxies(
                                         client,
                                         [proxy_pool_scheduler.routes[i] for i in indices],
                                         run_id=run_id,
                                         on_lane_ready=ready,
-                                        skip_route=lambda value: not proxy_pool_scheduler.is_live_route(value),
+                                        skip_route=skip_route,
                                     )
-                        if not proxy_pool_scheduler.is_live_route(route):
+                        if (
+                            not proxy_pool_scheduler.token_is_current(route, token)
+                            or not proxy_pool_scheduler.is_live_route(route)
+                        ):
                             return
-                        for index, value in enumerate(proxy_pool_scheduler.routes):
-                            if value == route:
-                                await proxy_pool_scheduler.activate_lane(index)
+                        if not await proxy_pool_scheduler.activate_route(route, token):
+                            return
                         tested.add(route)
-                        activation_next_at.pop(route, None)
-                        activation_attempts.pop(route, None)
+                        key = (route, token[0])
+                        activation_next_at.pop(key, None)
+                        activation_attempts.pop(key, None)
+                        activation_exhausted.discard(key)
+                        activation_blocked.pop(route, None)
                     finally:
                         activation_running.discard(route)
                         activation_changed.set()
@@ -2975,7 +3085,13 @@ async def _collect_icp_from_queue(
                             if not activation_due(route, now):
                                 continue
                             activation_running.add(route)
-                            tasks.add(asyncio.create_task(activate(route)))
+                            preactivate = (
+                                route in initial_route_set
+                                and route not in strict_warmup_routes
+                            )
+                            tasks.add(asyncio.create_task(
+                                activate(route, preactivate=preactivate)
+                            ))
                             needed -= 1
                         if not tasks:
                             if (
@@ -2989,14 +3105,18 @@ async def _collect_icp_from_queue(
                                 demand
                                 and not proxy_pool_scheduler.active_lanes
                                 and proxy_pool_scheduler.active == 0
-                                and len(tested) == len(route_proxies)
+                                and all(activation_terminal(route) for route in route_proxies)
                             ):
-                                raise IcpEgressUnavailable(f"ICP 已重新探测 {len(tested)} 个出口，均不可用；未发送查询")
+                                terminal_count = sum(
+                                    1 for route in route_proxies
+                                    if activation_terminal(route)
+                                )
+                                raise IcpEgressUnavailable(f"ICP 已重新探测 {terminal_count} 个出口，均不可用；未发送查询")
                             next_retry = min(
                                 (
                                     at - now
-                                    for route, at in activation_next_at.items()
-                                    if route in route_proxies
+                                    for (route, scope), at in activation_next_at.items()
+                                    if activation_key(route) == (route, scope)
                                     and route not in tested
                                     and route not in activation_running
                                     and at > now
@@ -3156,9 +3276,17 @@ async def _collect_icp_from_queue(
                 allow_inline_retry: bool,
                 retry_round: bool = False,
             ) -> None:
-                """Run one producer/worker phase with a growable worker set."""
+                """Run one producer/worker phase with a growable worker set.
+
+                Every dynamically spawned worker stays in ``workers`` and is
+                added to the next wait set.  Worker exceptions are surfaced with
+                ``task.result()``; a producer that finishes while workers are
+                still running waits for them instead of hiding them in a
+                ``gather(return_exceptions=True)``.
+                """
                 nonlocal phase_spawn
                 workers: set[asyncio.Task] = set()
+                worker_changed = asyncio.Event()
 
                 def spawn_to(desired: int) -> None:
                     desired = max(1, min(ICP_CONCURRENCY, int(desired)))
@@ -3171,19 +3299,46 @@ async def _collect_icp_from_queue(
                                 retry_round=retry_round,
                             )()
                         ))
+                    if workers:
+                        worker_changed.set()
 
                 phase_spawn = spawn_to
                 spawn_to(initial_workers)
                 driver = asyncio.create_task(producer)
                 try:
-                    pending = {driver, *workers}
-                    while pending:
-                        done, pending = await asyncio.wait(
+                    while True:
+                        changed = asyncio.create_task(worker_changed.wait())
+                        pending = {driver, *workers, changed}
+                        done, _ = await asyncio.wait(
                             pending, return_when=asyncio.FIRST_COMPLETED
                         )
+                        changed.cancel()
+                        await asyncio.gather(changed, return_exceptions=True)
+                        worker_changed.clear()
                         for task in done:
-                            task.result()
+                            if task is not changed:
+                                task.result()
+                        for task in list(workers):
+                            if task.done():
+                                if task not in done:
+                                    # A worker spawned while asyncio.wait was
+                                    # watching the previous set may already have
+                                    # failed. Surface it before dropping it.
+                                    task.result()
+                                workers.discard(task)
                         if driver in done:
+                            # No more dynamic workers may be spawned after the
+                            # producer is sealed. Surface an exception already
+                            # recorded by a worker; cancel the idle workers that
+                            # are parked on an empty queue (only one sentinel is
+                            # produced per phase).
+                            phase_spawn = None
+                            for task in list(workers):
+                                if task.done():
+                                    task.result()
+                                else:
+                                    task.cancel()
+                            await asyncio.gather(*workers, return_exceptions=True)
                             return
                 finally:
                     phase_spawn = None
