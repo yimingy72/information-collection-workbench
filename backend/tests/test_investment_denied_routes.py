@@ -377,7 +377,7 @@ async def test_queued_reservation_does_not_use_shared_ticket_after_denial(
         first = asyncio.create_task(source.investments("101"))
         await first_entered.wait()
         holder = asyncio.create_task(source.investments("103"))
-        await gated.claiming.wait()  # Holder owns the lock and is paying.
+        await gated.claiming.wait()  # Holder owns the lock and has entered the claim.
         queued = asyncio.create_task(source.investments("102"))
         await allocation.waiting.wait()
         assert allocation.waiters == 1
