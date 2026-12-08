@@ -1,8 +1,14 @@
 import { useState } from "react";
-import { Button, Drawer, Space } from "antd";
+import { Alert, Button, Drawer, Space } from "antd";
 import { syncProxyInventory } from "../api";
 import { errorText, Pill } from "./ui";
 import type { ProxyInventoryMode, ProxyInventoryResult } from "../types";
+
+const resultTone = (status: string) =>
+  status === "failed" ? "danger" : status === "partial" ? "warning" : "success";
+
+export const inventoryStatusLabel = (status: string) =>
+  status === "failed" ? "失败" : status === "partial" ? "部分完成" : "完成";
 
 export function ProxyInventory({ mode, count, onClose, onSaved }: {
   mode: ProxyInventoryMode; count: number; onClose: () => void; onSaved: () => void;
@@ -28,11 +34,15 @@ export function ProxyInventory({ mode, count, onClose, onSaved }: {
       <code className="hunter-syntax">python3 scripts/sync_proxy_inventory.py --mode {mode}</code>
       <p className="field-help">在管理 socket 所在的主机、以拥有该 socket 权限的管理员身份执行；容器内使用 python -m app.proxy_inventory_cli --mode {mode}。</p>
     </details>
-    {error && <p className="field-error" role="alert">{error}</p>}
+    {error && <Alert type="error" showIcon title="同步失败" description={error} role="alert" />}
     {result && <div className="configuration-budget" role="status">
-      <Pill tone={result.status === "succeeded" ? "success" : "warning"}>{result.status === "succeeded" ? "清单处理完成" : "部分完成"}</Pill>
+      <Space>
+        <Pill tone={resultTone(result.status)}>{inventoryStatusLabel(result.status)}</Pill>
+        <span className="muted">状态：{result.status}</span>
+      </Space>
       <p>清单 {result.unique} · 重复 {result.duplicate} · 已有 {result.existing} · 新增 {result.added} · 检测 {result.checked} · 通过 {result.ok} · 未通过 {result.failed} · 跳过 {result.skipped} · 缺失 {result.missing}</p>
-      <p>{result.message}</p>{result.errors.map((text) => <p className="field-error" key={text}>{text}</p>)}
+      <p>{result.message}</p>
+      {result.errors.map((text) => <p className="field-error" key={text}>{text}</p>)}
     </div>}
     <div className="drawer-sticky-actions"><Space>
       <Button disabled={busy} onClick={onClose}>关闭</Button>
