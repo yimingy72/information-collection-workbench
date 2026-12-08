@@ -101,7 +101,22 @@ def mask_hunter_key(key: str) -> str:
     return f"****{key[-4:]}" if len(key) > 4 else "****"
 
 
-def _check_code(payload: dict[str, Any], *, api_key: str = "", retry_after: str = "60") -> None:
+def _client_egress_mode(client: httpx.AsyncClient) -> str:
+    """Read the opt-in marker set by HunterProxyPoolService._hunter_client."""
+    return "direct" if getattr(client, "_hunter_egress_mode", "proxy") == "direct" else "proxy"
+
+
+def _forbidden_http_error(client: httpx.AsyncClient) -> HunterError:
+    if _client_egress_mode(client) == "direct":
+        return HunterError(
+            "Hunter 拒绝访问（HTTP 403）：当前为 HUNTER_EGRESS_MODE=direct 直连出口模式，"
+            "请确认本机公网出口 IP 位于国内；这是出口/配置问题，不是 API Key 问题"
+        )
+    return HunterError("Hunter 拒绝访问（HTTP 403）：请检查出口 IP 是否在国内")
+
+
+def _check_code(payload: dict[str, Any], *, api_key: str = "", retry_after: str = "60",
+                egress_mode: str = "proxy") -> None:
     try:
         code = int(payload.get("code"))
     except (TypeError, ValueError):
@@ -124,9 +139,16 @@ def _check_code(payload: dict[str, Any], *, api_key: str = "", retry_after: str 
             "每日免费余额不代表此请求可用，未执行免费回退，请核对账号 API 权益" + detail, **billing
         )
     if code in {401, 403}:
-        raise HunterError(
-            f"Hunter 鉴权失败（{code}）：请检查 API Key，且请求必须走国内出口代理" + detail, **billing
-        )
+        if egress_mode == "direct" and code == 403:
+            message = (
+                "Hunter 拒绝访问（403）：当前为 HUNTER_EGRESS_MODE=direct 直连出口模式，"
+                "请确认本机公网出口 IP 位于国内；这是出口/配置问题，不是 API Key 问题"
+            )
+        elif egress_mode == "direct":
+            message = "Hunter 鉴权失败（401）：请检查 API Key（直连出口模式不影响 Key 校验）"
+        else:
+            message = f"Hunter 鉴权失败（{code}）：请检查 API Key，且请求必须走国内出口代理"
+        raise HunterError(message + detail, **billing)
     if code == 429:
         raise HunterError("Hunter 接口限流（429）；请保持 8 秒以上请求间隔" + detail,
                           retry_after=max(60, retry_after_seconds(retry_after),
@@ -167,7 +189,7 @@ async def hunter_search(
     )
     response = await client.get(url)
     if response.status_code == 403:
-        raise HunterError("Hunter 拒绝访问（HTTP 403）：请检查出口 IP 是否在国内")
+        raise _forbidden_http_error(client)
     if response.status_code == 429:
         raise HunterError("Hunter 接口限流（HTTP 429），请稍后再试", code=429,
                           retry_after=retry_after_seconds(response.headers.get("Retry-After", "60")))
@@ -179,7 +201,8 @@ async def hunter_search(
         raise HunterError("Hunter 返回格式异常") from exc
     if not isinstance(payload, dict):
         raise HunterError("Hunter 返回格式异常")
-    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"))
+    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"),
+                egress_mode=_client_egress_mode(client))
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     records = data.get("arr") if isinstance(data, dict) else None
     if not isinstance(records, list):
@@ -200,7 +223,7 @@ async def hunter_balance(client: httpx.AsyncClient, api_key: str = "", *, key: s
         f"{HUNTER_USER_INFO_URL}?api-key={quote(key, safe='')}"
     )
     if response.status_code == 403:
-        raise HunterError("Hunter 拒绝访问（HTTP 403）：请检查出口 IP 是否在国内")
+        raise _forbidden_http_error(client)
     if response.status_code == 429:
         raise HunterError("Hunter 接口限流（HTTP 429），请稍后再试", code=429,
                           retry_after=retry_after_seconds(response.headers.get("Retry-After", "60")))
@@ -212,7 +235,8 @@ async def hunter_balance(client: httpx.AsyncClient, api_key: str = "", *, key: s
         raise HunterError("Hunter 返回格式异常") from exc
     if not isinstance(payload, dict):
         raise HunterError("Hunter 返回格式异常")
-    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"))
+    _check_code(payload, api_key=key, retry_after=response.headers.get("Retry-After", "60"),
+                egress_mode=_client_egress_mode(client))
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
 
     def points(name: str) -> int | None:

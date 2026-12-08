@@ -41,6 +41,15 @@ def test_hunter_source_daily_max_points_defaults_and_bounds(monkeypatch):
             Settings(_env_file=None, hunter_source_daily_max_points=value)
 
 
+def test_hunter_egress_mode_defaults_to_proxy(monkeypatch):
+    monkeypatch.delenv("HUNTER_EGRESS_MODE", raising=False)
+    assert Settings(_env_file=None).hunter_egress_mode == "proxy"
+    monkeypatch.setenv("HUNTER_EGRESS_MODE", "direct")
+    assert Settings(_env_file=None).hunter_egress_mode == "direct"
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, hunter_egress_mode="auto")
+
+
 def test_proxy_disable_after_failures_defaults_and_bounds(monkeypatch):
     monkeypatch.delenv("PROXY_DISABLE_AFTER_FAILURES", raising=False)
     assert Settings(_env_file=None).proxy_disable_after_failures == 5

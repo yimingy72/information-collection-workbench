@@ -115,6 +115,36 @@ async def test_hunter_403_explains_domestic_egress_requirement():
 
 
 @pytest.mark.asyncio
+async def test_hunter_direct_http_403_points_to_local_egress_not_api_key():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        client._hunter_egress_mode = "direct"
+        with pytest.raises(HunterError) as caught:
+            await hunter_search(client, key="k", syntax='ip.country="CN"')
+    detail = str(caught.value)
+    assert "HUNTER_EGRESS_MODE=direct" in detail
+    assert "出口" in detail and "国内" in detail
+    assert "请检查 API Key" not in detail
+
+
+@pytest.mark.asyncio
+async def test_hunter_direct_payload_403_points_to_local_egress_not_api_key():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 403, "message": "denied"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        client._hunter_egress_mode = "direct"
+        with pytest.raises(HunterError) as caught:
+            await hunter_search(client, key="k", syntax='ip.country="CN"')
+    detail = str(caught.value)
+    assert "HUNTER_EGRESS_MODE=direct" in detail
+    assert "出口" in detail and "国内" in detail
+    assert "请检查 API Key" not in detail
+
+
+@pytest.mark.asyncio
 async def test_hunter_balance_reads_free_and_equity_points():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"code": 200, "data": {
@@ -410,6 +440,61 @@ def test_hunter_client_is_an_async_context_manager():
     manager = service._hunter_client()
     assert hasattr(manager, "__aenter__")
     assert hasattr(manager, "__aexit__")
+
+
+@pytest.mark.asyncio
+async def test_hunter_direct_egress_sends_without_any_manual_proxy(monkeypatch, caplog):
+    monkeypatch.setattr(hpp.settings, "hunter_egress_mode", "direct")
+    monkeypatch.setattr(hpp, "_direct_egress_logged", False)
+    caplog.set_level("WARNING", logger="app.hunter_proxy_pool")
+    seen = []
+    options = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"code": 200, "data": {
+            "rest_free_point": 10, "day_free_point": 10, "rest_equity_point": 0,
+        }})
+
+    class DirectClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            options.update(kwargs)
+            assert "transport" not in kwargs
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(hpp.httpx, "AsyncClient", DirectClient)
+
+    class Repo(FakeRepo):
+        async def get_runtime_config(self):
+            pytest.fail("direct mode must not read cn_pool routes")
+
+    service = hpp.HunterProxyPoolService(Repo(hunter_key="key"))
+    async with service._hunter_client() as client:
+        points = await hunter_balance(client, key="key")
+
+    assert points["rest_free_point"] == 10
+    assert len(seen) == 1 and seen[0].url.path.endswith("/openApi/userInfo")
+    assert "transport" not in options
+    assert options["timeout"] == hpp.HUNTER_TIMEOUT
+    assert options["trust_env"] is False
+    assert options["follow_redirects"] is False
+    assert options["headers"]["User-Agent"] == "asset-workbench-proxy-pool/1.0"
+    assert "Hunter 直连出口模式" in caplog.text
+    assert "HUNTER_EGRESS_MODE=direct" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_hunter_proxy_mode_without_cn_manual_proxy_stays_blocked(monkeypatch):
+    monkeypatch.setattr(hpp.settings, "hunter_egress_mode", "proxy")
+
+    class Repo:
+        async def get_runtime_config(self):
+            return {"manual_proxies": [], "proxy_pool_nodes": []}
+
+    with pytest.raises(hpp.HunterProxyPoolBlocked, match="没有检测成功且标注 cn 的国内代理"):
+        async with hpp.HunterProxyPoolService(Repo())._hunter_client():
+            pytest.fail("proxy mode must not fall back to a direct client")
 
 
 class FetchRepo(FakeRepo):
