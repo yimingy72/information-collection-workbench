@@ -27,6 +27,73 @@ ICP_STREAM_MIN_START = 1
 # Traverse investment companies concurrently. The previous BFS visited one
 # company at a time, so a 1500-node tree paid full RTT for every node.
 INVEST_HEARTBEAT_EVERY = 8
+MAX_PROVIDER_ERROR_SAMPLES = 3
+MAX_SINGLE_ERROR_CHARS = 240
+MAX_RUN_ERROR_CHARS = 1500
+
+
+def _clip_error(text: str, limit: int = MAX_SINGLE_ERROR_CHARS) -> str:
+    cleaned = " ".join(str(text or "").split()).replace("；", "，")
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def summarize_provider_errors(
+    source: str, errors: list[str], *, max_samples: int = MAX_PROVIDER_ERROR_SAMPLES
+) -> list[str]:
+    """Deduplicate and condense per-company provider errors into a compact list."""
+    unique = list(dict.fromkeys(
+        _clip_error(item) for item in errors if item and str(item).strip()
+    ))
+    if not unique:
+        return []
+    if len(unique) <= max_samples:
+        return unique
+    omitted = len(unique) - max_samples
+    return [
+        (
+            f"{source}：共 {len(unique)} 家企业投资查询异常"
+            f"（仅展示前 {max_samples} 项，其余 {omitted} 项已折叠，详情见阶段进度）"
+        ),
+        *unique[:max_samples],
+    ]
+
+
+def format_run_error(
+    errors: list[str], *, max_chars: int = MAX_RUN_ERROR_CHARS
+) -> str | None:
+    """Join deduplicated run errors within a strict character ceiling."""
+    unique = list(dict.fromkeys(
+        " ".join(str(item or "").split()) for item in errors if item and str(item).strip()
+    ))
+    if not unique:
+        return None
+    joined = "；".join(unique)
+    if len(joined) <= max_chars:
+        return joined
+    reserve = len(f"；其余 {len(unique)} 项异常已省略")
+    chosen: list[str] = []
+    used = 0
+    for index, item in enumerate(unique):
+        remaining = len(unique) - index - 1
+        sep = "；" if chosen else ""
+        suffix_reserve = reserve if remaining > 0 else 0
+        budget = max_chars - used - len(sep) - suffix_reserve
+        if budget <= 0:
+            break
+        if len(item) <= budget:
+            chosen.append(item)
+            used += len(sep) + len(item)
+        else:
+            if not chosen:
+                chosen.append(_clip_error(item, max(1, max_chars - reserve)))
+            break
+    omitted = len(unique) - len(chosen)
+    result = "；".join(chosen)
+    if omitted > 0:
+        result = f"{result}；其余 {omitted} 项异常已省略"
+    return result
 
 
 @dataclass(frozen=True)
@@ -266,7 +333,7 @@ async def collect_run(
         errors.append(f"ICP备案：{exc}")
 
     if not await repo.has_results(spec.id):
-        raise ProviderError("；".join(errors) or "没有查询到结果")
+        raise ProviderError(format_run_error(errors) or "没有查询到结果")
     return errors
 
 
@@ -344,24 +411,16 @@ async def _collect_one(
             except ProviderError as extra:
                 if attempt >= failed_company_retries or not extra.retryable:
                     retry_note = f"（失败企业已定向重试 {attempt} 次）" if attempt else ""
+                    await record_work(repo, spec.id, "_coverage", f"{provider_id}:{company.external_id}", "failed")
                     errors.append(f"{source}：{company.name} {extra}{retry_note}")
                     return
                 reset = getattr(provider, "reset_after_failure", None)
                 if reset is not None:
                     await reset()
 
-        unknown_ratio = [investment for investment in investments if investment.holding_percent is None]
-        if unknown_ratio and spec.holding_percent > 0:
-            # Unknown is not "below threshold". Keep the relationship and make
-            # the uncertainty explicit in coverage telemetry and run warnings.
-            await record_work(
-                repo, spec.id, "_coverage",
-                f"{provider_id}:{company.external_id}:holding_percent_unknown", "failed",
-            )
-            errors.append(
-                f"{source}：{company.name} 有 {len(unknown_ratio)} 个投资关系缺少持股比例，"
-                "已按未知保留并继续穿透"
-            )
+        # Unknown holding_percent is an upstream attribute omission, not a query or
+        # coverage failure: retain the relationship, keep holding_percent=NULL, and
+        # continue penetration without writing errors or _coverage failures.
         kept = [
             investment for investment in investments
             if investment.holding_percent is None or investment.holding_percent >= spec.holding_percent
@@ -432,7 +491,7 @@ async def _collect_one(
         frontier = next_frontier
 
     await repo.heartbeat(spec.id, processed, processed, lease_id=spec.lease_id)
-    return errors
+    return summarize_provider_errors(source, errors)
 
 
 def _url(provider, path: str) -> str:

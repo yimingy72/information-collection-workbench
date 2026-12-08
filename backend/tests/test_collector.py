@@ -302,7 +302,7 @@ async def test_unknown_holding_percent_is_kept_and_traversed_when_threshold_is_z
 
 
 @pytest.mark.asyncio
-async def test_unknown_holding_percent_above_zero_warns_and_still_penetrates():
+async def test_unknown_holding_percent_above_zero_penetrates_without_false_errors_or_gaps():
     class Provider:
         id = "test"
         label = "test"
@@ -316,8 +316,11 @@ async def test_unknown_holding_percent_above_zero_warns_and_still_penetrates():
 
         async def investments(self, company, page):
             if company == "root":
-                return [Investment("peered", "peered", 80, {}),
-                        Investment("unknown", "unknown", None, {})], 2
+                return [
+                    Investment("peered", "peered", 80, {}),
+                    Investment("filtered", "filtered", 20, {}),
+                    Investment("unknown", "unknown", None, {}),
+                ], 3
             return ([Investment("grandchild", "grandchild", 100, {})], 1) if company == "unknown" else ([], 0)
 
     class CoverageRepo(TraversalRepo):
@@ -331,7 +334,369 @@ async def test_unknown_holding_percent_above_zero_warns_and_still_penetrates():
     repo = CoverageRepo()
     errors = await collector._collect_one(
         repo, Provider(), collector.RunSpec(uuid4(), "root", 3, 51, ["invest"]))
-    assert len(errors) == 1 and "缺少持股比例" in errors[0]
+    assert errors == []
     assert {"peered", "unknown", "grandchild"} <= set(repo.entities)
-    assert any(stage == "_coverage" and "holding_percent_unknown" in key and state == "failed"
-               for stage, key, state in repo.work)
+    assert "filtered" not in repo.entities
+    unknown = next(row for row in repo.relationships if row[2] == repo.entities["unknown"])
+    assert unknown[4] is None
+    assert unknown[8]["holding_unknown"] is True
+    assert "比例未知" in unknown[6]
+    assert not any(stage == "_coverage" and state == "failed" for stage, _, state in repo.work)
+    assert not any("holding_percent_unknown" in key for _, key, _ in repo.work)
+
+
+class _FullRunRepo:
+    def __init__(self, keyword: str = "中国烟草总公司"):
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        self.run_id = uuid4()
+        self.lease_id = uuid4()
+        self.run = {
+            "id": self.run_id,
+            "keyword": keyword,
+            "provider": "tianyancha",
+            "providers": ["tianyancha"],
+            "depth": 3,
+            "holding_percent": 51,
+            "include_branches": False,
+            "fields": ["invest"],
+            "status": "running",
+            "attempts": 1,
+            "progress": 0,
+            "total": None,
+            "icp_cache_hits": 0,
+            "icp_live_queries": 0,
+            "icp_retry_of": None,
+            "error": None,
+            "created_at": now,
+            "started_at": now,
+            "finished_at": None,
+            "lease_id": self.lease_id,
+        }
+        self.entities_by_ext = {}
+        self.entities_by_id = {}
+        self.relationship_rows = []
+        self.result_rows = []
+        self.stage_items = {}
+        self.icp_counts = {"total": 0, "complete": 0, "zero": 0, "failed": 0, "pending": 0}
+
+    async def get_runtime_config(self):
+        return {"manual_proxies": [{"scheme": "http", "host": "proxy.test", "port": 8080, "enabled": True, "status": "ok"}]}
+
+    async def get_run(self, run_id):
+        return dict(self.run) if run_id == self.run_id else None
+
+    async def touch_run(self, *args, **kwargs):
+        pass
+
+    async def heartbeat(self, run_id, progress, total=None, lease_id=None):
+        self.run["progress"] = progress
+        if total is not None:
+            self.run["total"] = total
+
+    async def upsert_entity(self, provider, external_id, name, payload):
+        key = (provider, external_id)
+        if key not in self.entities_by_ext:
+            entity_id = uuid4()
+            self.entities_by_ext[key] = entity_id
+            self.entities_by_id[entity_id] = name
+        return self.entities_by_ext[key]
+
+    async def upsert_entities(self, rows):
+        return [await self.upsert_entity(*row) for row in rows]
+
+    async def add_result(self, run_id, entity_id, category, payload, source_url, raw_payload=None):
+        self.result_rows.append({
+            "id": uuid4(),
+            "run_id": run_id,
+            "entity_id": entity_id,
+            "entity_name": self.entities_by_id[entity_id],
+            "category": category,
+            "payload": payload,
+            "source_url": source_url,
+            "raw_payload": raw_payload if raw_payload is not None else payload,
+            "captured_at": self.run["created_at"],
+        })
+
+    async def add_results(self, rows):
+        for row in rows:
+            await self.add_result(*row)
+
+    async def add_relationship(
+        self, run_id, parent_id, child_id, relation_type,
+        holding_percent, depth, reference, source_url, raw_payload,
+    ):
+        self.relationship_rows.append({
+            "id": uuid4(),
+            "run_id": run_id,
+            "parent_entity_id": parent_id,
+            "parent_name": self.entities_by_id[parent_id],
+            "child_entity_id": child_id,
+            "child_name": self.entities_by_id[child_id],
+            "relation_type": relation_type,
+            "holding_percent": holding_percent,
+            "depth": depth,
+            "reference": reference,
+            "source_url": source_url,
+            "raw_payload": raw_payload,
+            "captured_at": self.run["created_at"],
+        })
+
+    async def add_relationships(self, rows):
+        for row in rows:
+            await self.add_relationship(*row)
+
+    async def has_results(self, run_id):
+        return bool(self.result_rows or self.relationship_rows)
+
+    async def entity_names_for_run(self, run_id):
+        names = [self.entities_by_id[row["entity_id"]] for row in self.result_rows if row["category"] != "icp"]
+        for rel in self.relationship_rows:
+            names.extend([rel["parent_name"], rel["child_name"]])
+        return list(dict.fromkeys(names))
+
+    async def record_scan_work(self, run_id, kind, stage, key, state):
+        self.stage_items[(stage, key)] = state
+
+    async def scan_incomplete_count(self, run_id):
+        return sum(1 for state in self.stage_items.values() if state in {"queued", "running", "failed"})
+
+    async def finish(self, run_id, status, error=None, lease_id=None):
+        from datetime import datetime, timezone
+        self.run["status"] = status
+        self.run["error"] = error
+        self.run["finished_at"] = datetime.now(timezone.utc)
+
+    async def collection_event_cursors(self, run_id):
+        return len(self.relationship_rows), len(self.result_rows)
+
+    async def all_collection_rows(self, run_id):
+        return list(self.relationship_rows), [row for row in self.result_rows if row["category"] == "icp"]
+
+    async def results(self, run_id, category, limit, offset, relationship_limit=200, relationship_offset=0):
+        rows = [row for row in self.result_rows if not category or row["category"] == category]
+        return rows[:limit or None], list(self.relationship_rows[:relationship_limit or None]), len(rows), len(self.relationship_rows)
+
+    def work_counts(self):
+        by_stage = {}
+        failed_pages = {
+            key.rsplit(":", 1)[0]
+            for (stage, key), state in self.stage_items.items()
+            if stage == "investment" and state == "failed"
+        }
+        for (stage, key), state in self.stage_items.items():
+            if stage == "_coverage" and state == "failed" and key in failed_pages:
+                continue
+            bucket = by_stage.setdefault(stage, {
+                "stage": stage, "discovered": 0, "completed": 0,
+                "succeeded": 0, "zero": 0, "failed": 0, "queued": 0, "inflight": 0,
+            })
+            bucket["discovered"] += 1
+            if state in {"succeeded", "zero", "failed"}:
+                bucket["completed"] += 1
+                bucket[state] += 1
+            elif state == "queued":
+                bucket["queued"] += 1
+            elif state == "running":
+                bucket["inflight"] += 1
+        return list(by_stage.values())
+
+    def progress_payload(self):
+        from app.routes_overview import build_progress
+        unknown_count = sum(1 for rel in self.relationship_rows if rel["holding_percent"] is None)
+        counts = {
+            **self.icp_counts,
+            "persisted": len(self.result_rows),
+            "unknown_holding_percent_count": unknown_count,
+        }
+        pool = {"routable": 1, "ready": 1, "cooling": 0, "dead": 0, "active_lanes": 0}
+        return build_progress(self.run, "collection", self.work_counts(), counts, pool)
+
+
+@pytest.mark.asyncio
+async def test_many_unknown_holding_percents_still_complete_and_succeed(monkeypatch):
+    import httpx
+    from app import main, worker
+    from app.providers.pagination import all_pages
+
+    repo = _FullRunRepo()
+    unknown_companies = [f"未披露持股子公司{i}" for i in range(37)]
+
+    class Provider:
+        id = "tianyancha"
+        label = "天眼查"
+
+        async def search(self, keyword):
+            root = Company("root", keyword, {"name": keyword})
+            return root, [root]
+
+        async def all_pages(self, fetch):
+            return await all_pages(fetch, label=self.label, page_size=100)
+
+        async def investments(self, external_id, page=1):
+            if external_id == "root":
+                rows = [Investment(name, f"u{i}", None, {"id": f"u{i}"}) for i, name in enumerate(unknown_companies)]
+                rows.append(Investment("已知持股子公司", "known1", 60.0, {"id": "known1"}))
+                return rows, len(rows)
+            if external_id == "u0":
+                return [Investment("三级穿透未知子公司", "u0_child", None, {"id": "u0_child"})], 1
+            return [], 0
+
+        async def close(self):
+            pass
+
+    async def fake_icp(_repo, _run_id, queue):
+        names = []
+        while (name := await queue.get()) is not None:
+            names.append(name)
+        repo.icp_counts = {"total": len(names), "complete": 0, "zero": len(names), "failed": 0, "pending": 0}
+        return []
+
+    monkeypatch.setattr(collector, "collect_icp_from_queue", fake_icp)
+    monkeypatch.setattr(worker, "build_providers", lambda *args: [Provider()])
+    monkeypatch.setattr(worker, "require_proxy_urls", lambda *args: None)
+    monkeypatch.setattr(main, "repo", repo)
+
+    await worker._handle_run(repo, dict(repo.run), worker.LeaseRegistry())
+
+    assert repo.run["status"] == "succeeded"
+    assert repo.run["error"] is None
+    assert len(repo.relationship_rows) == 39  # 37 unknown + 1 known + 1 penetrated grandchild
+    assert any(rel["child_name"] == "三级穿透未知子公司" for rel in repo.relationship_rows)
+
+    progress = repo.progress_payload()
+    invest_stage = next(stage for stage in progress.stages if stage.id == "investment")
+    assert invest_stage.status == "complete"
+    assert invest_stage.failed == 0 and invest_stage.total_known is True
+    assert progress.completeness.complete is True
+    assert progress.completeness.incomplete_items == 0
+    assert progress.completeness.details == []
+    assert progress.unknown_holding_percent_count == 38
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        query_resp = await client.get(f"/api/v1/queries/{repo.run_id}")
+        assert query_resp.status_code == 200
+        view = query_resp.json()
+        assert view["source_errors"] == []
+        assert view["unknown_holding_percent_count"] == 38
+        unknown_rows = [item for item in view["investments"] if item["holding_percent"] is None]
+        assert len(unknown_rows) == 38
+        assert all(item["holding_unknown"] is True for item in unknown_rows)
+
+        results_resp = await client.get(f"/api/v1/collection-runs/{repo.run_id}/results?relationship_limit=100")
+        assert results_resp.status_code == 200
+        paged = results_resp.json()
+        assert any(
+            item["holding_percent"] is None and item["holding_unknown"] is True and "比例未知" in item["reference"]
+            for item in paged["relationships"]
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["page_denied", "total_mismatch"])
+async def test_real_investment_failures_still_mark_incomplete_and_partial(monkeypatch, failure_mode):
+    from app import worker
+    from app.providers.pagination import all_pages
+
+    repo = _FullRunRepo()
+
+    class Provider:
+        id = "tianyancha"
+        label = "天眼查"
+
+        async def search(self, keyword):
+            root = Company("root", keyword, {"name": keyword})
+            return root, [root]
+
+        async def all_pages(self, fetch):
+            return await all_pages(fetch, label=self.label, page_size=100)
+
+        async def investments(self, external_id, page=1):
+            if external_id == "root":
+                return [Investment("子企业A", "c1", 100.0, {"id": "c1"})], 1
+            if external_id == "c1":
+                if failure_mode == "page_denied":
+                    err = collector.ProviderError("HTTP 403 访问被拒绝")
+                    err.retryable = False
+                    raise err
+                return [Investment("仅返回部分", "c2", 100.0, {"id": "c2"})], 5
+            return [], 0
+
+        async def close(self):
+            pass
+
+    async def fake_icp(_repo, _run_id, queue):
+        names = []
+        while (name := await queue.get()) is not None:
+            names.append(name)
+        repo.icp_counts = {"total": len(names), "complete": 0, "zero": len(names), "failed": 0, "pending": 0}
+        return []
+
+    monkeypatch.setattr(collector, "collect_icp_from_queue", fake_icp)
+    monkeypatch.setattr(worker, "build_providers", lambda *args: [Provider()])
+    monkeypatch.setattr(worker, "require_proxy_urls", lambda *args: None)
+
+    await worker._handle_run(repo, dict(repo.run), worker.LeaseRegistry())
+
+    assert repo.run["status"] == "partial"
+    assert repo.run["error"]
+    progress = repo.progress_payload()
+    invest_stage = next(stage for stage in progress.stages if stage.id == "investment")
+    assert invest_stage.status == "incomplete"
+    assert progress.completeness.complete is False
+    assert progress.completeness.incomplete_items >= 1
+    if failure_mode == "page_denied":
+        assert "403" in repo.run["error"]
+        assert any(d.id == "investment" and d.incomplete_items >= 1 for d in progress.completeness.details)
+    else:
+        assert "分页结果不完整" in repo.run["error"]
+        assert any(d.id == "investment_coverage" and d.incomplete_items == 1 for d in progress.completeness.details)
+
+
+@pytest.mark.asyncio
+async def test_many_real_investment_errors_are_concisely_aggregated():
+    class Provider:
+        id = "tianyancha"
+        label = "天眼查"
+
+        async def search(self, keyword):
+            root = Company("root", keyword, {})
+            return root, [root]
+
+        async def all_pages(self, fetch):
+            return (await fetch(1))[0]
+
+        async def investments(self, company, page):
+            if company == "root":
+                return [Investment(f"失败子公司{i}", f"c{i}", 100, {}) for i in range(37)], 37
+            raise IncompletePagination("天眼查分页结果不完整（已获取 0/3 条）：HTTP 403 拒绝读取", [])
+
+    repo = TraversalRepo()
+    errors = await collector._collect_one(
+        repo, Provider(), collector.RunSpec(uuid4(), "root", 2, 51, ["invest"])
+    )
+    assert len(errors) == 4  # 1 summary + 3 representative samples
+    assert "共 37 家企业投资查询异常" in errors[0]
+    assert "其余 34 项已折叠" in errors[0]
+
+    joined = collector.format_run_error(errors)
+    assert joined is not None
+    assert len(joined) <= collector.MAX_RUN_ERROR_CHARS
+    assert "共 37 家企业投资查询异常" in joined
+
+
+def test_format_run_error_deduplicates_and_caps_total_length():
+    assert collector.format_run_error([]) is None
+    assert collector.format_run_error(["", "  "]) is None
+    assert collector.format_run_error(["错误A", "错误A", "错误B"]) == "错误A；错误B"
+
+    long_items = [f"天眼查：公司{i} " + ("x" * 200) for i in range(20)]
+    capped = collector.format_run_error(long_items, max_chars=500)
+    assert capped is not None
+    assert len(capped) <= 500
+    assert "已省略" in capped
+
+    single_huge = ["天眼查：" + ("y" * 2000)]
+    clipped = collector.format_run_error(single_huge, max_chars=300)
+    assert clipped is not None and len(clipped) <= 300 and clipped.endswith("…")

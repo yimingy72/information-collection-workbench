@@ -80,7 +80,7 @@ Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算
 
 1. `POST /api/v1/collection-runs` 检查可用代理，创建排队任务并立即返回。
 2. worker 通过租约领取任务，无跨任务企业查询锁。明确以公司类型结尾的完整企业名称先投递根 ICP，与企业搜索并行；简称等输入仍等待来源确认。后续投资主体实时投递并去重。
-3. 投资按层处理，保证共享企业按最浅深度继续穿透。各来源请求共享进程并发上限，分页核对唯一主体数。持股比例缺失（`holding_percent is None`）按“未知”保留并继续穿透，结果行写 `holding_unknown=true`；阈值 >0 时额外写 `_coverage` 警告与运行提示，不再静默丢弃。
+3. 投资按层处理，保证共享企业按最浅深度继续穿透。各来源请求共享进程并发上限，分页核对唯一主体数。持股比例缺失（`holding_percent is None`）按“比例未知”保留（`holding_percent=NULL`、`holding_unknown=true`）并继续穿透，不再静默丢弃；上游属性缺失属于数据本身特征而非执行失败，不写入 `_coverage` 失败、不写入 `run.error`、不计入 `incomplete_items`，仅通过 `unknown_holding_percent_count` 暴露非阻塞统计；多条真实投资报错按来源聚合为精炼摘要。
 4. ICP 名单从 `stream_seq` 增量读取，生产者结束后全量核对，避免事务提交顺序导致漏投递。
 5. ICP 先读取完整且未过期的企业缓存，未命中企业进入滚动队列。
 6. 每入口默认 1 个本地调度槽位（可配置 1～8，工作线程数最高 256、实际随健康池收敛）；槽位真正按出口 URL 去重计价，展开车道不会放大 5 页 / 8 秒。完整候选代理列表与线程数分离。优先健康且有成功记录的入口；首选忙或冷却时选择其他就绪入口；入口释放、轮换或延后时唤醒等待协程，重新计算可用入口及最早调度时间。预热未完成的 lane 不参与选路。 调度器构造时从运行时配置的 `cooldown_seconds` 恢复每个出口的初始 `cooldown_until`；新进程/新任务会在构造快照上避开已冷却入口，省去一次本地适配器 `IcpProxyCooling`/defer 往返。之后新增或延长的冷却仍以 PostgreSQL 预算和适配器拒绝为权威。运行中有积压时按 `ICP_RUNTIME_ROUTE_REFRESH_SECONDS` 用轻量 `get_proxy_runtime_config` 重读入口资格；新增入口在原 probe / warmup 通过后追加 lane，撤销入口只停止新派发并让在途页面收尾，旧入口本地的预算标识 / 已用计数 / 间隔 / 租约 / 健康 / 冷却不清零。健康按出口 URL 保留：scope 变化或删除后重新加入不会把旧 `dead` 直接复活，重加不等于恢复，仍走既有恢复探测。未验证入口的瞬态 probe 失败按每入口有界退避重试，明确权限 / 校验失败不重试且其 route 级停止状态跨普通刷新 / 删除再加入保留；已验证入口行为不变。入口激活以 route + budget scope + 生命周期代次为 token，probe / warmup 的 ready 回调及完成点都校验 token；scope 变化、撤销或重加令旧 token 失效，新身份重新探测。新增 / 重加 / scope 变化入口在 warmup 启用时只通过 on_lane_ready 或 warmup 完成激活，初始入口保留原流水线。最新快照回到当前 scope 时撤回 stale pending；old→new→old 回切在 release 时不会误套用 new，仍保持当前 old 身份的预算/在途归属。

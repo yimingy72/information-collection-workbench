@@ -21,6 +21,16 @@ export const formatPercent = (
   return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits }).format(Number(value))}%`;
 };
 
+export const formatHoldingPercent = (
+  value?: number | string | null,
+  maximumFractionDigits = 2,
+) => {
+  if (value == null || value === "") return "比例未知";
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return "比例未知";
+  return formatPercent(numeric, maximumFractionDigits);
+};
+
 export const providerLabel = (id: string) =>
   PROVIDER_OPTIONS.find((item) => item.value === id)?.label ??
   (id === "tianyancha-anonymous" ? "天眼查" : id);

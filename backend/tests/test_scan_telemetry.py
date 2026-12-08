@@ -124,6 +124,51 @@ def test_independent_investment_coverage_and_legacy_icp_states_remain_visible():
     assert PipelineProgress.model_validate(legacy).completeness.details == []
 
 
+def test_unknown_holding_percent_count_stays_nonblocking_in_progress():
+    progress = build_progress(
+        run(status="succeeded"),
+        "collection",
+        [
+            dict(stage="discovery", discovered=1, completed=1, succeeded=1),
+            dict(stage="investment", discovered=618, completed=618, succeeded=500, zero=118),
+            dict(stage="_producer", succeeded=1),
+        ],
+        dict(total=1352, complete=140, zero=1212, persisted=1500, unknown_holding_percent_count=55),
+        POOL,
+    )
+    assert progress.unknown_holding_percent_count == 55
+    assert progress.completeness.complete is True
+    assert progress.completeness.incomplete_items == 0
+    assert progress.completeness.details == []
+    assert next(stage for stage in progress.stages if stage.id == "investment").status == "complete"
+
+
+@pytest.mark.asyncio
+async def test_scan_telemetry_sql_excludes_legacy_holding_percent_unknown():
+    from app.scan_telemetry import ScanTelemetryRepository
+
+    queries = []
+
+    class FakePool:
+        async def fetchval(self, sql, *args):
+            queries.append(sql)
+            return 0
+
+        async def fetch(self, sql, *args):
+            queries.append(sql)
+            return []
+
+    class FakeRepo(ScanTelemetryRepository):
+        def __init__(self):
+            self.pool = FakePool()
+
+    repo = FakeRepo()
+    run_id = uuid4()
+    await repo.scan_incomplete_count(run_id)
+    await repo.scan_work_counts(run_id, "collection")
+    assert all("holding_percent_unknown" in sql for sql in queries)
+
+
 @pytest.mark.parametrize("state", ["partial", "failed", "cancelled", "pending", "running", "missing"])
 def test_processed_roots_do_not_prove_source_coverage(state):
     row = {**run("subdomain", "succeeded"), "progress": 1}
