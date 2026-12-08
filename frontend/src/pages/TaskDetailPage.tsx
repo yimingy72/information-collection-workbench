@@ -61,6 +61,21 @@ export function humanizeTaskNote(value: string) {
   return value;
 }
 
+export function dedupeTaskNotes(
+  runError?: string | null,
+  sourceErrors?: string[],
+) {
+  const primary = runError?.trim();
+  const extra = (sourceErrors ?? [])
+    .map((value) => value.trim())
+    .filter((value) => value && (!primary || !primary.includes(value)));
+  return [
+    ...new Set(
+      [primary, ...extra].filter((value): value is string => !!value),
+    ),
+  ];
+}
+
 function RecipeChips({
   run,
   kind,
@@ -180,10 +195,7 @@ export default function TaskDetailPage({
     connection === "reconnecting" ||
     (!!run && !ended && pipelineAge > 15000);
   const notes = useMemo(
-    () =>
-      [...new Set([run?.error, ...(query?.source_errors ?? [])].filter(
-        (value): value is string => !!value && !!value.trim(),
-      ))],
+    () => dedupeTaskNotes(run?.error, query?.source_errors),
     [run?.error, query?.source_errors],
   );
   const exportAll = async (mode: ExportMode, success: string) => {

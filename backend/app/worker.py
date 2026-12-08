@@ -10,7 +10,7 @@ from uuid import UUID
 
 import asyncpg
 
-from app.collector import RunSpec, collect_run
+from app.collector import RunSpec, collect_run, format_run_error
 from app.concurrency import sleep_or_stop
 from app.hunter_proxy_pool import AUTO_TICK_SECONDS, proxy_pool_tick
 from app.miit import collect_icp
@@ -202,14 +202,14 @@ async def _handle_run(repo: Repository, run: asyncpg.Record, leases: LeaseRegist
         if run.get('icp_retry_names') is not None:
             errors = await _collect_run_with_heartbeat(repo,spec,[],icp_names=list(run['icp_retry_names']))
             await _check_collection_complete(repo, spec.id, errors)
-            await repo.finish(spec.id,'partial' if errors else 'succeeded','；'.join(errors) or None,lease_id=spec.lease_id)
+            await repo.finish(spec.id,'partial' if errors else 'succeeded',format_run_error(errors),lease_id=spec.lease_id)
             return
         providers = build_providers(provider_ids, config, getattr(repo, "get_proxy_runtime_config", None))
         errors: list[str] = []
         errors.extend(await _collect_run_with_heartbeat(repo, spec, providers))
         await _check_collection_complete(repo, spec.id, errors)
         status = "partial" if errors else "succeeded"
-        await repo.finish(spec.id, status, "；".join(errors) if errors else None, lease_id=spec.lease_id)
+        await repo.finish(spec.id, status, format_run_error(errors), lease_id=spec.lease_id)
     except asyncio.CancelledError:
         # Keep the lease registered: shutdown hands it back to the queue so the
         # next worker starts immediately instead of waiting for the expiry.
@@ -221,7 +221,7 @@ async def _handle_run(repo: Repository, run: asyncpg.Record, leases: LeaseRegist
         log.exception("collection run %s failed", spec.id)
         try:
             status = "partial" if await repo.has_results(spec.id) else "failed"
-            await repo.finish(spec.id, status, str(exc), lease_id=spec.lease_id)
+            await repo.finish(spec.id, status, format_run_error([str(exc)]), lease_id=spec.lease_id)
         except LeaseLost:
             log.warning("lost lease while finishing collection run %s", spec.id)
     finally:

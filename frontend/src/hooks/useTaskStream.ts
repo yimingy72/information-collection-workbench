@@ -107,19 +107,22 @@ export function useTaskStream(kind: HistoryKind, id: string) {
       if (pendingInvestments.length || pendingIcp.length) {
         const investments = pendingInvestments.splice(0);
         const records = pendingIcp.splice(0);
-        setQuery((prior) =>
-          prior
-            ? {
-                ...prior,
-                investments: mergeRows(
-                  prior.investments,
-                  investments,
-                  investmentKey,
-                ),
-                icp_records: mergeRows(prior.icp_records, records, icpKey),
-              }
-            : prior,
-        );
+        setQuery((prior) => {
+          if (!prior) return prior;
+          const nextInvestments = mergeRows(
+            prior.investments,
+            investments,
+            investmentKey,
+          );
+          return {
+            ...prior,
+            investments: nextInvestments,
+            unknown_holding_percent_count: nextInvestments.filter(
+              (item) => item.holding_percent == null,
+            ).length,
+            icp_records: mergeRows(prior.icp_records, records, icpKey),
+          };
+        });
       }
     };
 
