@@ -51,6 +51,25 @@ const sourceStates: Record<string, string> = {
   cancelled: "取消", pending: "待处理", running: "处理中", missing: "未记录",
 };
 
+const durationText = (milliseconds: number) => {
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return "0 秒";
+  if (milliseconds < 1000) return `${Math.round(milliseconds)} 毫秒`;
+  const seconds = Math.round(milliseconds / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return remainder ? `${minutes} 分 ${remainder} 秒` : `${minutes} 分钟`;
+};
+
+// Idle/skipped stages must not render a 0% green bar or "0 / 不适用 页".
+const IDLE_STAGE_STATES = new Set([
+  "skipped",
+  "not_started",
+  "pending",
+  "cancelled",
+  "unknown",
+]);
+
 export function PipelineMonitor({
   pipeline,
   kind,
@@ -105,6 +124,8 @@ export function PipelineMonitor({
                 : complete && stage.zero > 0 && stage.zero === stage.completed
                   ? "已完成 · 零结果" : stateLabel;
               const active = ["running", "draining"].includes(stage.status);
+              const idle = IDLE_STAGE_STATES.has(stage.status);
+              const skipped = stage.status === "skipped";
               const percent =
                 stage.total_known && stage.total
                   ? Math.min(100, (stage.completed / stage.total) * 100)
@@ -115,13 +136,34 @@ export function PipelineMonitor({
                 "candidate",
                 "candidates",
               ].includes(stage.unit);
+              const terminalStage =
+                isTerminal(run.status) ||
+                [
+                  "complete",
+                  "succeeded",
+                  "incomplete",
+                  "partial",
+                  "failed",
+                  "cancelled",
+                  "unknown",
+                  "not_started",
+                  "skipped",
+                ].includes(stage.status);
+              // A terminal stage should show a duration/status summary, never
+              // a frozen (often 0.0) rate that looks like a stalled scan.
               const rate =
-                stage.rate_per_sec == null || stale
+                stage.rate_per_sec == null || stale || idle || terminalStage
                   ? null
                   : stage.rate_per_sec * (perSecond ? 1 : 60);
+              const incompleteStage =
+                tone === "warning" ||
+                stage.failed > 0 ||
+                ["incomplete", "partial"].includes(stage.status);
               return (
                 <div
-                  className={`pipeline-stage${active ? " stage-active" : ""}`}
+                  className={`pipeline-stage${active ? " stage-active" : ""}${
+                    skipped ? " stage-skipped" : ""
+                  }${incompleteStage ? " stage-incomplete" : ""}`}
                   key={stage.id}
                 >
                   <div className="stage-title">
@@ -139,38 +181,49 @@ export function PipelineMonitor({
                       <RightOutlined className="stage-arrow" />
                     )}
                   </div>
-                  <div className="stage-stat">
-                    {stage.unit === "root" && <small>已处理</small>}
-                    <b>{number(stage.completed)}</b>
-                    <span>
-                      / {stage.total_known ? number(stage.total)
-                        : stage.status === "skipped" ? "不适用"
-                          : stage.status === "not_started" || stage.status === "pending" ? "待开始"
+                  {idle ? (
+                    skipped ? <p className="stage-idle">已跳过</p> : null
+                  ) : (
+                    <>
+                      <div className="stage-stat">
+                        {stage.unit === "root" && <small>已处理</small>}
+                        <b>{number(stage.completed)}</b>
+                        <span>
+                          / {stage.total_known ? number(stage.total)
                             : isTerminal(run.status) ? "总量未确认" : "发现中"}
-                    </span>
-                    <small>{units[stage.unit] ?? stage.unit}</small>
-                  </div>
-                  {stage.source_counts && Object.keys(stage.source_counts).length > 0 && (
-                    <p className="muted stage-wait">
-                      来源执行（根域 × 来源）：{Object.entries(sourceStates)
-                        .filter(([state]) => stage.source_counts?.[state])
-                        .map(([state, label]) => `${label} ${number(stage.source_counts?.[state])}`)
-                        .join(" · ")}
-                    </p>
+                        </span>
+                        <small>{units[stage.unit] ?? stage.unit}</small>
+                      </div>
+                      {stage.source_counts && Object.keys(stage.source_counts).length > 0 && (
+                        <p className="muted stage-wait">
+                          来源执行（根域 × 来源）：{Object.entries(sourceStates)
+                            .filter(([state]) => stage.source_counts?.[state])
+                            .map(([state, label]) => `${label} ${number(stage.source_counts?.[state])}`)
+                            .join(" · ")}
+                        </p>
+                      )}
+                      <Progress
+                        percent={percent ?? 0}
+                        showInfo={false}
+                        size="small"
+                        strokeColor={incompleteStage ? "#D97706" : undefined}
+                        status={stage.status === "failed" ? "exception" : "normal"}
+                      />
+                    </>
                   )}
-                  <Progress
-                    percent={percent ?? 0}
-                    showInfo={false}
-                    size="small"
-                    status={stage.status === "failed" ? "exception" : "normal"}
-                  />
                   <div className="stage-footer">
                     <Pill tone={tone} pulse={active && !stale && !isTerminal(run.status)}>
                       {label}
                     </Pill>
                     <span className="numeric">
                       {rate == null
-                        ? "速率待更新"
+                        ? terminalStage && !idle
+                          ? stage.elapsed_ms
+                            ? `用时 ${durationText(stage.elapsed_ms)}`
+                            : "阶段已结束"
+                          : idle
+                            ? ""
+                            : "速率待更新"
                         : `${rate.toFixed(rate < 10 ? 1 : 0)} ${units[stage.unit] ?? stage.unit}/${perSecond ? "秒" : "分"}`}
                     </span>
                   </div>
@@ -211,7 +264,7 @@ export function PipelineMonitor({
         </span>
         {pipeline?.pool && (
           <span>
-            可用代理 <b>{pipeline.pool.healthy}</b> · 工作入口{" "}
+            全池就绪 <b>{pipeline.pool.healthy}</b> · 活跃工作入口{" "}
             <b>{pipeline.pool.active_lanes}</b>
           </span>
         )}

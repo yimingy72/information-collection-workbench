@@ -79,18 +79,36 @@ export class ApiError extends Error {
 }
 
 export const api = async <T>(path: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(path, {
-    credentials: "omit",
-    cache: "no-store",
-    ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
-    signal: init?.signal ?? AbortSignal.timeout(120000),
-  });
-  if (!response.ok)
-    throw new ApiError(await readError(response), response.status);
-  if (response.status === 204) return undefined as T;
-  const body = await response.text();
-  return (body ? JSON.parse(body) : undefined) as T;
+  // AbortSignal.timeout is not available in older Safari; build the timeout
+  // from AbortController and still honour a caller-provided signal.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 120000);
+  const forwardAbort = () => controller.abort();
+  if (init?.signal) {
+    if (init.signal.aborted) controller.abort();
+    else init.signal.addEventListener("abort", forwardAbort, { once: true });
+  }
+  try {
+    const response = await fetch(path, {
+      credentials: "omit",
+      cache: "no-store",
+      ...init,
+      headers: { "Content-Type": "application/json", ...init?.headers },
+      signal: controller.signal,
+    });
+    if (!response.ok)
+      throw new ApiError(await readError(response), response.status);
+    if (response.status === 204) return undefined as T;
+    const body = await response.text();
+    return (body ? JSON.parse(body) : undefined) as T;
+  } catch (error) {
+    if (controller.signal.aborted && !init?.signal?.aborted)
+      throw new ApiError("请求超时，请稍后重试", 0);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    init?.signal?.removeEventListener("abort", forwardAbort);
+  }
 };
 
 export const listHistory = (
@@ -99,6 +117,7 @@ export const listHistory = (
   keyword = "",
   status = "",
   kind = "",
+  signal?: AbortSignal,
 ) => {
   const query = new URLSearchParams({
     limit: String(pageSize),
@@ -107,7 +126,7 @@ export const listHistory = (
   if (keyword.trim()) query.set("keyword", keyword.trim());
   if (status.trim()) query.set("status", status.trim());
   if (kind.trim()) query.set("kind", kind.trim());
-  return api<HistoryList>(`/api/v1/history?${query.toString()}`);
+  return api<HistoryList>(`/api/v1/history?${query.toString()}`, { signal });
 };
 
 export const deleteHistory = (items: Array<Pick<HistoryItem, "id" | "kind">>) =>
@@ -131,8 +150,8 @@ export const listRuns = (
   return api<RunList>(`/api/v1/collection-runs?${query.toString()}`);
 };
 
-export const getRun = (runId: string) =>
-  api<Run>(`/api/v1/collection-runs/${runId}`);
+export const getRun = (runId: string, signal?: AbortSignal) =>
+  api<Run>(`/api/v1/collection-runs/${runId}`, { signal });
 
 export const runQuery = (values: CollectionValues) =>
   api<QueryView>("/api/v1/queries", {
@@ -175,14 +194,15 @@ export const collectionEventUrl = (
   return `/api/v1/collection-runs/${runId}/events?${query.toString()}`;
 };
 
-export const getQuery = (runId: string) =>
-  api<QueryView>(`/api/v1/queries/${runId}`);
+export const getQuery = (runId: string, signal?: AbortSignal) =>
+  api<QueryView>(`/api/v1/queries/${runId}`, { signal });
 
 export const getIcpCompanies = (
   runId: string,
   view: string,
   page: number,
   pageSize: number,
+  signal?: AbortSignal,
 ) =>
   api<IcpCompanies>(
     `/api/v1/collection-runs/${runId}/icp-companies?${new URLSearchParams({
@@ -190,6 +210,7 @@ export const getIcpCompanies = (
       limit: String(pageSize),
       offset: String((page - 1) * pageSize),
     })}`,
+    { signal },
   );
 
 export const retryIcpCompanies = (runId: string, companyNames?: string[]) =>
@@ -204,7 +225,8 @@ export const deleteRuns = (ids: string[]) =>
     body: JSON.stringify({ ids }),
   });
 
-export const getSettings = () => api<SettingsView>("/api/v1/settings");
+export const getSettings = (signal?: AbortSignal) =>
+  api<SettingsView>("/api/v1/settings", { signal });
 
 export const saveSubdomainApi = (values: SubdomainApiValues) =>
   api<SettingsView>("/api/v1/settings/subdomain-api", {
@@ -273,8 +295,8 @@ export const listSubdomainRuns = (page = 1, pageSize = 20) => {
   return api<SubdomainRunList>(`/api/v1/subdomain-runs?${query.toString()}`);
 };
 
-export const getSubdomainRun = (runId: string) =>
-  api<SubdomainRun>(`/api/v1/subdomain-runs/${runId}`);
+export const getSubdomainRun = (runId: string, signal?: AbortSignal) =>
+  api<SubdomainRun>(`/api/v1/subdomain-runs/${runId}`, { signal });
 
 export const getSubdomainResults = (
   runId: string,
@@ -285,6 +307,7 @@ export const getSubdomainResults = (
   view: SubdomainResultView = "all",
   source = "",
   httpAlive = "all",
+  signal?: AbortSignal,
 ) => {
   const query = new URLSearchParams({
     limit: String(limit),
@@ -297,10 +320,14 @@ export const getSubdomainResults = (
   if (httpAlive !== "all") query.set("http_alive", httpAlive);
   return api<SubdomainResults>(
     `/api/v1/subdomain-runs/${runId}/results?${query.toString()}`,
+    { signal },
   );
 };
 
-export const getAllSubdomainResults = async (runId: string) => {
+export const getAllSubdomainResults = async (
+  runId: string,
+  options: { allowPartial?: boolean } = {},
+) => {
   const items: SubdomainResult[] = [];
   let cursor = 0;
   let total = 0;
@@ -320,7 +347,7 @@ export const getAllSubdomainResults = async (runId: string) => {
     cursor = next;
     if (response.items.length < 2000 && items.length >= total) break;
   }
-  if (items.length < total)
+  if (items.length < total && !options.allowPartial)
     throw new Error("导出结果尚未完整，请等待任务结束后重试");
   return { run_id: runId, items, total, counts } satisfies SubdomainResults;
 };
@@ -335,8 +362,10 @@ export const cancelSubdomainRun = (runId: string) =>
     method: "POST",
   });
 
-export const listIcpDomainRuns = (limit = 100) =>
-  api<{ items: IcpDomainRun[] }>(`/api/v1/icp-domain-runs?limit=${limit}`);
+export const listIcpDomainRuns = (limit = 100, signal?: AbortSignal) =>
+  api<{ items: IcpDomainRun[] }>(`/api/v1/icp-domain-runs?limit=${limit}`, {
+    signal,
+  });
 
 export const subdomainEventUrl = (runId: string, afterSeq = 0) =>
   `/api/v1/subdomain-runs/${runId}/events?after_seq=${afterSeq}`;
@@ -354,6 +383,7 @@ export const listProxyPool = (
     limit?: number;
     offset?: number;
   } = {},
+  signal?: AbortSignal,
 ) => {
   const query = new URLSearchParams();
   if (params.status) query.set("status", params.status);
@@ -363,7 +393,7 @@ export const listProxyPool = (
   }
   query.set("limit", String(params.limit ?? 1000));
   query.set("offset", String(params.offset ?? 0));
-  return api<ProxyPoolList>(`/api/v1/proxy-pool?${query.toString()}`);
+  return api<ProxyPoolList>(`/api/v1/proxy-pool?${query.toString()}`, { signal });
 };
 
 export const addManualProxyPool = (content: string, probe = true, onlyHealthy = false) =>
@@ -437,21 +467,27 @@ export const saveProxyPoolSettings = (values: ProxyPoolSettingsValues) =>
     body: JSON.stringify(values),
   });
 
-export const getPipeline = (kind: "collection" | "subdomain", id: string) =>
-  api<Pipeline>(`/api/v1/${kind}-runs/${id}/progress`);
+export const getPipeline = (
+  kind: "collection" | "subdomain",
+  id: string,
+  signal?: AbortSignal,
+) => api<Pipeline>(`/api/v1/${kind}-runs/${id}/progress`, { signal });
 
-export const getOverview = async (): Promise<Overview> => {
+export const getOverview = async (signal?: AbortSignal): Promise<Overview> => {
   try {
-    return await api<Overview>("/api/v1/overview");
+    return await api<Overview>("/api/v1/overview", { signal });
   } catch (error) {
-    if (!(error instanceof ApiError) || ![404, 405, 501].includes(error.status))
+    if (
+      !(error instanceof ApiError) ||
+      ![404, 405, 501, 503].includes(error.status)
+    )
       throw error;
     const [recent, running, queued, settings, pool] = await Promise.all([
-      listHistory(1, 6),
-      listHistory(1, 100, "", "running"),
-      listHistory(1, 1, "", "queued"),
-      getSettings(),
-      listProxyPool({ limit: 1 }),
+      listHistory(1, 6, "", "", "", signal),
+      listHistory(1, 100, "", "running", "", signal),
+      listHistory(1, 1, "", "queued", "", signal),
+      getSettings(signal),
+      listProxyPool({ limit: 1 }, signal),
     ]);
     const manual = settings.manual_proxies.filter(
       (node) =>
@@ -507,7 +543,8 @@ export const getOverview = async (): Promise<Overview> => {
 
 const sourceBase = "/api/v1/settings/subdomain-sources";
 
-export const getSourceCatalog = () => api<SourceCatalog>(sourceBase);
+export const getSourceCatalog = (signal?: AbortSignal) =>
+  api<SourceCatalog>(sourceBase, { signal });
 
 export const saveSource = (
   source: SubdomainSource,
@@ -554,9 +591,10 @@ export const testSourceBatch = (sourceIds: string[]) =>
     },
   );
 
-export const getSourceExecutions = (id: string) =>
+export const getSourceExecutions = (id: string, signal?: AbortSignal) =>
   api<{ run_id: string; items: SourceExecution[] }>(
     `/api/v1/subdomain-runs/${id}/sources`,
+    { signal },
   );
 
 export const getProxySources = () =>

@@ -12,7 +12,11 @@ import {
 } from "antd";
 import type { TableProps } from "antd";
 import { ExportOutlined, SearchOutlined } from "@ant-design/icons";
-import { getSourceExecutions, getSubdomainResults } from "../api";
+import {
+  getSourceCatalog,
+  getSourceExecutions,
+  getSubdomainResults,
+} from "../api";
 import { CopyCell, LoadError, Pill, isTerminal, number } from "./ui";
 import { TableFrame } from "./TableFrame";
 import { useDebounce, useResource } from "../hooks/useResource";
@@ -24,12 +28,64 @@ import type {
   SubdomainRun,
 } from "../types";
 
+const skipReasonLabels: Record<string, string> = {
+  not_configured: "未配置密钥",
+  missing_key: "缺少 API Key",
+  missing_credentials: "缺少凭证",
+  proxy_unavailable: "无可用代理",
+  disabled: "已停用",
+  retired: "已退役",
+  quota_exhausted: "额度不足",
+};
+
+export const skipReasonLabel = (reason: string) =>
+  skipReasonLabels[reason] ?? (reason || "未说明原因");
+
+export const describeSkippedSources = (run: SubdomainRun) =>
+  (run.skipped_sources ?? []).map((item) => ({
+    sourceId: item.source_id,
+    reason: skipReasonLabel(item.reason),
+  }));
+
+const warningLabels: Record<string, string> = {
+  root_domain: "根域名",
+  source_id: "来源",
+  source: "来源",
+  status: "状态",
+  reason: "原因",
+  message: "说明",
+  detail: "详情",
+  complete: "完整性",
+  code: "代码",
+};
+
+export function warningEntries(warning: unknown): { label: string; value: string }[] {
+  if (typeof warning === "string") return [{ label: "说明", value: warning }];
+  if (!warning || typeof warning !== "object")
+    return [{ label: "说明", value: String(warning) }];
+  return Object.entries(warning as Record<string, unknown>).map(([key, value]) => ({
+    label: warningLabels[key] ?? key,
+    value:
+      value == null
+        ? "—"
+        : typeof value === "object"
+          ? Array.isArray(value)
+            ? value.join("、")
+            : JSON.stringify(value)
+          : String(value),
+  }));
+}
+
 function SourceEvidence({ run }: { run: SubdomainRun }) {
   const progress = useDebounce(run.progress, 1500);
   const resource = useResource(
-    () => getSourceExecutions(run.id),
+    (signal) => getSourceExecutions(run.id, signal),
     [run.id, run.status, progress],
   );
+  const catalog = useResource(getSourceCatalog);
+  const sourceName = (id: string) =>
+    catalog.data?.items.find((item) => item.id === id)?.name ?? id;
+  const skipped = describeSkippedSources(run);
   const columns: TableProps<SourceExecution>["columns"] = [
     {
       title: "根域名 / 来源",
@@ -93,6 +149,22 @@ function SourceEvidence({ run }: { run: SubdomainRun }) {
   ];
   return (
     <>
+      {skipped.length > 0 && (
+        <div className="skipped-sources">
+          <div className="skipped-heading">
+            <strong>未参与源 {skipped.length} 个</strong>
+            <a href="#subdomain-sources">前往配置 →</a>
+          </div>
+          <div className="skipped-list">
+            {skipped.map((item) => (
+              <div className="skipped-row" key={item.sourceId}>
+                <span className="soft-label">{sourceName(item.sourceId)}</span>
+                <span className="secondary">{item.reason}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {resource.error && (
         <LoadError
           message={resource.error}
@@ -128,7 +200,7 @@ export function SubdomainResultPanel({
   const term = useDebounce(keyword);
   const ended = isTerminal(run.status);
   const resource = useResource(
-    () =>
+    (signal) =>
       ended
         ? getSubdomainResults(
             run.id,
@@ -139,6 +211,7 @@ export function SubdomainResultPanel({
             view,
             source,
             httpAlive,
+            signal,
           )
         : Promise.resolve(null),
     [run.id, ended, page, size, term, view, source, httpAlive],
@@ -156,11 +229,17 @@ export function SubdomainResultPanel({
           : !row.http_status)) &&
       (view === "all" || (view === "web" ? !!row.http_status : row.wildcard)),
   );
+  // Do not fall back to the previous page while a new filter is loading:
+  // showing stale rows under new filter controls is worse than a spinner.
   const rows = ended
-    ? (resource.data?.items ?? streamed?.items ?? [])
+    ? resource.loading
+      ? []
+      : (resource.data?.items ?? [])
     : liveRows.slice((page - 1) * size, page * size);
   const total = ended
-    ? (resource.data?.total ?? streamed?.total ?? 0)
+    ? resource.loading
+      ? 0
+      : (resource.data?.total ?? 0)
     : liveRows.length;
   const sources = [
     ...new Set([
@@ -305,11 +384,14 @@ export function SubdomainResultPanel({
             warnings.map((warning, index) => (
               <div className="warning-row" key={index}>
                 <Pill tone="warning">覆盖提示 {index + 1}</Pill>
-                <p>
-                  {typeof warning === "string"
-                    ? warning
-                    : JSON.stringify(warning)}
-                </p>
+                <dl className="warning-structured">
+                  {warningEntries(warning).map((entry) => (
+                    <div key={entry.label}>
+                      <dt>{entry.label}</dt>
+                      <dd>{entry.value}</dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             ))
           ) : (
@@ -375,7 +457,9 @@ export function SubdomainResultPanel({
           </div>
           <div className="table-inline-note">
             {ended
-              ? `已完成分页校准 · 全任务 ${number(resource.data?.counts.all ?? streamed?.counts.all)} 条有效 DNS 结果`
+              ? resource.loading
+                ? "正在按当前筛选条件加载结果…"
+                : `已完成分页校准 · 全任务 ${number(resource.data?.counts.all)} 条有效 DNS 结果`
               : `实时增量 · 已加载 ${number(streamed?.items.length)} 条 / 全任务发现 ${number(run.discovered)} 条；筛选范围为已加载结果`}
             {warnings.length > 0 && (
               <button

@@ -6,8 +6,36 @@
     <meta name="description" content="企业资产信息工作台" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>信息收集工作台</title>
+    <script>
+      // Apply the saved theme before the first paint. Doing this in React
+      // causes a white flash on reload in dark mode.
+      (function () {
+        try {
+          var saved = localStorage.getItem("theme");
+          var dark =
+            saved === "dark" ||
+            (saved !== "light" &&
+              window.matchMedia &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var root = document.documentElement;
+          root.dataset.theme = dark ? "dark" : "light";
+          root.style.colorScheme = dark ? "dark" : "light";
+        } catch (error) {
+          document.documentElement.dataset.theme = "light";
+        }
+      })();
+    </script>
     <style>
-      html, body { margin: 0; background: #F7F8FA; }
+      html,
+      body {
+        margin: 0;
+        background: #f7f8fa;
+      }
+      html[data-theme="dark"],
+      html[data-theme="dark"] body {
+        background: #0b0f14;
+        color: #f1f5f9;
+      }
     </style>
   </head>
   <body>
