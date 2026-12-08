@@ -139,8 +139,13 @@ async def execute_with_budget(request, proxy, session_key, operation):
         delay = rate_limit_delay(result)
         if delay is not None:
             delay = await rate_limited(delay, result)
-            limited = {"code": 429, "message": "HTTP 429：ICP 共享冷却中", "retry_after": delay,
-                       "upstream_rate_limited": True}
+            limited = {
+                "code": 429,
+                "message": "上游 HTTP 429：ICP 共享冷却中",
+                "retry_after": delay,
+                "upstream_rate_limited": True,
+                "rate_limit_origin": "upstream_429",
+            }
             if diagnostics is not None:
                 limited["diagnostics"] = diagnostics
             return limited

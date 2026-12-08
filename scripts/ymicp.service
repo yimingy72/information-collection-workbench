@@ -19,9 +19,9 @@ Environment=HOME=/opt/ymicp
 Environment=DATABASE_URL=postgresql://workbench:workbench@127.0.0.1:5432/workbench
 Environment=ICP_PROXY_CONTROL_TOKEN=asset-workbench-local
 # Keep below the backend page/warmup timeouts:
-# backend/app/miit.py ICP_PAGE_TIMEOUT_SECONDS=30, ICP_WARMUP_TIMEOUT_SECONDS=30.
-Environment=YMICP_QUERY_HARD_TIMEOUT_SECONDS=28
-Environment=YMICP_WARMUP_HARD_TIMEOUT_SECONDS=28
+# backend/app/miit.py ICP_PAGE_TIMEOUT_SECONDS=45, ICP_WARMUP_TIMEOUT_SECONDS=45.
+Environment=YMICP_QUERY_HARD_TIMEOUT_SECONDS=43
+Environment=YMICP_WARMUP_HARD_TIMEOUT_SECONDS=40
 # EnvironmentFile is read after Environment=, so site overrides win.
 EnvironmentFile=-/etc/default/ymicp
 

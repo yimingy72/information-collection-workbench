@@ -20,9 +20,9 @@ PROXY_CONTROL_TOKEN = os.getenv("ICP_PROXY_CONTROL_TOKEN", "asset-workbench-loca
 SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 # Bound the adapter too: a backend timeout must not leave a 90s handshake
 # holding the old entry lease while its company moves to a healthy route.
-_PAGE_TIMEOUT = max(1, float(os.getenv("ICP_PAGE_TIMEOUT_SECONDS", "30")) - 2)
-QUERY_HARD_TIMEOUT_SECONDS = min(_PAGE_TIMEOUT, float(os.getenv("YMICP_QUERY_HARD_TIMEOUT_SECONDS", "28")))
-WARMUP_HARD_TIMEOUT_SECONDS = min(_PAGE_TIMEOUT, float(os.getenv("YMICP_WARMUP_HARD_TIMEOUT_SECONDS", "28")))
+_PAGE_TIMEOUT = max(1, float(os.getenv("ICP_PAGE_TIMEOUT_SECONDS", "45")) - 2)
+QUERY_HARD_TIMEOUT_SECONDS = min(_PAGE_TIMEOUT, float(os.getenv("YMICP_QUERY_HARD_TIMEOUT_SECONDS", "43")))
+WARMUP_HARD_TIMEOUT_SECONDS = min(_PAGE_TIMEOUT, float(os.getenv("YMICP_WARMUP_HARD_TIMEOUT_SECONDS", "40")))
 _INFLIGHT_QUERIES: dict[tuple[str, str, str, str, int], asyncio.Task] = {}
 _INFLIGHT_LOCK = asyncio.Lock()
 _INFLIGHT_WARMUPS: dict[tuple[str, str], asyncio.Task] = {}
@@ -111,6 +111,7 @@ async def warmup_proxy(request):
                 "message": str(exc),
                 "retry_after": exc.delay,
                 "upstream_rate_limited": exc.upstream,
+                "rate_limit_origin": "upstream_429" if exc.upstream else "local_shared_cooldown",
             }
         except IcpProxyCooling as exc:
             return {
@@ -202,8 +203,13 @@ async def geturl(request):
             try:
                 result = await execute_with_budget(request, proxy, session_key, operation)
             except IcpSharedRateLimited as exc:
-                return {"code": 429, "message": str(exc), "retry_after": exc.delay,
-                        "upstream_rate_limited": exc.upstream}
+                return {
+                    "code": 429,
+                    "message": str(exc),
+                    "retry_after": exc.delay,
+                    "upstream_rate_limited": exc.upstream,
+                    "rate_limit_origin": "upstream_429" if exc.upstream else "local_shared_cooldown",
+                }
             except IcpProxyCooling as exc:
                 return {"code": 503, "proxy_cooling": True, "retry_after": exc.delay, "message": str(exc)}
             except Exception:

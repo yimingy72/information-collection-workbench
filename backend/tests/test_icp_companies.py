@@ -325,14 +325,14 @@ async def test_cache_replay_and_forced_retry_keep_failure_ttl_and_duplicate_sema
     names = ['有备案', '无备案', '失败'] * 4
     first = await run(repo)
     assert await miit.collect_icp(repo, first, names)
-    assert calls == {'有备案': 1, '无备案': 1, '失败': 3}
+    assert calls == {'有备案': 1, '无备案': 1, '失败': 5}
     cache_before = await repo.pool.fetch('SELECT * FROM icp_company_cache ORDER BY company_name')
     assert {row['company_name'] for row in cache_before} == {'有备案', '无备案'}
     assert {row['company_name']: (row['expires_at']-row['checked_at']).total_seconds()
             for row in cache_before} == {'有备案': 86400, '无备案': 21600}
     second = await run(repo)
     assert await miit.collect_icp(repo, second, names)
-    assert calls == {'有备案': 1, '无备案': 1, '失败': 6}
+    assert calls == {'有备案': 1, '无备案': 1, '失败': 10}
     assert await repo.pool.fetch('SELECT * FROM icp_company_cache ORDER BY company_name') == cache_before
     await repo.finish(second, 'partial')
     # Default retry selects zero + failed, keeps found results, and must ignore fresh caches.
@@ -340,12 +340,12 @@ async def test_cache_replay_and_forced_retry_keep_failure_ttl_and_duplicate_sema
     selected = (await repo.get_run(child))['icp_retry_names']
     assert set(selected) == {'无备案', '失败'}
     assert await miit.collect_icp(repo, child, selected, force_live=True)
-    assert calls == {'有备案': 1, '无备案': 2, '失败': 9}
+    assert calls == {'有备案': 1, '无备案': 2, '失败': 15}
     for run_id in (first, second, child):
         states = {row['company_name']: row for row in await repo.pool.fetch(
             'SELECT * FROM icp_company_queries WHERE run_id=$1', run_id)}
         assert states['失败']['status'] == 'incomplete' and states['失败']['reported_total'] is None
-        assert states['失败']['attempts'] == states['失败']['page_requests'] == 3
+        assert states['失败']['attempts'] == states['失败']['page_requests'] == 5
         assert states['无备案']['status'] == 'complete' and states['无备案']['reported_total'] == 0
         assert states['无备案']['from_cache'] == (run_id == second)
     assert not await repo.pool.fetchval("SELECT count(*) FROM icp_company_cache WHERE company_name='失败'")

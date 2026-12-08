@@ -178,8 +178,8 @@ YMICP 侧（`/etc/default/ymicp`，改完 `systemctl restart ymicp`）：
 | --- | --- | --- |
 | `DATABASE_URL` | 本机 workbench | 共享预算数据库；必须与 API / worker 一致 |
 | `ICP_PROXY_CONTROL_TOKEN` | 本机示例值 | 内部令牌；必须与 API / worker 一致 |
-| `YMICP_QUERY_HARD_TIMEOUT_SECONDS` | 28 | 单页请求硬超时；被后端 `ICP_PAGE_TIMEOUT_SECONDS`（默认 30）减 2 秒钳制 |
-| `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 28 | `/internal/warmup` 硬超时；应不高于后端预热超时 |
+| `YMICP_QUERY_HARD_TIMEOUT_SECONDS` | 43 | 单页请求硬超时；被后端 `ICP_PAGE_TIMEOUT_SECONDS`（默认 45）减 2 秒钳制 |
+| `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 40 | `/internal/warmup` 硬超时；应不高于后端预热超时 |
 | `config.yml` `system.detail_concurrency` | 5 | 上游 APP / 小程序详情并发，最大 20；`/query/web` 单页不用它 |
 | `config.yml` `system.port` | 16181 | 监听端口；改后同步 API / worker 的 `MIIT_API_URL` |
 | `ymicp_icp_budget.py` asyncpg pool | min 1 / max 10 | 每 YMICP 进程的数据库连接池，当前硬编码 |
@@ -206,10 +206,12 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `ICP_LANE_COLD_RATIO_LOW` | 0.10（0.01～0.5） | 可避免 TTL 过期比例低于该值、且队列入排队 > 当前车道、最近没有空闲车道时扩张车道（×1.25，不超过上限）。两个阈值必须 `LOW < HIGH`，否则只会单边调整 |
 | `ICP_LANE_ADJUST_INTERVAL_SECONDS` | 30（5～300） | 两次车道调整的最小间隔，防止抖动；未发生实际调整不会重置该计时 |
 | `ICP_LANE_WINDOW` | 50（10～500） | 统计可避免 TTL 过期比例的滑动窗口页数；窗口未填满时不调整（避免少数冷启动就把池子压到 1 条） |
-| `ICP_WARMUP_CONCURRENCY` | 4（1～32） | 并行预热的出口数；每条车道热完就立刻开始查询，其余入口后台继续 |
-| `ICP_WARMUP_TIMEOUT_SECONDS` | 30（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
+| `ICP_WARMUP_CONCURRENCY` | 8（1～32） | 并行预热的出口数；每条车道在预热回调或完成后才激活，避免与 `/query/web` 竞争同一页租约 |
+| `ICP_WARMUP_TIMEOUT_SECONDS` | 45（5～300） | 单次预热的截止时间；超时或失败也会激活该车道，查询继续 |
 | `ICP_PROBE_CONCURRENCY` | **20**（1～64） | 车道分配前存活探测的并发数，与预热预算完全分开。每个出口仍只探一次，失败仍按健康状态机降级。73 个出口：原 4 并发实测约 100 秒，20 并发预期约 20 秒探完，首条 ICP 查询不再被探测阻塞 |
-| `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭。两轮后仍失败才计入 partial |
+| `ICP_COMPANY_RETRY_ROUNDS` | 1 | 主队列结束后是否开启自适应尾部收敛（0 关闭，>=1 开启直到尾部清空或触及熔断上限） |
+| `ICP_CONVERGENCE_MAX_ROUNDS` / `ICP_CONVERGENCE_ZERO_PROGRESS_ROUNDS` / `ICP_CONVERGENCE_MAX_SECONDS` | 15 / 3 / 1800 | 自适应尾部收敛的最大轮次、连续零进展熔断轮数、总墙钟熔断秒数 |
+| `ICP_ROUTE_WAIT_TIMEOUT_SECONDS` | 120（5～600） | `route_wait` 等待健康可用路由的独立超时，不计入单企业 80 秒活跃查询预算 |
 | `WORKER_CONCURRENCY` | 2 | worker 任务协程数 |
 | `WORKER_SHUTDOWN_TIMEOUT_SECONDS` | 30（1～600） | 收到 SIGTERM / SIGINT 后停止领取新任务，等在途任务结束的上限；超时后取消并释放租约。必须小于 compose 的 `stop_grace_period`（40 秒） |
 | `WORKER_LOOP_MAX_FAILURES` / `WORKER_LOOP_RESTART_SECONDS` | 10 / 2 | 单个后台循环连续异常次数上限 / 重启退避基数（秒）；未到上限时只重启该循环，不退出进程 |
@@ -418,7 +420,7 @@ ICP 按 `proxy:节点UUID` 分别保持 5 页 / 8 秒、完成后至少 0.4 秒�
 
 即使把 `ICP_PROXY_CONCURRENCY_PER_NODE` 调到 2，后端调度器的 `used`、`cooldown_until`、`health` 仍按出口 URL 去重，PostgreSQL 也按同一出口 5 页 / 8 秒放行。该行为由 `backend/tests/test_icp_proxy_throttle.py::test_two_lanes_per_egress_share_one_burst_window`（同一出口第 6 页必须等到第 1 页后 8 秒）和 `test_lane_expansion_does_not_multiply_egress_budgets`（预算数组只按出口数展开）锁定。
 
-预热是流水线：`_warmup_ready_proxies` 每热完一条车道就调用 `activate_lane`，查询 worker 立即领取；全部预热结束（含失败）后还会统一激活一次，不会因为某个入口预热异常把企业队列卡死。回归测试见 `test_miit.py::test_queries_start_before_every_proxy_finishes_warmup` 与 `test_warmup_activates_lane_when_upstream_fails`。失败主体补查由 `ICP_COMPANY_RETRY_ROUNDS` 控制，测试见 `test_second_round_recovers_a_failed_company` / `test_second_round_exhaustion_marks_the_final_failure`。
+预热是流水线：`_warmup_ready_proxies` 完成预热或触发 `on_lane_ready` 后激活对应车道并唤醒等待工作协程，查询不再在预热完成前竞争同一出口的共享租约；未完成预热前其它入口可继续服务，全部预热结束（含失败）后也会安全激活。失败主体不再固定两轮放弃，而由自适应尾部收敛循环持续收缩直至全部成功或触发零进展 / 最大轮次 / 最大时长 / 全池真实 429 隔离 / 取消熔断；回归测试见 `backend/tests/test_icp_convergence.py` 与 `test_miit.py::test_second_round_exhaustion_marks_the_final_failure`。
 
 主体终态与计数：`pending`（排队 / 查询中）、`complete`（有记录）、`zero`（明确 total=0）、`failed`（incomplete，附原因）、`unknown`（旧任务未核验）。`GET /api/v1/collection-runs/{id}/icp-companies` 的 `counts` 返回 `pending_state_count` / `complete_state_count` / `zero_state_count` / `failed_state_count` / `unknown_state_count`，五者之和等于 `all_count`；`icp_company_states(run_id)` 提供同样的只读汇总。补查成功会覆盖旧的 failed 状态，不留旧原因。
 
@@ -669,7 +671,8 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 
 统一实测时保留 worker 与 YMICP 的逐条结构化日志及时间戳，不只保留汇总计数：
 
-- `icp_phase`：`run_id`、`company`（主体阶段）、`phase`、`started_at`（Unix 秒）、`elapsed_seconds`（单调时钟）、`outcome`（正常返回或异常类）。阶段包括 input_wait、register、cache_restore、lane_wait、route_wait、adapter_request、persist_complete、company_attempt、cooldown_wait、retry_backoff。company_attempt 包含子阶段，不能相加；其 ok 仅表示正常返回，业务结果仍以主体终态为准。
+- `icp_phase`：`run_id`、`company`（主体阶段）、`phase`、`started_at`（Unix 秒）、`elapsed_seconds`（单调时钟）、`outcome`（正常返回或异常类）、`error_origin`（按错误来源区分 `upstream_429`、`local_shared_cooldown`、`entry_cooling`、`route_wait_timeout`、`active_budget_timeout`、`waf_blocked`、`proxy_error`、`page_timeout`、`page_error`）。阶段包括 input_wait、register、cache_restore、slot_wait、lane_wait、route_wait、adapter_request、persist_complete、company_attempt、cooldown_wait、retry_backoff。`route_wait`、`cooldown_wait`、`slot_wait` 不计入单企业 80 秒活跃预算。company_attempt 包含子阶段，不能相加；其 ok 仅表示正常返回，业务结果仍以主体终态为准。
+- `icp_convergence_summary`：自适应尾部收敛总轮次 `convergence_rounds`、连续零进展计数 `zero_progress_streak`、熔断原因 `breaker_reason`、已完成数与失败数。
 - `icp_input_batch`：批量输入数、命中数、实时数、现有 pending、force_live。`input_wait` 表示消费者等待输入，只有同期无积压/在途时才支持上游饥饿判断，且不包含上游入队前的计算时间。
 - `icp_queue_take`：主体每次入队到取出秒数、队列大小、是否第二轮。重入队会重置计时，等待车道和冷却另记；首轮/二轮重试边界结合既有 `icp_company_retry_round` 日志。
 - `adapter_request` 包含本地 HTTP、适配器预算等待、认证与业务请求，记录失败和取消，路由仅记录本轮索引/代数。YMICP `icp_budget_timing` 进一步区分调用 limiter 后到 operation 入口的 budget_wait_seconds，以及 operation_and_release_seconds（配置复核、认证、业务、本地处理、释放）。operation_entered=false 表示预算期间已失败/取消；初次配置查验在此计时外。

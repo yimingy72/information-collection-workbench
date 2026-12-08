@@ -525,7 +525,7 @@ class beian:
             raise
         except Exception as e:
             logger.warning(f"get_token Faile : {e}")
-            return False, str(e), ""
+            return False, str(e) or type(e).__name__, ""
 
     async def get_cookie(self, proxy=""):
         async with await self.get_session(proxy) as session:
@@ -650,19 +650,22 @@ class beian:
 
             async def request_check_image(active_session):
                 async with active_session.post(self.getCheckImage, data=data, headers=base_header, proxy=proxy if proxy else None) as req:
-                    return await req.json()
+                    return await req.text()
 
             try:
                 if session is not None:
-                    res = await request_check_image(session)
+                    res_text = await request_check_image(session)
                 else:
                     async with self.get_session(proxy) as owned_session:
-                        res = await request_check_image(owned_session)
+                        res_text = await request_check_image(owned_session)
+                if "当前访问疑似黑客攻击" in res_text:
+                    return False, "当前访问已被创宇盾拦截", '', '', ''
+                res = ujson.loads(res_text)
             except IcpSharedRateLimited:
                 raise
             except Exception as e:
                 logger.info(f"请求验证码时失败：{e}")
-                return False, f"请求验证码时失败：{e}", '', '', ''
+                return False, f"请求验证码时失败：{e or type(e).__name__}", '', '', ''
 
             p_uuid = res["params"]["uuid"]
             big_image = res["params"]["bigImage"]
@@ -690,6 +693,8 @@ class beian:
                 async with self.get_session(proxy) as owned_session:
                     res = await request_check(owned_session)
 
+            if "当前访问疑似黑客攻击" in res:
+                return False, "当前访问已被创宇盾拦截", '', '', ''
             data = ujson.loads(res)
             logger.info(f"checkImage 响应：code={data.get('code')}, msg={data.get('msg')}, success={data.get('success')}")
             if not data.get("success", False):
@@ -719,7 +724,7 @@ class beian:
             raise
         except Exception as e:
             logger.info(f"验证码处理失败：{e}")
-            return False, str(e), '', '', ''
+            return False, str(e) or type(e).__name__, '', '', ''
 
     async def getAppAndMiniDetail(self, dataId, serviceType, p_uuid, token, sign, base_header, proxy=""):
         """优化的详情获取，移除会话复用"""
