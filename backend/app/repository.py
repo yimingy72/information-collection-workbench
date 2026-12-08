@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 from uuid import UUID, uuid5, NAMESPACE_URL
@@ -2195,14 +2195,38 @@ class Repository(ScanTelemetryRepository):
             "UPDATE proxy_pool_nodes SET probe_lease_until=now()+interval '120 seconds' WHERE probe_token=$1", token)
 
     async def finish_proxy_source(self, source_id: str, run_id: UUID, token: UUID, *,
-                                  stats: dict, cache: dict, error: str = "", retry_seconds: int = 0) -> None:
+                                  stats: dict, cache: dict, error: str = "", retry_seconds: int = 0,
+                                  next_due_seconds: int | None = None) -> None:
         await self.pool.execute(
             """UPDATE proxy_sources SET last_run_at=now(),last_run_id=$2,
-                     next_due_at=now()+GREATEST(refresh_seconds,$7)*interval '1 second',
+                     next_due_at=now()+COALESCE($8::int,GREATEST(refresh_seconds,$7))*interval '1 second',
                      last_error=$4,stats=$5::jsonb,http_cache=http_cache || $6::jsonb
                WHERE id=$1 AND running_run_id=$2 AND EXISTS
                  (SELECT 1 FROM proxy_source_runs WHERE id=$2 AND worker_token=$3 AND lease_until>now())""",
-            source_id, run_id, token, error, json.dumps(stats), json.dumps(cache), retry_seconds)
+            source_id, run_id, token, error, json.dumps(stats), json.dumps(cache), retry_seconds,
+            next_due_seconds)
+
+    async def defer_proxy_source(self, source_id: str, run_id: UUID, token: UUID, *,
+                                 next_due_at: datetime, retry_seconds: int,
+                                 error: str = "") -> None:
+        """Advance a cooling source without pretending it produced a new run.
+
+        The original ``last_run_at`` is deliberately preserved: the minimum
+        gap is measured from the last real attempt. Only the statically stored
+        retry countdown and the next allowed time are advanced, so a stale
+        ``retry_seconds`` cannot pin the source forever.
+        """
+        await self.pool.execute(
+            """UPDATE proxy_sources
+                  SET next_due_at=$4,
+                      last_error=$5,
+                      stats=jsonb_set(jsonb_set(COALESCE(stats,'{}'::jsonb),
+                                                '{retry_seconds}', to_jsonb($6::int), true),
+                                      '{retry_at}', to_jsonb($7::text), true)
+                WHERE id=$1 AND running_run_id=$2 AND EXISTS
+                  (SELECT 1 FROM proxy_source_runs WHERE id=$2 AND worker_token=$3 AND lease_until>now())""",
+            source_id, run_id, token, next_due_at, error[:1000],
+            max(0, int(retry_seconds)), next_due_at.isoformat())
 
     async def release_proxy_source_run(self, run_id: UUID, token: UUID) -> None:
         await self.pool.execute(

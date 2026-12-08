@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import statistics
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -14,6 +14,31 @@ from app.proxy_pool import ICP_PROBE_URL, ProxyPoolTransport, parse_proxy_url, p
 from app.proxy_sources.base import Candidate, SourceHttpError, parse_candidate
 from app.proxy_sources.catalog import ProxySourceRegistry, default_registry
 from app.proxy_sources.prober import ProbeResult, TianyanchaCapabilityError, probe_candidates, tianyancha_retry_after, verify_tianyancha
+
+BLOCKED_RETRY_BASE_SECONDS = 300
+BLOCKED_RETRY_MAX_SECONDS = 3600
+MIN_SOURCE_GAP_SECONDS = 300
+
+
+def _source_retry_at(stats: dict, last_run_at: datetime | None) -> datetime | None:
+    """Return the absolute end of a source cooldown.
+
+    New rows persist ``retry_at`` so a countdown can be advanced without
+    moving the original attempt time. Rows written before that field existed
+    fall back to the historical ``last_run_at + retry_seconds`` calculation.
+    """
+    raw = stats.get("retry_at")
+    if isinstance(raw, str) and raw:
+        try:
+            value = datetime.fromisoformat(raw)
+        except ValueError:
+            value = None
+        if value is not None:
+            return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if last_run_at is None:
+        return None
+    retry_seconds = max(0, int(stats.get("retry_seconds") or 0))
+    return last_run_at + timedelta(seconds=max(MIN_SOURCE_GAP_SECONDS, retry_seconds))
 
 
 def counters() -> dict[str, Any]:
@@ -177,6 +202,9 @@ class ProxySourceService:
                 latencies = []
                 error = ""
                 retry = 0
+                retry_reason = ""
+                retry_after = 0.0
+                next_due_seconds = None
                 values = []
                 union_counts = {}
                 try:
@@ -185,16 +213,44 @@ class ProxySourceService:
                         local.update(status="blocked", skipped_reasons=["source_disabled"])
                         continue
                     state = states[source_id]
-                    # Explicit refresh may run before the normal schedule, but
-                    # cannot turn retries/429 into a client-driven hot loop.
-                    minimum_gap = max(300, (state.get("stats") or {}).get("retry_seconds", 0))
-                    if state.get("last_run_at") and (datetime.now(timezone.utc)-state["last_run_at"]).total_seconds() < minimum_gap:
-                        local.update(status="blocked", skipped_reasons=["source_cooldown"])
+                    stats = state.get("stats") or {}
+                    last_run_at = state.get("last_run_at")
+                    now = datetime.now(timezone.utc)
+                    retry_until = _source_retry_at(stats, last_run_at)
+                    if retry_until is not None and now < retry_until:
+                        # Advance the countdown and the next allowed time before
+                        # skipping. Leaving the old retry_seconds untouched is
+                        # what let a fixed source stay pinned for a whole day.
+                        remaining = max(1, int((retry_until-now).total_seconds() + .999))
+                        cooldown_reason = str(stats.get("retry_reason") or "cooldown")
+                        explicit_retry = bool(stats.get("retry_at")) or int(stats.get("retry_seconds") or 0) > 0
+                        local.update(status="blocked", skipped_reasons=["source_cooldown"],
+                                     retry_seconds=remaining, retry_at=retry_until.isoformat(),
+                                     retry_reason=cooldown_reason)
+                        if explicit_retry:
+                            recent_error = str(state.get("last_error") or "").strip()
+                            await self.repo.defer_proxy_source(
+                                source_id, run_id, token, next_due_at=retry_until,
+                                retry_seconds=remaining,
+                                error=recent_error or f"代理源冷却中，下次允许 {retry_until.isoformat()}",
+                            )
                         continue
                     if source.kind == "hunter":
-                        from app.hunter_proxy_pool import HunterProxyPoolService
-                        fetched = await HunterProxyPoolService(self.repo).fetch_enabled_queries(
-                            probe_inline=False, source_refresh=True, run_id=run_id, token=token)
+                        from app.hunter_proxy_pool import (
+                            HunterProxyPoolBlocked, HunterProxyPoolRateLimited, HunterProxyPoolService)
+                        try:
+                            fetched = await HunterProxyPoolService(self.repo).fetch_enabled_queries(
+                                probe_inline=False, source_refresh=True, run_id=run_id, token=token)
+                        except HunterProxyPoolBlocked as exc:
+                            fetched = {"queries": 0, "records": 0, "nodes": 0, "errors": [str(exc)],
+                                       "skipped_reasons": ["blocked_or_rate_limited"],
+                                       "retry_reason": "blocked", "retry_after": 0}
+                        except HunterProxyPoolRateLimited as exc:
+                            fetched = {"queries": 0, "records": 0, "nodes": 0, "errors": [str(exc)],
+                                       "skipped_reasons": ["blocked_or_rate_limited"],
+                                       "retry_reason": "rate_limited", "retry_after": exc.retry_after}
+                        retry_reason = str(fetched.get("retry_reason") or "")
+                        retry_after = float(fetched.get("retry_after") or 0)
                         for key in ("reserved_points", "confirmed_points", "unknown_charge_requests", "skipped_reasons", "protocols", "failure_reasons"):
                             local[key] = fetched.get(key, [] if key == "skipped_reasons" else {} if key in {"protocols", "failure_reasons"} else 0)
                         local.update({k: fetched.get(k, 0) for k in counters() if k != "errors"})
@@ -211,7 +267,8 @@ class ProxySourceService:
                                                     "cooldown_skipped": bool(node.get("cooldown_skipped"))}
                         if fetched.get("errors"):
                             local["errors"] += len(fetched["errors"])
-                            error = "Hunter 部分语法采集失败"
+                            error = "；".join(str(item) for item in fetched["errors"])[:1000]
+                            local["error"] = error
                         await self.repo.mark_proxy_pool_fetch(error)
                     else:
                         config = await self.repo.get_runtime_config()
@@ -292,7 +349,9 @@ class ProxySourceService:
                     stats.update(union_counts)
                     if unique_nodes:
                         await self.probe_nodes(unique_nodes, token=token, on_result=observed)
-                    local["status"] = "partial" if error else "succeeded"
+                    local["status"] = (("blocked" if retry_reason in {"blocked", "rate_limited"}
+                                        and not local.get("fetched") else "partial")
+                                       if error else "succeeded")
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -304,18 +363,44 @@ class ProxySourceService:
                     local["error"] = error
                 local["p50_ms"] = int(statistics.median(latencies)) if latencies else None
                 local["survival_rate"] = local["global_ok"] / local["stage1_done"] if local["stage1_done"] else 0
-                # Bound failures by the configured interval and at most one day;
-                # Retry-After may deliberately impose a longer upstream cooldown.
+                # Bound generic failures by the configured interval and at most
+                # one day. A missing key/proxy block is an environment issue, so
+                # it retries on a short exponential window instead of a full
+                # refresh interval; a real 429 keeps its upstream Retry-After.
                 previous = states[source_id].get("stats") or {}
-                local["failure_streak"] = min(8, previous.get("failure_streak", 0) + 1) if error else 0
+                prior_failure_streak = int(previous.get("failure_streak") or 0)
+                prior_blocked_streak = int(previous.get("blocked_streak") or 0)
                 if error:
-                    retry = max(retry, min(86400, states[source_id]["refresh_seconds"] * 2 ** local["failure_streak"]))
-                local["retry_seconds"] = retry
+                    local["failure_streak"] = min(8, prior_failure_streak + 1)
+                    if retry_reason == "blocked":
+                        blocked_streak = min(8, prior_blocked_streak + 1)
+                        local["blocked_streak"] = blocked_streak
+                        retry = min(BLOCKED_RETRY_MAX_SECONDS,
+                                    BLOCKED_RETRY_BASE_SECONDS * 2 ** (blocked_streak - 1))
+                        next_due_seconds = retry
+                        local["retry_reason"] = "blocked"
+                    elif retry_reason == "rate_limited":
+                        retry = max(60, int(retry_after or 0))
+                        next_due_seconds = retry
+                        local["blocked_streak"] = 0
+                        local["retry_reason"] = "rate_limited"
+                    else:
+                        retry = max(retry, min(86400, states[source_id]["refresh_seconds"] * 2 ** local["failure_streak"]))
+                        local["blocked_streak"] = 0
+                        local["retry_reason"] = "failure"
+                else:
+                    local["failure_streak"] = 0
+                    local["blocked_streak"] = 0
+                    local["retry_reason"] = ""
+                    retry = 0
+                local["retry_seconds"] = int(retry)
+                local["retry_at"] = (datetime.now(timezone.utc) + timedelta(seconds=int(retry))).isoformat() if retry else ""
                 for key in counters():
                     if key not in {"unique", "added", "duplicate", "cooldown_skipped", "rejected"}:
                         stats[key] = sum(v.get(key, 0) for v in per_source.values())
                 await self.repo.finish_proxy_source(source_id, run_id, token, stats=local, cache=cache,
-                                                     error=error, retry_seconds=retry)
+                                                     error=error, retry_seconds=int(retry),
+                                                     next_due_seconds=next_due_seconds)
                 await snapshot("source_done")
             statuses = {v["status"] for v in per_source.values()}
             stats["retired"] = await self.repo.delete_dead_proxy_pool_nodes(0)

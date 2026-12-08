@@ -4,6 +4,7 @@ import re
 import ssl
 import subprocess
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -12,7 +13,8 @@ import pytest
 
 from app import main, routes_proxy_sources
 from app.hunter import encode_hunter_query, hunter_key_scope
-from app.hunter_proxy_pool import HunterProxyPoolService
+from app.hunter_proxy_pool import (
+    HunterProxyPoolBlocked, HunterProxyPoolRateLimited, HunterProxyPoolService)
 from app.proxy_sources import prober, service
 from app.proxy_sources.base import Candidate, ListSource
 from app.proxy_sources.catalog import ProxySourceRegistry
@@ -201,13 +203,180 @@ async def test_hunter_source_shared_pipeline_budget_invalid_syntax_and_no_repeat
     assert saved["stats"]["added"] == 1 and saved["stats"]["unknown_charge_requests"] == 0
     assert len(searches) == 2 and len(probes) == 1
     assert saved["per_source"]["hunter"]["protocols"]["http"]["verified"] == 1
+    before = next(dict(row) for row in await repo.list_proxy_sources()
+                  if row["id"] == "hunter")["next_due_at"]
     run = await svc.enqueue(["hunter"])
     await svc.execute_one()
     saved = await repo.get_proxy_source_run(run["run_id"])
     assert len(searches) == 2 and saved["stats"]["reserved_points"] == 0
     assert "source_cooldown" in saved["per_source"]["hunter"]["skipped_reasons"]
+    after = next(dict(row) for row in await repo.list_proxy_sources()
+                 if row["id"] == "hunter")["next_due_at"]
+    # The 300 s anti-hot-loop guard must not pull a successful daily schedule forward.
+    assert abs((after-before).total_seconds()) < 1
     due = await hpp.HunterProxyPoolService(repo).fetch_enabled_queries(source_refresh=True)
     assert due["skipped_reasons"] == ["query_not_due"] * 4 and len(searches) == 2
+
+
+async def _hunter_retry_fixture(repo, monkeypatch):
+    await repo.pool.execute("DELETE FROM hunter_proxy_queries")
+    await repo.pool.execute("UPDATE proxy_sources SET enabled=(id='hunter')")
+    await repo.pool.execute(
+        """INSERT INTO hunter_proxy_queries(syntax,label,page_size,pages,enabled)
+           VALUES('domain=\"retry.fixture.test\"','retry fixture',10,1,true)""")
+    monkeypatch.setattr(settings, "hunter_source_daily_max_points", 500)
+    async def configured():
+        return {"hunter_key": "fixture-key"}
+    monkeypatch.setattr(repo, "get_proxy_pool_settings", configured)
+
+
+async def _hunter_source(repo):
+    return next(dict(row) for row in await repo.list_proxy_sources() if row["id"] == "hunter")
+
+
+async def _ok_fetch(self, query, **kwargs):
+    return {"records": 0, "nodes": 0, "pending_nodes": [], "all_nodes": [],
+            "candidates": [], "added": 0, "duplicate": 0, "cooldown_skipped": 0,
+            "probe_stats": {}, "protocols": {}, "failure_reasons": {},
+            "rejected_endpoints": [], "limited": False, "error": ""}
+
+
+@pytest.mark.asyncio
+async def test_hunter_blocked_uses_short_backoff_and_cooldown_advances(pg_repo, monkeypatch):
+    repo = pg_repo
+    await _hunter_retry_fixture(repo, monkeypatch)
+    calls = []
+    async def blocked(self, query, **kwargs):
+        calls.append("blocked")
+        raise HunterProxyPoolBlocked(
+            "Hunter 请求需要走国内出口代理：没有检测成功且标注 cn 的国内代理")
+    monkeypatch.setattr(HunterProxyPoolService, "fetch_query", blocked)
+    svc = service.ProxySourceService(repo)
+
+    first = await svc.enqueue(["hunter"])
+    await svc.execute_one()
+    source = await _hunter_source(repo)
+    saved = await repo.get_proxy_source_run(first["run_id"])
+    assert calls == ["blocked"]
+    assert source["stats"]["retry_reason"] == "blocked"
+    assert source["stats"]["retry_seconds"] == 300
+    assert source["stats"]["blocked_streak"] == 1
+    assert "国内出口代理" in source["last_error"]
+    now = datetime.now(timezone.utc)
+    assert 290 <= (source["next_due_at"]-now).total_seconds() <= 310
+    assert saved["per_source"]["hunter"]["status"] == "blocked"
+
+    # A refresh inside the window must not call fetch; it advances the stored
+    # countdown and keeps the specific error visible at source level.
+    second = await svc.enqueue(["hunter"])
+    await svc.execute_one()
+    source = await _hunter_source(repo)
+    saved = await repo.get_proxy_source_run(second["run_id"])
+    assert calls == ["blocked"]
+    assert saved["per_source"]["hunter"]["skipped_reasons"] == ["source_cooldown"]
+    assert 0 < source["stats"]["retry_seconds"] <= 300
+    assert "国内出口代理" in source["last_error"]
+    assert source["next_due_at"] <= now + timedelta(seconds=300)
+
+    # After the short window, the next scheduler tick must fetch again rather
+    # than inherit a day-long retry from the original block. A second block
+    # doubles the short window (300 -> 600) without touching the daily refresh.
+    await repo.pool.execute(
+        "UPDATE proxy_sources SET last_run_at=now()-interval '301 seconds', "
+        "next_due_at=now()-interval '1 second', "
+        "stats=jsonb_set(stats, '{retry_at}', to_jsonb((now()-interval '1 second')::text), true) "
+        "WHERE id='hunter'")
+    await svc.tick()
+    source = await _hunter_source(repo)
+    assert calls == ["blocked", "blocked"]
+    assert source["stats"]["retry_seconds"] == 600
+    assert source["stats"]["blocked_streak"] == 2
+    assert 590 <= (source["next_due_at"]-datetime.now(timezone.utc)).total_seconds() <= 610
+
+    await repo.pool.execute(
+        "UPDATE proxy_sources SET last_run_at=now()-interval '601 seconds', "
+        "next_due_at=now()-interval '1 second', "
+        "stats=jsonb_set(stats, '{retry_at}', to_jsonb((now()-interval '1 second')::text), true) "
+        "WHERE id='hunter'")
+    async def ok(self, query, **kwargs):
+        calls.append("ok")
+        return await _ok_fetch(self, query, **kwargs)
+    monkeypatch.setattr(HunterProxyPoolService, "fetch_query", ok)
+    await svc.tick()
+    source = await _hunter_source(repo)
+    assert calls == ["blocked", "blocked", "ok"]
+    assert source["stats"]["retry_seconds"] == 0
+    assert source["stats"]["retry_reason"] == ""
+    assert source["stats"]["blocked_streak"] == 0
+    assert source["last_error"] == ""
+    assert (source["next_due_at"]-datetime.now(timezone.utc)).total_seconds() >= 86000
+
+
+@pytest.mark.asyncio
+async def test_hunter_429_keeps_retry_after_not_short_backoff(pg_repo, monkeypatch):
+    repo = pg_repo
+    await _hunter_retry_fixture(repo, monkeypatch)
+    calls = []
+    async def limited(self, query, **kwargs):
+        calls.append("rate")
+        raise HunterProxyPoolRateLimited(
+            "Hunter 接口限流（429）；请保持 8 秒以上请求间隔", retry_after=1200)
+    monkeypatch.setattr(HunterProxyPoolService, "fetch_query", limited)
+    svc = service.ProxySourceService(repo)
+
+    first = await svc.enqueue(["hunter"])
+    await svc.execute_one()
+    source = await _hunter_source(repo)
+    saved = await repo.get_proxy_source_run(first["run_id"])
+    assert calls == ["rate"]
+    assert source["stats"]["retry_reason"] == "rate_limited"
+    assert source["stats"]["retry_seconds"] == 1200
+    assert "429" in source["last_error"]
+    now = datetime.now(timezone.utc)
+    assert 1190 <= (source["next_due_at"]-now).total_seconds() <= 1210
+    assert saved["per_source"]["hunter"]["status"] == "blocked"
+
+    # Even after the generic 300 s guard, a 1200 s Retry-After still blocks.
+    await repo.pool.execute(
+        "UPDATE proxy_sources SET last_run_at=now()-interval '301 seconds', "
+        "next_due_at=now()-interval '1 second' WHERE id='hunter'")
+    second = await svc.enqueue(["hunter"])
+    await svc.execute_one()
+    source = await _hunter_source(repo)
+    saved = await repo.get_proxy_source_run(second["run_id"])
+    assert calls == ["rate"]
+    assert saved["per_source"]["hunter"]["skipped_reasons"] == ["source_cooldown"]
+    assert 800 < source["stats"]["retry_seconds"] <= 1200
+
+    # A second skip must keep the absolute retry_at. Recomputing the gap from
+    # the already-decremented countdown would silently shorten Retry-After.
+    await repo.pool.execute(
+        "UPDATE proxy_sources SET last_run_at=now()-interval '600 seconds' WHERE id='hunter'")
+    third = await svc.enqueue(["hunter"])
+    await svc.execute_one()
+    source = await _hunter_source(repo)
+    saved = await repo.get_proxy_source_run(third["run_id"])
+    assert calls == ["rate"]
+    assert saved["per_source"]["hunter"]["skipped_reasons"] == ["source_cooldown"]
+    assert (source["next_due_at"]-datetime.now(timezone.utc)).total_seconds() >= 500
+    assert 500 < source["stats"]["retry_seconds"] <= 1200
+
+    await repo.pool.execute(
+        "UPDATE proxy_sources SET last_run_at=now()-interval '1201 seconds', "
+        "next_due_at=now()-interval '1 second', "
+        "stats=jsonb_set(stats, '{retry_at}', to_jsonb((now()-interval '1 second')::text), true) "
+        "WHERE id='hunter'")
+    async def ok(self, query, **kwargs):
+        calls.append("ok")
+        return await _ok_fetch(self, query, **kwargs)
+    monkeypatch.setattr(HunterProxyPoolService, "fetch_query", ok)
+    await svc.tick()
+    source = await _hunter_source(repo)
+    assert calls == ["rate", "ok"]
+    assert source["stats"]["retry_seconds"] == 0
+    assert source["stats"]["retry_reason"] == ""
+    assert source["last_error"] == ""
+    assert (source["next_due_at"]-datetime.now(timezone.utc)).total_seconds() >= 86000
 
 
 @pytest.mark.asyncio
