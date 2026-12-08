@@ -61,9 +61,7 @@ export function OverviewPage({
   return (
     <div className="page overview-page">
       <PageHeading
-        eyebrow="WORKSPACE OVERVIEW"
         title="从线索，到清晰的资产全貌"
-        description="发起情报扫描，跟踪每个阶段，让发现有据可循。"
         actions={
           <Button
             type="text"
@@ -127,9 +125,6 @@ export function OverviewPage({
             开始扫描
           </Button>
         </form>
-        <div className="quick-hint">
-          按 Enter 配置扫描参数 <span>·</span> 仅对已授权目标执行非破坏性查询
-        </div>
       </section>
       <div className="metric-strip">
         <button onClick={() => onNavigate("tasks?status=running")}>
@@ -321,7 +316,7 @@ export function OverviewPage({
             }
           >
             <HealthBar health={data?.proxies} />
-            {notice && (
+            {notice && !ready && (
               <Alert
                 className="health-notice"
                 type="warning"
@@ -339,9 +334,9 @@ export function OverviewPage({
               {data?.proxies.last_probe_at
                 ? `最近探测 ${formatDate(data.proxies.last_probe_at).slice(11, 19)}`
                 : "尚未探测"}
-              <span>业务 HTTP 走代理池 · Hunter 出口按服务端配置</span>
             </div>
           </Panel>
+          {(!ready || !data?.recent_runs.length) && (
           <Panel title="开始你的情报工作流" className="guide-panel">
             <ol className="guide-list">
               <li className={ready ? "guide-complete" : undefined}>
@@ -378,6 +373,7 @@ export function OverviewPage({
               </li>
             </ol>
           </Panel>
+          )}
         </aside>
       </div>
       <div className="data-timestamp">

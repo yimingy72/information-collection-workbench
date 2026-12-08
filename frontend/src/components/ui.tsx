@@ -274,7 +274,7 @@ export function HealthBar({
       </div>
       <div className="health-regions">
         <span>
-          可路由 <b>{number(health.routable)}</b>
+          全池可路由 <b>{number(health.routable)}</b>
         </span>
         <span>
           国内可用 <b>{number(health.cn_ready)}</b>

@@ -55,7 +55,7 @@ const dictionaryLabel: Record<string, string> = {
  */
 export function humanizeTaskNote(value: string) {
   if (value.includes("SUBDOMAIN_CREDENTIALS_KEY"))
-    return "子域名凭据未配置：请联系管理员为 API 与 worker 配置相同的主密钥，然后重新创建送扫任务。";
+    return "子域名凭据未配置：请联系管理员为 API 与 worker 配置相同的主密钥，然后重新创建扫描任务。";
   if (value.includes("HUNTER_EGRESS_MODE"))
     return "Hunter 出口模式与当前部署不一致，请联系管理员检查服务端配置。";
   return value;
@@ -238,11 +238,6 @@ export default function TaskDetailPage({
         {retryOf && <a href={`#tasks/collection/${retryOf}`}>返回原任务 →</a>}
       </div>
       <PageHeading
-        eyebrow={
-          kind === "collection"
-            ? "ENTERPRISE → ICP SCAN"
-            : "SUBDOMAIN INTELLIGENCE SCAN"
-        }
         title={
           run
             ? kind === "collection"

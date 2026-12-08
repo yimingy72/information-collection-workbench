@@ -388,9 +388,7 @@ export default function TasksPage({
   return (
     <div className="page">
       <PageHeading
-        eyebrow="INTELLIGENCE OPERATIONS"
         title="扫描任务"
-        description="每一次扫描，从启动到完整结果，都在这里。"
         actions={
           <Button
             icon={<ReloadOutlined />}
@@ -536,12 +534,6 @@ export default function TasksPage({
             }}
           />
         </TableFrame>
-      </div>
-      <div className="table-bottom-note">
-        <Pill>完整保留历史记录</Pill>
-        <span>
-          导出口径：仅完整成功的任务标记“完整 Excel”；运行中或部分完成的任务会导出快照，文件名带 -partial。
-        </span>
       </div>
     </div>
   );

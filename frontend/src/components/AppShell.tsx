@@ -4,7 +4,6 @@ import {
   ApiOutlined,
   ApartmentOutlined,
   AppstoreOutlined,
-  ArrowUpOutlined,
   DatabaseOutlined,
   MenuFoldOutlined,
   MenuOutlined,
@@ -105,12 +104,7 @@ export function AppShell({
           </div>
           {menu}
           <div className="sidebar-footer">
-            {!collapsed && (
-              <>
-                <Pill tone="success">工作空间已就绪</Pill>
-                <p>业务 HTTP 走代理池（Hunter 出口按服务端配置）</p>
-              </>
-            )}
+            {!collapsed && <Pill tone="success">工作空间已就绪</Pill>}
             <Button
               type="text"
               block
@@ -180,12 +174,6 @@ export function AppShell({
           </div>
         </Layout.Header>
         <Layout.Content className="app-main">{children}</Layout.Content>
-        <footer className="app-footer">
-          <span>情报工作台 · 授权范围内，完整性优先</span>
-          <a href="#overview">
-            <ArrowUpOutlined /> 返回总览
-          </a>
-        </footer>
       </Layout>
       <Drawer
         title="情报工作台"

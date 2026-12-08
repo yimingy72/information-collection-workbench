@@ -264,7 +264,7 @@ export function PipelineMonitor({
         </span>
         {pipeline?.pool && (
           <span>
-            可用代理 <b>{pipeline.pool.healthy}</b> · 工作入口{" "}
+            全池就绪 <b>{pipeline.pool.healthy}</b> · 活跃工作入口{" "}
             <b>{pipeline.pool.active_lanes}</b>
           </span>
         )}

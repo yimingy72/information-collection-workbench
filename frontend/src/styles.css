@@ -272,11 +272,7 @@ p {
   min-width: 0;
 }
 .eyebrow {
-  font-size: 12px;
-  letter-spacing: 1.2px;
-  color: var(--muted);
-  font-weight: 600;
-  margin-bottom: 8px;
+  display: none;
 }
 .page-heading h1 {
   font-size: 24px;
@@ -2652,6 +2648,9 @@ p {
   gap: 12px;
   padding: 14px 20px 0;
   font-size: 12px;
+}
+.subject-toolbar-actions {
+  justify-content: flex-end;
 }
 .reason-tag {
   display: inline-flex;

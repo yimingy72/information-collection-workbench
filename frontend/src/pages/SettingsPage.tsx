@@ -29,16 +29,11 @@ export default function SettingsPage({
   const health = useResource(() => api<{ status: string }>("/api/health"));
   return (
     <div className="page settings-page">
-      <PageHeading
-        eyebrow="WORKSPACE PREFERENCES"
-        title="系统设置"
-        description="让工作台适应你的工作习惯。偏好仅保存在当前浏览器。"
-      />
+      <PageHeading title="系统设置" />
       <Panel title="外观与阅读">
         <div className="preference-row">
           <div>
             <strong>界面主题</strong>
-            <p>柔和建筑灰白，或黑曜石护眼深色</p>
           </div>
           <Segmented
             value={dark}
@@ -66,7 +61,6 @@ export default function SettingsPage({
         <div className="preference-row">
           <div>
             <strong>默认表格密度</strong>
-            <p>在信息密度与阅读留白之间自由切换</p>
           </div>
           <Segmented
             value={density}
@@ -127,9 +121,6 @@ export default function SettingsPage({
             <span>DNS 验证</span>
             <strong>系统解析器</strong>
           </div>
-        </div>
-        <div className="directory-footnote">
-          部署参数与进程管理遵循运维流程；网页不提供重启、部署或共享额度重置。
         </div>
       </Panel>
     </div>

@@ -355,9 +355,9 @@ function IcpCompanies({
     },
     {
       key: "pending",
-      label: "排队查询中",
+      label: running ? "排队查询中" : "未执行/已中断",
       count: counts?.pending_state_count,
-      tone: "info",
+      tone: running ? "info" : "neutral",
     },
     {
       key: "incomplete",
@@ -392,10 +392,7 @@ function IcpCompanies({
           </button>
         ))}
       </div>
-      <div className="subject-toolbar">
-        <span className="secondary">
-          点击状态芯片即可筛选；补查会新建任务并保留原始结果。
-        </span>
+      <div className="subject-toolbar subject-toolbar-actions">
         <Space>
           <Button
             icon={<ReloadOutlined />}
@@ -422,8 +419,7 @@ function IcpCompanies({
       </div>
       <p className="table-inline-note">
         {selected.length ? `已跨页选择 ${selected.length} 家主体。` : ""}
-        补查另建任务保留原始结果；“明确无备案”仅指完整查询返回 0 条。
-        {!running && " 任务已结束，未执行主体不再排队。"}
+        补查会新建任务并保留原始结果。
       </p>
       {data.error && (
         <LoadError message={data.error} retry={() => void data.reload()} />

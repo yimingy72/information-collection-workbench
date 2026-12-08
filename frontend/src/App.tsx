@@ -62,7 +62,6 @@ function NotFoundPage({ onNavigate }: { onNavigate: (path: string) => void }) {
   return (
     <div className="page not-found-page">
       <PageHeading
-        eyebrow="ROUTE NOT FOUND"
         title="页面不存在"
         description="地址可能已经变更，或这个入口从未存在。当前页面没有加载任何统计内容。"
       />

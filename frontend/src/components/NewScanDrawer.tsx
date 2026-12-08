@@ -205,11 +205,6 @@ function ScanForm({
 
   return (
     <>
-      <div className="drawer-intro">
-        <span className="eyebrow">NEW INTELLIGENCE SCAN</span>
-        <h2>每次发现，从一个目标开始</h2>
-        <p>确认授权范围，选择采集策略。任务会在后台持续运行。</p>
-      </div>
       <Segmented
         block
         className="scan-kind"
@@ -260,13 +255,11 @@ function ScanForm({
           <div className="form-source-line">
             <span>企业数据源</span>
             <Pill>天眼查</Pill>
-            <small>股权穿透 · 备案核验</small>
           </div>
           <Form.Item
             label="股权穿透深度"
             name="depth"
             className="depth-slider-field"
-            extra="1 层仅查询直接投资；层级越深，覆盖范围与耗时越大。"
           >
             <Slider
               min={1}
@@ -278,7 +271,6 @@ function ScanForm({
             label="每层直接持股比例阈值"
             name="holding_percent"
             rules={[{ required: true, message: "请输入持股比例" }]}
-            extra="每层直接持股 ≥ X%；0% 查全部投资，100% 仅全资。"
           >
             <InputNumber
               min={0}
@@ -308,20 +300,11 @@ function ScanForm({
               </Button>
             ))}
           </div>
-          {Number(depth) >= 3 && Number(holding) < 20 && (
-            <Alert
-              type="warning"
-              showIcon
-              title="预计扫描规模较大"
-              description={`当前为 ${depth} 层且持股阈值 ${holding}%，可能扩展出上千家企业并持续较长时间。建议提高阈值（如 ≥20% 或 ≥51%），或确认授权范围无误后再继续。`}
-            />
+          {Number(depth) >= 4 && Number(holding) === 0 && (
+            <p className="field-help">
+              深穿透且持股阈值 0% 可能产生大量主体，建议提高阈值。
+            </p>
           )}
-          <div className="form-note">
-            <SafetyCertificateOutlined />
-            <span>
-              查询企业股权关系与工信部备案，保留完整性证据。分支机构不在本次采集范围内。
-            </span>
-          </div>
         </Form>
       ) : (
         <div className="scan-form">
@@ -473,9 +456,6 @@ function ScanForm({
               { label: "大型", value: "large" },
             ]}
           />
-          <p className="field-help">
-            字典越大，覆盖面与解析耗时越高。DNS 验证使用系统解析器。
-          </p>
           {!discoveryEnabled && (
             <p className="field-error">
               被动数据源和 DNS 字典至少启用一项，否则没有可执行的发现手段。
@@ -535,11 +515,7 @@ function ScanForm({
             onClick={() => void readiness.reload()}
           />
         </div>
-        <p>
-          与顶栏同一口径（已检测可用 / 全部代理）。业务 HTTP
-          走代理池；Hunter 出口按服务端配置。
-        </p>
-        {readiness.data?.notice && (
+        {!ready && readiness.data?.notice && (
           <Alert
             type="warning"
             showIcon
