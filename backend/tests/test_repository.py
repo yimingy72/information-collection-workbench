@@ -256,8 +256,6 @@ async def test_runtime_config_loads_subdomain_api_settings(monkeypatch):
 
         async def fetchrow(self, query, *args):
             self.queries.append((query, args))
-            if "FROM serverless_proxy_settings" in query:
-                return {"proxy_pool": "cloud"}
             if "FROM subdomain_source_settings" in query:
                 sid = args[0]
                 return {"source_id": sid, "public_values": {"email": "user@example.com"} if sid == "fofa" else {},

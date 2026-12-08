@@ -73,18 +73,6 @@ class Settings(BaseSettings):
     icp_cache_ttl_hours: int = 24
     icp_zero_cache_ttl_hours: int = 6
     icp_target_seconds: int = 300
-    icp_auto_scale_max_nodes: int = 8
-    icp_auto_scale_companies_per_node: int = 160
-    icp_auto_scale_regions: str = (
-        "cn-hangzhou,cn-shanghai,cn-beijing,cn-shenzhen,"
-        "cn-qingdao,cn-zhangjiakou,cn-huhehaote"
-    )
-    icp_auto_scale_tencent_regions: str = (
-        "ap-guangzhou,ap-shanghai,ap-beijing,ap-chengdu,ap-nanjing"
-    )
-    # Chengdu has repeatedly failed WebSocket warm-up; keep it excluded even
-    # if an old deployment injects it into the candidate-region list.
-    icp_auto_scale_excluded_regions: str = "cn-chengdu"
     worker_poll_seconds: float = 1.0
     worker_lease_seconds: int = 120
     worker_concurrency: int = 2
@@ -110,10 +98,6 @@ class Settings(BaseSettings):
     subdomain_worker_concurrency: int = 2
     database_pool_min_size: int = 2
     database_pool_max_size: int = 20
-    serverless_proxy_url: str = "http://127.0.0.1:19080"
-    serverless_proxy_admin_url: str = "http://127.0.0.1:19081"
-    serverless_proxy_miit_url: str = "http://seamoon-gateway:19080"
-    seamoon_core_binary: str = "/usr/local/bin/seamoon-core"
     api_host: str = "0.0.0.0"
     api_port: int = 8000
 

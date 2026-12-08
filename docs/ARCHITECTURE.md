@@ -22,11 +22,9 @@
 | `ymicp` | 工信部认证与查询适配，aiohttp-socks 支持 SOCKS5 |
 | PostgreSQL 16 | 任务队列、结果、配置、租约与缓存 |
 
-运行服务不再依赖 SeaMoon、Go 二进制或云平台 SDK。旧 `serverless_proxy.py` 与 `seamoon/` 仅保留历史实现，主应用没有云函数设置 / 部署路由，也不会创建或删除云资源。
-
 ## 手动代理池
 
-`manual_proxy_nodes` 保存协议、主机、端口、用户名密码、启用状态、检测状态 / 延迟 / 错误。`enabled` 是用户意图（只有手动启停 / 删除会改），`status` 是健康（只有探测会改）：`configured` / `testing` / `ok` / `error`（仍参与选路）/ `dead`（连续失败达阈值，不参与选路）。迁移 `033_manual_proxy_pool.sql` 增加 `socks5` / `socks5h` 协议，保留历史云凭证但关闭旧路由选择；迁移 `046_proxy_health_semantics.sql` 拆分两套状态并一次性修复旧 429 处理误停用的入口。
+`manual_proxy_nodes` 保存协议、主机、端口、用户名密码、启用状态、检测状态 / 延迟 / 错误。`enabled` 是用户意图（只有手动启停 / 删除会改），`status` 是健康（只有探测会改）：`configured` / `testing` / `ok` / `error`（仍参与选路）/ `dead`（连续失败达阈值，不参与选路）。迁移 `033_manual_proxy_pool.sql` 增加 `socks5` / `socks5h` 协议；迁移 `046_proxy_health_semantics.sql` 拆分两套状态并一次性修复旧 429 处理误停用的入口。
 
 检测通过代理 GET `https://beian.miit.gov.cn/`，不发送认证或企业参数；该网站正常的 HTTP 521 JavaScript Cookie 验证页也属于连通。认证 API 需要完整会话，不能用未认证 GET 的 403 判定代理失效。TLS 证书必须通过校验。API 不访问出口回显站点，检测延迟仅计算网络操作，等待预算不计入延迟。旧出口字段仅保留历史兼容，不参与准入或限流。
 
@@ -161,7 +159,6 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 | `subdomain_run_sources` | 每根 / 来源页数、请求、候选、缓存、覆盖、完整性与安全错误，写入校验任务租约 |
 | `icp_company_cache` | 经数量证明的完整企业 ICP 快照 |
 | `subdomain_results` / `subdomain_source_cache` | DNS / HTTP 结果、sources 并集、stream_seq、CDN / 泛解析证据与按 auth_scope 隔离的完整来源缓存 |
-| `serverless_proxy_settings` | 保留历史云数据，不参与当前查询路由 |
 
 停止任务释放租约并收拢采集协程，保留已保存结果。API 不提供账号体系或租户隔离，只应部署在本机或受控私网。
 

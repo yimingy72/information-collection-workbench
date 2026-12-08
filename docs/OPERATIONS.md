@@ -32,7 +32,7 @@ docker compose -p asset-workbench ps
 curl http://127.0.0.1:8000/api/health
 ```
 
-标准生产构建默认只运行 postgres、api、worker，YMICP 作为宿主 systemd 进程运行；不再启动 SeaMoon 网关或构建 Go 云函数二进制。若旧部署仍有网关容器，可在确认没有其他依赖后单独停止；已有云函数资源不自动删除。
+标准生产构建默认只运行 postgres、api、worker，YMICP 作为宿主 systemd 进程运行。
 
 YMICP 会应用 `ymicp_jsl.py`、`ymicp_patched.py`、`query_routes_patched.py`、`batch_routes_patched.py`；依赖统一在 `requirements-ymicp.txt`（上游 requirements + quickjs / aiohttp-socks / asyncpg），裸进程和镜像构建共用。安装脚本和镜像构建都会把 `config.yml` 的 `retry_times` 从 10 调到 3。API、worker 和 YMICP 必须使用同一 `DATABASE_URL`，控制令牌 `ICP_PROXY_CONTROL_TOKEN` 也须一致。裸进程更新用安装脚本；容器回滚才需要重建 YMICP 镜像。
 
