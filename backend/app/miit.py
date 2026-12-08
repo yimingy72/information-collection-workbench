@@ -576,6 +576,7 @@ class _IcpProxyPoolScheduler:
         probe: Callable[[str], Awaitable[None]] | None = None,
         wait_for_activation: bool = False,
         route_latencies: dict[str, int] | None = None,
+        route_cooldowns: dict[str, float] | None = None,
     ) -> None:
         self.routes = [route for route in routes if route]
         self.route_latencies = [(route_latencies or {}).get(route, 999999) for route in self.routes]
@@ -627,9 +628,25 @@ class _IcpProxyPoolScheduler:
             ),
         )
         self.probe = probe or _probe_egress_route
+        # The PostgreSQL budget is shared across tasks and processes.  A new
+        # process should restore an entry that is still inside its shared
+        # cooldown from the configuration snapshot instead of selecting it:
+        # SharedIcpLimiter would immediately reject the page with
+        # IcpProxyCooling, and the application would only defer/retry after a
+        # local adapter round trip.  Later/new cooldowns remain authoritative
+        # in PostgreSQL and the adapter; this seed only closes the startup
+        # snapshot.
+        try:
+            loop_now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            loop_now = time.monotonic()
+        cooldowns = route_cooldowns or {}
         # Per-egress request window + health. Indexed by ``budget_indices[lane]``.
         self.used = [0 for _ in self.egresses]
-        self.cooldown_until = [0.0 for _ in self.egresses]
+        self.cooldown_until = []
+        for egress in self.egresses:
+            remaining = max(0.0, float(cooldowns.get(egress, 0.0)))
+            self.cooldown_until.append(loop_now + remaining if remaining > 0 else 0.0)
         self.burst_started = [0.0 for _ in self.egresses]
         self.next_request_at = [0.0 for _ in self.egresses]
         self.successful = [False for _ in self.egresses]
@@ -1862,6 +1879,23 @@ async def _collect_icp_from_queue(
         window=settings.icp_lane_window,
     )
     lane_gate = _IcpLaneGate(lane_controller.lanes, capacity=batch_size)
+    # Resolve cooldown/latency by the same shared-budget scope YMICP uses.
+    # Manual rows have priority over managed rows for the same URL, and only
+    # route URLs are kept; a managed row that is not eligible for the route
+    # cannot override a manual budget, nor can a raw unstripped URL miss it.
+    route_scopes = _proxy_budget_scopes(runtime_config)
+    cooldown_by_scope: dict[str, float] = {}
+    latency_by_scope: dict[str, int] = {}
+    for row in (
+        list(runtime_config.get("manual_proxies") or [])
+        + list(runtime_config.get("proxy_pool_nodes") or [])
+    ):
+        row_id = row.get("id")
+        if not row_id:
+            continue
+        scope = f"proxy:{row_id}"
+        cooldown_by_scope[scope] = float(row.get("cooldown_seconds") or 0.0)
+        latency_by_scope[scope] = row.get("latency_ms") or 999999
     proxy_pool_scheduler = _IcpProxyPoolScheduler(
         routes, settings.icp_proxy_request_limit,
         pause_seconds=settings.icp_batch_pause_seconds,
@@ -1870,8 +1904,12 @@ async def _collect_icp_from_queue(
         # wait for the slowest proxy before leaving the queue.
         wait_for_activation=ICP_WARMUP_ENABLED or egress_probe is not None,
         route_latencies={
-            **{manual_proxy_url(row): row.get("latency_ms") or 999999 for row in runtime_config.get("manual_proxies", [])},
-            **{row["url"]: row.get("latency_ms") or 999999 for row in runtime_config.get("proxy_pool_nodes", [])},
+            route: latency_by_scope.get(route_scopes.get(route, ""), 999999)
+            for route in route_proxies
+        },
+        route_cooldowns={
+            route: cooldown_by_scope.get(route_scopes.get(route, ""), 0.0)
+            for route in route_proxies
         },
     )
     # Probing is best effort and shares the PostgreSQL page budget. Without a
