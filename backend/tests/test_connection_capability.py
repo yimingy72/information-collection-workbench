@@ -209,7 +209,7 @@ class ManualRepo:
     async def claim_proxy_source_run(self, token):
         return None
 
-    async def due_generic_proxy_nodes(self):
+    async def due_generic_proxy_nodes(self, interval_seconds=1800, limit=500):
         return []
 
 
@@ -326,7 +326,7 @@ async def test_stale_capability_error_is_rechecked_on_the_same_entry(error):
     async with local_http(200, {"state": "ok", "data": {"companyList": []}}) as (route, seen):
         repo = ManualRepo(route)
         repo.row.update(tyc_ok=False, last_error=error,
-                        tyc_checked_at=datetime.now(timezone.utc)-timedelta(seconds=1801))
+                        tyc_checked_at=datetime.now(timezone.utc)-timedelta(seconds=30000))
         await service.ProxySourceService(repo).tick()
         assert repo.row["tyc_ok"] and repo.row["last_error"] == ""
     assert len(seen) == 1 and urlsplit(seen[0][1]).path == "/cloud-tempest/web/searchCompanyV4"
@@ -403,7 +403,7 @@ async def test_post_refresh_persists_recovery_before_opening_scan_gate(pg_repo, 
 
 
 @pytest.mark.asyncio
-async def test_failed_pool_connection_recheck_revokes_old_tyc_proof_and_stops(monkeypatch):
+async def test_failed_pool_connection_recheck_revokes_old_tyc_proof_without_aborting_batch(monkeypatch):
     node_id, failures = uuid4(), []
 
     class Repo:
@@ -428,10 +428,10 @@ async def test_failed_pool_connection_recheck_revokes_old_tyc_proof_and_stops(mo
         candidate = Candidate("http", parts.hostname, parts.port, route)
         result = prober.ProbeResult(candidate, global_ok=True, region="cn",
                                     capabilities={"global_ok": True, "icp_ok": False, "tyc_ok": True})
-        with pytest.raises(prober.TianyanchaCapabilityError):
-            await service.ProxySourceService(Repo()).admit_business(result)
+        await service.ProxySourceService(Repo()).admit_business(result)
     assert len(seen) == 1 and len(failures) == 1 and failures[0][0] == node_id
     assert "能力未知" in failures[0][1] and "405" in failures[0][1]
+    assert result.tyc_attempted and "405" in result.tyc_error
     assert result.global_ok and result.capabilities == {"global_ok": True, "icp_ok": True, "tyc_ok": False}
 
 

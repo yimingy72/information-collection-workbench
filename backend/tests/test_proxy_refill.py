@@ -72,7 +72,7 @@ async def test_304_refresh_recovers_expired_failure_without_reprobing_healthy(pg
     monkeypatch.setattr(repo, "get_runtime_config", runtime)
     # Test-only list transport and probe outcomes; real tunnel/TLS below.
     monkeypatch.setattr(service, "ProxyPoolTransport", lambda _: httpx.AsyncHTTPTransport())
-    async def probe(candidates, *, on_result):
+    async def probe(candidates, *, on_result, **kwargs):
         for candidate in candidates:
             probed.append(candidate.url)
             ok = candidate.scheme == "http" or len(requests) >= 3
@@ -183,7 +183,7 @@ async def test_hunter_source_shared_pipeline_budget_invalid_syntax_and_no_repeat
         searches.append(kwargs["syntax"])
         assert kwargs["page_size"] == 10 and kwargs["page"] == 1
         return {"total": 1, "consumed_points": 10, "arr": [{"ip": "1.1.1.1", "port": 8080, "protocol": "http"}]}
-    async def probe(candidates, *, on_result):
+    async def probe(candidates, *, on_result, **kwargs):
         for c in candidates:
             probes.append(c.url)
             await on_result(prober.ProbeResult(c, stage1_ok=True, tls_ok=True, global_ok=True,
