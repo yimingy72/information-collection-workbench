@@ -445,6 +445,141 @@ async def test_transport_error_is_bounded_without_page_loop(setup, caplog):
         await source.close()
 
 
+
+@pytest.mark.asyncio
+async def test_deadline_after_transport_blocks_new_claim_and_packet(
+    setup, monkeypatch, caplog
+):
+    clock, _ = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+
+    async def handler(request):
+        # The in-flight packet crosses the page deadline, then fails at the
+        # transport layer. The next send attempt must not claim or transmit.
+        clock.now = 1000.0 + tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS + 1
+        raise httpx.ConnectError("crossed the page deadline", request=request)
+
+    source = provider(handler, sent)
+    source.retries = 4
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        error = caught.value
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        assert error.elapsed_seconds > tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        # Exactly the in-flight attempt was claimed and sent; the deadline
+        # preflight prevented every later claim and packet.
+        assert len(setup.claims) == 1
+        assert len(sent) == 1
+        assert len(events(caplog)) == 1
+        assert not any(event.get("denial") for event in events(caplog))
+        assert error.evidence == []
+        skipped = {item["scope"]: item for item in error.skipped}
+        first = tyc.investment_scope(ROUTES[0])
+        second = tyc.investment_scope(ROUTES[1])
+        assert skipped[first]["reason"] == "sent_without_denial"
+        assert skipped[first]["sent"] is True
+        assert skipped[second]["reason"] == "not_asked"
+        assert skipped[second]["sent"] is False
+    finally:
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_deadline_bounds_allocation_lock_wait(setup, monkeypatch, caplog):
+    install_fake_clock(monkeypatch)
+    monkeypatch.setattr(tyc, "INVEST_PAGE_RETRY_MAX_WALL_SECONDS", 0.05)
+    sent: list[tuple[str, dict]] = []
+
+    async def handler(request):
+        raise AssertionError("no packet may leave while the lock wait expires")
+
+    source = provider(handler, sent)
+    await source._allocation_lock.acquire()
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await asyncio.wait_for(source.investments("101"), timeout=1)
+        error = caught.value
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        assert setup.claims == []
+        assert sent == []
+        assert {item["reason"] for item in error.skipped} == {"not_asked"}
+    finally:
+        source._allocation_lock.release()
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_deadline_bounds_budget_wait_without_new_packet(
+    setup, monkeypatch, caplog
+):
+    clock, sleeps = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+    call_times: list[float] = []
+
+    async def starved(route, *, limit=None, wait=True):
+        call_times.append(clock.now)
+        raise tyc.InvestmentBudgetDeferred(10_000.0)
+
+    monkeypatch.setattr(tyc, "reserve_investment_slot", starved)
+
+    async def handler(request):
+        raise AssertionError("no packet may leave after the budget wait expires")
+
+    source = provider(handler, sent)
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        error = caught.value
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        assert error.elapsed_seconds >= tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        # Both exits were checked once before the deadline; the long budget
+        # wait was truncated to the remaining page time and no claim happened
+        # after the deadline.
+        assert len(call_times) == len(ROUTES)
+        assert all(
+            when < 1000.0 + tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+            for when in call_times
+        )
+        assert sent == []
+        assert sleeps[-1] <= tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        assert clock.now >= 1000.0 + tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+    finally:
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_inflight_response_after_deadline_completes_and_stays_billed(
+    setup, monkeypatch, caplog
+):
+    clock, _ = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(request):
+        entered.set()
+        await release.wait()
+        clock.now = 1000.0 + tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS + 1
+        return httpx.Response(200, json=EMPTY)
+
+    source = provider(handler, sent)
+    task = asyncio.create_task(source.investments("101"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        release.set()
+        assert await asyncio.wait_for(task, timeout=2) == ([], 0)
+        assert len(setup.claims) == len(sent) == 1
+        assert terminal_events(caplog) == []  # no page terminal was emitted
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await source.close()
+
+
 @pytest.mark.asyncio
 async def test_cancellation_during_backoff_is_prompt(setup, monkeypatch, caplog):
     clock = FakeClock()

@@ -7,8 +7,9 @@ import logging
 import math
 import re
 import time
-from asyncio import CancelledError
+from asyncio import CancelledError, wait_for
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -228,6 +229,10 @@ class TianyanchaAccessDenied(ProviderError):
     retryable = False
 
 
+class _InvestmentPageDeadlineExceeded(Exception):
+    """The page wall-clock deadline expired before a claim or transport."""
+
+
 class TianyanchaInvestmentPageDenied(ProviderError):
     """One verified exit explicitly refused one investment page.
 
@@ -280,15 +285,20 @@ class _InvestmentPageState:
 
     gid: str
     page: int
+    deadline: float = 0.0
     rounds: int = 0
     cycles: int = 0
     attempts: int = 0
     paused: set[str] = field(default_factory=set)
     denials: dict[str, _InvestmentPageDenial] = field(default_factory=dict)
     asked: set[str] = field(default_factory=set)
+    sent: set[str] = field(default_factory=set)
     egress_status: dict[str, int] = field(default_factory=dict)
     skipped: dict[str, dict[str, Any]] = field(default_factory=dict)
     round_start_attempts: int = 0
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline - _invest_clock())
 
     def begin_cycle(self) -> int:
         self.cycles += 1
@@ -982,6 +992,27 @@ class AnonymousTianyancha:
     def page_concurrency(self) -> int:
         return min(settings.provider_page_concurrency, max(4, len(self._usable_invest_routes()) // 3))
 
+    @asynccontextmanager
+    async def _investment_allocation(self, page: _InvestmentPageState | None):
+        """Hold the allocation lock, bounded by the page deadline when set."""
+        if page is None:
+            await self._allocation_lock.acquire()
+        else:
+            remaining = page.remaining_seconds()
+            if remaining <= 0:
+                raise _InvestmentPageDeadlineExceeded
+            try:
+                await wait_for(self._allocation_lock.acquire(), timeout=remaining)
+            except TimeoutError as exc:
+                raise _InvestmentPageDeadlineExceeded from exc
+            if page.remaining_seconds() <= 0:
+                self._allocation_lock.release()
+                raise _InvestmentPageDeadlineExceeded
+        try:
+            yield
+        finally:
+            self._allocation_lock.release()
+
     async def _reserve_invest_route(
         self, *, wait: bool = True, page: _InvestmentPageState | None = None,
     ) -> str:
@@ -990,15 +1021,23 @@ class AnonymousTianyancha:
         The page retry loop uses this selector: it picks the next fair exit
         under the allocation lock, skips this page's denied routes and records
         why other exits were unavailable. Budget denial keeps the existing
-        ``InvestmentBudgetDeferred`` contract.
+        ``InvestmentBudgetDeferred`` contract. Before every claim, and after
+        the allocation lock is acquired, the page deadline is checked again so
+        a ticket is never bought for a page that already expired.
         """
         while True:
+            if page is not None and page.remaining_seconds() <= 0:
+                raise _InvestmentPageDeadlineExceeded
             await self.refresh_routes()
+            if page is not None and page.remaining_seconds() <= 0:
+                raise _InvestmentPageDeadlineExceeded
             waits: list[float] = []
             cooling: list[float] = []
-            async with self._allocation_lock:
+            async with self._investment_allocation(page):
                 routes = self._proxy_routes or [""]
                 for offset in range(len(routes)):
+                    if page is not None and page.remaining_seconds() <= 0:
+                        raise _InvestmentPageDeadlineExceeded
                     index = (self._proxy_index + offset) % len(routes)
                     candidate = routes[index]
                     if page is not None and candidate in page.paused:
@@ -1024,6 +1063,8 @@ class AnonymousTianyancha:
                             )
                         cooling.append(remaining)
                         continue
+                    if page is not None and page.remaining_seconds() <= 0:
+                        raise _InvestmentPageDeadlineExceeded
                     try:
                         await reserve_investment_slot(candidate, wait=False)
                     except InvestmentBudgetDeferred as exc:
@@ -1042,7 +1083,14 @@ class AnonymousTianyancha:
             delay = min([*waits, *cooling])
             if not wait:
                 raise InvestmentBudgetDeferred(delay)
+            if page is not None:
+                remaining = page.remaining_seconds()
+                if remaining <= 0:
+                    raise _InvestmentPageDeadlineExceeded
+                delay = min(delay, remaining)
             await _invest_sleep(min(delay, 1.0) if self._config_loader else delay)
+            if page is not None and page.remaining_seconds() <= 0:
+                raise _InvestmentPageDeadlineExceeded
 
     def _investment_wait_seconds(self) -> float:
         routes = self._proxy_routes or [""]
@@ -1139,19 +1187,24 @@ class AnonymousTianyancha:
             page_number = int(str(body.get("pageNum") or "1"))
         except ValueError:
             page_number = 0
-        state = _InvestmentPageState(gid=gid, page=page_number)
         started = _invest_clock()
+        state = _InvestmentPageState(
+            gid=gid, page=page_number,
+            deadline=started + INVEST_PAGE_RETRY_MAX_WALL_SECONDS,
+        )
         last_block: ProviderError | None = None
 
         while True:
             await self.refresh_routes()
             routes = list(self._proxy_routes or [""])
-            if self._page_retry_budget_exhausted(state, started):
+            if self._page_retry_budget_exhausted(state):
                 raise self._page_budget_exhausted(state, routes, started)
             state.begin_cycle()
             waits: list[float] = []
 
             while True:
+                if self._page_retry_budget_exhausted(state):
+                    raise self._page_budget_exhausted(state, routes, started)
                 try:
                     # The generic reservation picks the next fair exit under
                     # the allocation lock, skips this page's denied routes and
@@ -1167,6 +1220,10 @@ class AnonymousTianyancha:
                     # next round may use that exit again.
                     state.record_denial(denial.route or "", denial)
                     continue
+                except _InvestmentPageDeadlineExceeded:
+                    # A claim, lock wait or transport preflight crossed the hard
+                    # deadline. No new ticket or packet may follow.
+                    raise self._page_budget_exhausted(state, routes, started)
                 except InvestmentBudgetDeferred as deferred:
                     # Every remaining exit is budget- or cooldown-blocked. The
                     # round is over; wait for the earliest legal slot.
@@ -1220,7 +1277,7 @@ class AnonymousTianyancha:
                     rounds=state.rounds,
                     elapsed_seconds=elapsed,
                 )
-            if self._page_retry_budget_exhausted(state, started):
+            if self._page_retry_budget_exhausted(state):
                 raise self._page_budget_exhausted(state, routes, started)
 
             # All exits already in a 419/WAF quarantine: waiting for a one-hour
@@ -1283,18 +1340,25 @@ class AnonymousTianyancha:
         self, route: str, page: _InvestmentPageState | None
     ) -> None:
         self._mark_investment_denial_sync(route, page)
+        if page is not None:
+            try:
+                async with self._investment_allocation(page):
+                    # A reservation queued on this lock has not paid yet; it
+                    # must see the pause/cooldown after acquiring it. A claim
+                    # already inside the lock is admitted and still finishes.
+                    self._mark_investment_denial_sync(route, page)
+            except _InvestmentPageDeadlineExceeded:
+                # The synchronous pause/cooldown is already visible. Do not
+                # turn the deadline into denial evidence or wait unbounded.
+                return
+            return
         async with self._allocation_lock:
-            # A reservation queued on this lock has not paid yet; it must see
-            # the pause/cooldown after acquiring it. A claim already inside the
-            # lock is admitted and still finishes normally.
             self._mark_investment_denial_sync(route, page)
 
-    def _page_retry_budget_exhausted(
-        self, state: _InvestmentPageState, started: float
-    ) -> bool:
+    def _page_retry_budget_exhausted(self, state: _InvestmentPageState) -> bool:
         return (
             state.rounds >= INVEST_PAGE_RETRY_MAX_ROUNDS
-            or _invest_clock() - started >= INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+            or state.remaining_seconds() <= 0
         )
 
     def _page_denials_are_persistent(
@@ -1343,10 +1407,14 @@ class AnonymousTianyancha:
         for route in routes:
             info = state.skipped.get(route)
             if info is None:
-                if route in state.asked:
+                if route in state.denials:
                     continue
+                if route in state.asked:
+                    reason = "sent_without_denial" if route in state.sent else "paid_but_not_sent"
+                else:
+                    reason = "not_asked"
                 info = {
-                    "reason": "not_asked",
+                    "reason": reason,
                     "delay_seconds": 0.0,
                     "http_status": None,
                     "observed_at": None,
@@ -1357,6 +1425,7 @@ class AnonymousTianyancha:
                 "http_status": info.get("http_status"),
                 "delay_seconds": info.get("delay_seconds", 0.0),
                 "asked_before": route in state.asked,
+                "sent": route in state.sent,
                 "observed_at": info.get("observed_at"),
             })
         return skipped
@@ -1543,22 +1612,36 @@ class AnonymousTianyancha:
     async def _investment_packet(
         self, method, path, *, page: _InvestmentPageState | None = None, **kwargs,
     ):
+        if page is not None and page.remaining_seconds() <= 0:
+            raise _InvestmentPageDeadlineExceeded
         route = await self._reserve_invest_route(wait=False, page=page)
         if page is not None:
             page.attempts += 1
             page.asked.add(route)
+            if page.remaining_seconds() <= 0:
+                # The ticket is already paid and stays charged; the packet must
+                # not leave after the page deadline.
+                raise _InvestmentPageDeadlineExceeded
         response = await self._raw_request(
-            self._client_for(route), method, path, _investment_route=route, **kwargs)
+            self._client_for(route), method, path,
+            _investment_route=route, _investment_page=page, **kwargs)
         return response, route
 
-    async def _raw_request(self, client, method, path, *, _investment_route=None, **kwargs):
+    async def _raw_request(
+        self, client, method, path, *, _investment_route=None,
+        _investment_page=None, **kwargs,
+    ):
         # Redirects would send unbudgeted packets; surface them for recovery.
         self._client_users[client] = self._client_users.get(client, 0) + 1
         try:
+            if _investment_page is not None and _investment_page.remaining_seconds() <= 0:
+                raise _InvestmentPageDeadlineExceeded
             response = None
             outcome = "transport_error"
             started = time.monotonic()
             try:
+                if _investment_page is not None:
+                    _investment_page.sent.add(_investment_route or "")
                 response = await client.request(method, path, follow_redirects=False, **kwargs)
                 outcome = "response"
             except CancelledError:
