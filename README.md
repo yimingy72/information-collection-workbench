@@ -155,7 +155,7 @@ Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用
 
 ### 精选来源管理 API
 
-公开渠道只保留在 182 验证有产出的 MaximilianFeix 聚合清单，界面统一为“全网高产免费代理聚合”，以及配置 Key 后才可使用的 Hunter。移除 ProxyScrape 超时渠道和低效备用渠道；旧运行记录仍保留。清单抓取使用已检测代理、10 秒 / 4 MiB 上限与条件缓存；来源 403 / 429 不通过换入口硬绕过。
+公开渠道只保留在 182 验证有产出的 MaximilianFeix 聚合清单，界面统一为“全网高产免费代理聚合”，以及配置 Key 后才可使用的 Hunter。移除 ProxyScrape 超时渠道和低效备用渠道；旧运行记录仍保留。清单抓取使用已检测代理、10 秒 / 4 MiB 上限与条件缓存；来源 403 / 429 不通过换入口硬绕过。免费源使用镜像回退（jsDelivr → ghproxy → raw.githubusercontent），raw.githubusercontent 在部分国内网络不可达。
 
 | 方法与路由 | 用途 |
 | --- | --- |

@@ -60,6 +60,12 @@ class SourceBatch:
     cache: dict[str, dict[str, str]] = field(default_factory=dict)
     coverage_complete: bool = True
     coverage_note: str = ""
+    attempts: list[tuple[str, str]] = field(default_factory=list)
+
+
+# Transient upstream answers that may be retried on the next mirror. 403 / 429
+# and redirects stay terminal so a rate limit is never bypassed by changing host.
+RETRYABLE_SOURCE_STATUS = frozenset({404, 410, 500, 502, 503, 504})
 
 
 class SourceHttpError(RuntimeError):
@@ -67,6 +73,15 @@ class SourceHttpError(RuntimeError):
         super().__init__(f"来源返回 HTTP {status}")
         self.status = status
         self.retry_after = retry_after
+
+
+class SourceFetchError(RuntimeError):
+    """No address of a source produced a body; keep every attempt for the run row."""
+
+    def __init__(self, source_id: str, attempts: list[tuple[str, str]]) -> None:
+        detail = "；".join(f"{url} -> {status}" for url, status in attempts) or "无可用地址"
+        super().__init__(f"来源 {source_id} 全部地址不可用：{detail}")
+        self.attempts = attempts
 
 
 class BaseProxySource(ABC):
@@ -87,11 +102,24 @@ class BaseProxySource(ABC):
 
 
 class ListSource(BaseProxySource):
-    def __init__(self, source_id: str, label: str, endpoints: tuple[tuple[str, str], ...],
+    """One list body, fetched from an ordered tuple of mirror addresses.
+
+    An ``endpoints`` item is ``(url, protocol)`` or ``(urls, protocol)`` where
+    ``urls`` are mirrors of the same file. Mirrors exist because
+    raw.githubusercontent.com is unreachable from some mainland networks; the
+    original address stays last so overseas deployments keep their direct
+    path. A transport error or a transient status moves to the next address,
+    while 403 / 429 and redirects end the fetch immediately.
+    """
+
+    def __init__(self, source_id: str, label: str,
+                 endpoints: tuple[tuple[str | tuple[str, ...], str], ...],
                  *, tier: str = "B", enabled: bool = True, fallback: str = "",
                  json_format: bool = False) -> None:
-        self.id, self.label, self.endpoints = source_id, label, endpoints
-        self.protocols = tuple(dict.fromkeys(p for _, p in endpoints))
+        self.id, self.label = source_id, label
+        self.endpoints = tuple(((urls,) if isinstance(urls, str) else tuple(urls), protocol)
+                               for urls, protocol in endpoints)
+        self.protocols = tuple(dict.fromkeys(p for _, p in self.endpoints))
         if "mixed" in self.protocols:
             self.protocols = ("http", "https", "socks4", "socks5")
         self.tier, self.enabled, self.fallback = tier, enabled, fallback
@@ -127,22 +155,60 @@ class ListSource(BaseProxySource):
                      "body": body.decode("utf-8-sig")}
             return (None if digest == cached.get("sha256") else body.decode("utf-8-sig")), cache
 
+    async def _read_with_mirrors(
+        self, client: httpx.AsyncClient, source_id: str, urls: tuple[str, ...],
+        previous: dict[str, Any], share: float | None,
+    ) -> tuple[str, str | None, dict[str, str], list[tuple[str, str]]]:
+        """Read the first working address and report every attempt.
+
+        ``share`` bounds a single address so one blocked or silent host cannot
+        consume the whole fetch budget; the single-address case keeps the
+        historical un-split timeout.
+        """
+        attempts: list[tuple[str, str]] = []
+        for url in urls:
+            # A single-address source keeps the historical whole-budget
+            # timeout, so its original transport / timeout error still reaches
+            # the run row unchanged instead of becoming an attempt summary.
+            if share is None:
+                content, cache = await self._read(client, url, previous.get(url, {}))
+                attempts.append((url, "HTTP 304" if content is None else "HTTP 200"))
+                return url, content, cache, attempts
+            try:
+                async with asyncio.timeout(share):
+                    content, cache = await self._read(client, url, previous.get(url, {}))
+            except SourceHttpError as exc:
+                attempts.append((url, f"HTTP {exc.status}"))
+                if exc.status not in RETRYABLE_SOURCE_STATUS:
+                    raise
+                continue
+            except TimeoutError:
+                attempts.append((url, "超时"))
+                continue
+            except (httpx.HTTPError, OSError) as exc:
+                attempts.append((url, f"连接失败 {type(exc).__name__}"))
+                continue
+            attempts.append((url, "HTTP 304" if content is None else "HTTP 200"))
+            return url, content, cache, attempts
+        raise SourceFetchError(source_id, attempts)
+
     async def fetch(self, client: httpx.AsyncClient, state: dict[str, Any]) -> SourceBatch:
         batch = SourceBatch()
         previous = state.get("http_cache") or {}
         unchanged = True
+        # Every configured address gets an equal share of the shared budget so
+        # an unreachable mirror cannot starve the fallback that still works.
+        addresses = [tuple(urls) + ((self.fallback,) if self.fallback and self.fallback not in urls else ())
+                     for urls, _ in self.endpoints]
+        total = sum(len(urls) for urls in addresses)
+        share = SOURCE_TIMEOUT / total if total > 1 else None
         # The hard timeout covers the entire fetch, including streaming and a
         # v3 fallback; 403/429 never fall back or rotate an exit.
         async with asyncio.timeout(SOURCE_TIMEOUT):
-            for primary, protocol in self.endpoints:
-                url = primary
-                try:
-                    content, cache = await self._read(client, url, previous.get(url, {}))
-                except SourceHttpError as exc:
-                    if not self.fallback or exc.status not in {404, 410, 500, 502, 503, 504}:
-                        raise
-                    url = self.fallback
-                    content, cache = await self._read(client, url, previous.get(url, {}))
+            for urls, (_, protocol) in zip(addresses, self.endpoints):
+                url, content, cache, attempts = await self._read_with_mirrors(
+                    client, self.id, urls, previous, share)
+                batch.attempts.extend(attempts)
                 batch.cache[url] = cache
                 if content is None:
                     content = cache.get("body")
@@ -170,7 +236,7 @@ class ListSource(BaseProxySource):
                     candidate = parse_candidate(value, scheme)
                     if candidate:
                         batch.candidates.append(candidate)
-                if "api.proxyscrape.com/v4/" in primary and len(values) >= 2000:
+                if "api.proxyscrape.com/v4/" in url and len(values) >= 2000:
                     batch.coverage_complete = False
                     batch.coverage_note = "ProxyScrape 单次 2000 条上限，未声明全库覆盖"
                 if batch.raw > MAX_CANDIDATES:
