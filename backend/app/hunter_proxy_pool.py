@@ -68,6 +68,10 @@ class HunterProxyPoolQuotaError(HunterProxyPoolError):
 class HunterProxyPoolRateLimited(HunterProxyPoolError):
     """A shared key cooldown must stop the current batch, too."""
 
+    def __init__(self, message: str, *, retry_after: float = 0) -> None:
+        super().__init__(message)
+        self.retry_after = max(0.0, float(retry_after))
+
 
 class HunterProxyPoolTooBroad(HunterProxyPoolError):
     """The syntax matched too many ordinary hosts to be a proxy source."""
@@ -173,8 +177,9 @@ class HunterProxyPoolService:
                     await self.repo.hunter_budget_observe(hunter_key_scope(key), available, checkpoint=checkpoint)
         except HunterError as exc:
             if exc.code == 429:
-                await self.repo.cooldown_hunter(hunter_key_scope(key), max(60, exc.retry_after))
-                raise HunterProxyPoolRateLimited(str(exc)) from exc
+                retry_after = max(60, exc.retry_after)
+                await self.repo.cooldown_hunter(hunter_key_scope(key), retry_after)
+                raise HunterProxyPoolRateLimited(str(exc), retry_after=retry_after) from exc
             raise HunterProxyPoolError(str(exc)) from exc
         except (httpx.HTTPError, OSError) as exc:
             raise HunterProxyPoolError(_safe_error(exc)) from None
@@ -307,8 +312,9 @@ class HunterProxyPoolService:
             )
             if isinstance(exc, HunterError):
                 if exc.code == 429:
-                    await self.repo.cooldown_hunter(hunter_key_scope(key), max(60, exc.retry_after))
-                    raise HunterProxyPoolRateLimited(detail) from exc
+                    retry_after = max(60, exc.retry_after)
+                    await self.repo.cooldown_hunter(hunter_key_scope(key), retry_after)
+                    raise HunterProxyPoolRateLimited(detail, retry_after=retry_after) from exc
                 raise HunterProxyPoolError(detail) from exc
             raise
         released = await self.repo.release_hunter_proxy_query(
@@ -491,7 +497,8 @@ class HunterProxyPoolService:
             reason = ("source_disabled" if not source.get("enabled") else
                       "automatic_budget_disabled" if not daily_limit else "")
             if reason:
-                return {"queries": 0, "records": 0, "nodes": 0, "errors": [], "skipped_reasons": [reason]}
+                return {"queries": 0, "records": 0, "nodes": 0, "errors": [],
+                        "skipped_reasons": [reason], "retry_reason": "", "retry_after": 0}
             now = datetime.now(timezone.utc)
             due = []
             for query in enabled:
@@ -502,7 +509,8 @@ class HunterProxyPoolService:
             enabled = due
         if not enabled:
             return {"queries": 0, "records": 0, "nodes": 0, "errors": [],
-                    "skipped_reasons": skipped or ["no_enabled_queries"]}
+                    "skipped_reasons": skipped or ["no_enabled_queries"],
+                    "retry_reason": "", "retry_after": 0}
         errors: list[str] = []
         records = 0
         pending_nodes: list[dict[str, Any]] = []
@@ -513,6 +521,8 @@ class HunterProxyPoolService:
         probe_stats: dict[str, int] = {}
         rejected_endpoints = []
         quota_hit = False
+        retry_reason = ""
+        retry_after = 0.0
         usage = {"reserved_points": 0, "confirmed_points": 0, "unknown_charge_requests": 0}
         protocols, failure_reasons = {}, {}
         for query in enabled:
@@ -527,12 +537,23 @@ class HunterProxyPoolService:
                 errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
                 quota_hit = True
                 break
-            except (HunterProxyPoolBlocked, HunterProxyPoolRateLimited) as exc:
-                # Missing prerequisites or a throttled key stop this batch;
-                # never continue with another query during the same call.
+            except HunterProxyPoolRateLimited as exc:
+                # A real 429 carries an upstream Retry-After. Keep that exact
+                # interval; the source scheduler must not shorten it.
                 if source_refresh:
-                    errors.append(str(exc))
+                    errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
                     skipped.append("blocked_or_rate_limited")
+                    retry_reason = "rate_limited"
+                    retry_after = max(60.0, float(exc.retry_after or 0.0))
+                    break
+                raise
+            except HunterProxyPoolBlocked as exc:
+                # Missing key/proxy egress is a retryable environment block,
+                # not a full refresh-interval failure.
+                if source_refresh:
+                    errors.append(f"{query.get('label') or query.get('syntax')}: {exc}")
+                    skipped.append("blocked_or_rate_limited")
+                    retry_reason = "blocked"
                     break
                 raise
             except HunterProxyPoolError as exc:
@@ -570,6 +591,7 @@ class HunterProxyPoolService:
                 "cooldown_skipped": cooldown_skipped, "pending_nodes": pending_nodes,
                 "all_nodes": all_nodes, "candidates": list(candidates.values()), "errors": errors,
                 "limited": quota_hit, "skipped_reasons": skipped, **usage,
+                "retry_reason": retry_reason, "retry_after": retry_after,
                 "protocols": protocols, "failure_reasons": failure_reasons}
 
     async def fetch_due(self) -> dict[str, Any]:
