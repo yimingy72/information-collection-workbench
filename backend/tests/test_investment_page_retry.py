@@ -189,6 +189,8 @@ async def test_persistent_denial_terminates_with_complete_evidence(
             await source.investments("101")
         error = caught.value
         assert not error.retryable
+        assert error.reason == "denials_persistent"
+        assert error.complete is True
         assert error.attempts == 2 * 3 == len(sent)
         assert sleeps == [tyc.INVEST_PAGE_RETRY_BASE_SECONDS]
         assert len(error.evidence) == 3
@@ -196,7 +198,7 @@ async def test_persistent_denial_terminates_with_complete_evidence(
             tyc.investment_scope(route) for route in MANY_ROUTES[:3]
         }
         assert all(item["kind"] == "302004" for item in error.evidence)
-        assert all(item["consecutive_denials"] == 2 for item in error.evidence)
+        assert all(item["denials_in_window"] == 2 for item in error.evidence)
         assert all(item["message_hash"] for item in error.evidence)
 
         attempts = events(caplog)
@@ -204,9 +206,11 @@ async def test_persistent_denial_terminates_with_complete_evidence(
         assert all(event["denial"] == "302004" for event in attempts)
         assert all(event["message_hash"] for event in attempts)
         [terminal] = terminal_events(caplog)
+        assert terminal["reason"] == "denials_persistent"
+        assert terminal["complete"] is True
         assert terminal["rounds"] == 2
         assert terminal["physical_attempts"] == 6
-        assert terminal["routes"] == 3
+        assert terminal["current_routes"] == 3
         assert len(terminal["evidence"]) == 3
         assert "route-a" not in json.dumps(terminal)
     finally:
@@ -242,7 +246,9 @@ async def test_page_retry_keeps_one_packet_in_flight(setup, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_egress_banned_exit_does_not_stall_page_retry(setup, monkeypatch, caplog):
+async def test_egress_banned_exit_is_reported_as_skipped_at_the_cap(
+    setup, monkeypatch, caplog
+):
     _, sleeps = install_fake_clock(monkeypatch)
     sent: list[tuple[str, dict]] = []
     routes = MANY_ROUTES[:3]
@@ -258,13 +264,183 @@ async def test_egress_banned_exit_does_not_stall_page_retry(setup, monkeypatch, 
     try:
         with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
             await source.investments("101")
-        # A 419 exit is skipped rather than making the page wait for its
-        # one-hour egress cooldown. Only the two denying exits are evidence.
-        assert sleeps == [tyc.INVEST_PAGE_RETRY_BASE_SECONDS]
-        assert [item["scope"] for item in caught.value.evidence] == [
+        error = caught.value
+        # The 419 exit never denied this page, so it cannot be counted as
+        # denial evidence. The page still terminates at the hard wall budget
+        # and records the skipped exit with its real HTTP status and reason.
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        assert error.elapsed_seconds >= tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        assert error.rounds <= tyc.INVEST_PAGE_RETRY_MAX_ROUNDS
+        assert [item["scope"] for item in error.evidence] == [
             tyc.investment_scope(route) for route in routes[1:]
         ]
-        assert len(sent) == 5
+        [skipped] = error.skipped
+        assert skipped["scope"] == banned
+        assert skipped["reason"] == "egress_cooldown"
+        assert skipped["http_status"] == 419
+        assert skipped["asked_before"] is True
+        assert sum(sleeps) >= tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        [terminal] = terminal_events(caplog)
+        assert terminal["reason"] == "retry_budget_exhausted"
+        assert terminal["complete"] is False
+        assert terminal["skipped"][0]["http_status"] == 419
+    finally:
+        await source.close()
+
+
+
+@pytest.mark.asyncio
+async def test_budget_starvation_terminates_at_the_hard_cap(setup, monkeypatch, caplog):
+    _, sleeps = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+    real_claim = tyc.reserve_investment_slot
+    starved = ROUTES[1]
+
+    async def claim(route, *, limit=None, wait=True):
+        if route == starved:
+            raise tyc.InvestmentBudgetDeferred(60.0)
+        return await real_claim(route, limit=limit, wait=wait)
+
+    monkeypatch.setattr(tyc, "reserve_investment_slot", claim)
+
+    async def handler(request):
+        return httpx.Response(200, json=DENY)
+
+    source = provider(handler, sent)
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        error = caught.value
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        assert error.elapsed_seconds >= tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        assert error.rounds <= tyc.INVEST_PAGE_RETRY_MAX_ROUNDS
+        # Only the asked exit produced denial evidence; the starved exit is
+        # reported as skipped, never as a denial.
+        assert [item["scope"] for item in error.evidence] == [
+            tyc.investment_scope(ROUTES[0])
+        ]
+        [skipped] = error.skipped
+        assert skipped["scope"] == tyc.investment_scope(starved)
+        assert skipped["reason"] == "budget_deferred"
+        assert skipped["asked_before"] is False
+        assert sum(sleeps) >= tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        [terminal] = terminal_events(caplog)
+        assert terminal["reason"] == "retry_budget_exhausted"
+        assert terminal["complete"] is False
+        assert terminal["skipped"][0]["reason"] == "budget_deferred"
+    finally:
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_growing_exit_set_terminates_at_the_hard_cap(
+    setup, monkeypatch, caplog
+):
+    clock, sleeps = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+    routes = MANY_ROUTES[:1]
+    async def handler(request):
+        return httpx.Response(200, json=DENY)
+
+    source = provider(handler, sent)
+    source._proxy_routes = list(routes)
+
+    async def grow(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.now += seconds
+        candidate = f"http://user:secret@grow-{len(source._proxy_routes)}.invalid:80"
+        if candidate not in source._proxy_routes:
+            source._proxy_routes.append(candidate)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(tyc, "_invest_sleep", grow)
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        error = caught.value
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        assert error.elapsed_seconds >= tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        assert error.rounds <= tyc.INVEST_PAGE_RETRY_MAX_ROUNDS
+        assert len(source._proxy_routes) > len(routes)
+        # Every current exit is classified as either denied evidence or an
+        # explicit skip. The newest exit was added during the final backoff and
+        # is reported as not_asked instead of being silently dropped.
+        all_scopes = {tyc.investment_scope(route) for route in source._proxy_routes}
+        assert {
+            item["scope"] for item in error.evidence
+        } | {
+            item["scope"] for item in error.skipped
+        } == all_scopes
+        assert any(
+            item["reason"] == "not_asked" and item["asked_before"] is False
+            for item in error.skipped
+        )
+        [terminal] = terminal_events(caplog)
+        assert terminal["reason"] == "retry_budget_exhausted"
+        assert terminal["complete"] is False
+    finally:
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_recent_window_uses_absolute_time_not_same_round(
+    setup, monkeypatch
+):
+    clock, sleeps = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+
+    async def handler(request):
+        return httpx.Response(200, json=DENY)
+
+    source = provider(handler, sent)
+    calls = 0
+
+    async def long_first_sleep(seconds: float) -> None:
+        nonlocal calls
+        # Advance beyond the observation window once, without attempting a
+        # round, so the first denial history becomes stale.
+        extra = tyc.INVEST_PAGE_DENIAL_RECENT_SECONDS + 100 if calls == 0 else 0.0
+        calls += 1
+        sleeps.append(seconds + extra)
+        clock.now += seconds + extra
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(tyc, "_invest_sleep", long_first_sleep)
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        error = caught.value
+        # Old same-round logic terminated after two rounds. The absolute
+        # 10-minute window trims the first denials, so a third full round is
+        # required before "persistent" is proven.
+        assert error.reason == "denials_persistent"
+        assert error.complete is True
+        assert error.rounds == 3
+        assert sleeps[0] > tyc.INVEST_PAGE_DENIAL_RECENT_SECONDS
+    finally:
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_transport_error_is_bounded_without_page_loop(setup, caplog):
+    sent: list[tuple[str, dict]] = []
+
+    async def handler(request):
+        raise httpx.ConnectError("fixture connection reset", request=request)
+
+    source = provider(handler, sent)
+    try:
+        with pytest.raises(tyc.ProviderError):
+            await source.investments("101")
+        # The generic transport retry is bounded by provider.retries; it never
+        # enters the denial page loop or the 8-round/30-minute budget.
+        assert len(sent) <= source.retries + 1
+        attempts = events(caplog)
+        assert attempts and all(event["outcome"] == "transport_error" for event in attempts)
+        assert not terminal_events(caplog)
     finally:
         await source.close()
 

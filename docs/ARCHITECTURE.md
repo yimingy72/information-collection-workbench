@@ -34,7 +34,7 @@
 
 `POST /settings/manual-proxies/batch-import` 校验文本 / JSON 并批量插入，数据库唯一键跳过重复而不覆盖原行；响应只含新增 / 重复 / 无效数量及脱敏错误。`batch-delete` 仅按所选 UUID 删除代理，不删除预算历史。两个入口均位于 `/api/v1` 下。
 
-企业数据源按出口隔离客户端：天眼查的 `_clients[route]` 为每条出口持有一个 `AsyncClient`，请求前先选出口、再用该出口的 client 发送，投资预算票与既有冷却以同一出口为键；处于冷却的出口会被新请求跳过。保留既有50/min规划预算及账本。搜索遇到裸302004、明确登录、HTTP401/403 仍抛不可重试异常并停止本次调用。投资页把这四类响应视为本页在该出口的拒绝：`_InvestmentPageState` 记录轮次和逐出口证据，`_send` 在等待 allocation lock 前写本页暂停并冷却出口，`_request_investment` 随即换下一个可用出口；整轮被拒后按60秒起、翻倍到600秒退避重排，直到成功、任务取消，或全部当前 tyc_ok 出口在本页连续两轮（10分钟观察窗）都拒绝才抛 `TianyanchaInvestmentPageExhausted`。429保留完整Retry-After（含HTTP日期和超过900秒的等待），本次调用停止；拒绝不伪造配额连击或成功。不能把整份路由列表交给 `ProxyPoolTransport`：它在内部轮询所有出口，记账出口与实际出包出口会不一致。
+企业数据源按出口隔离客户端：天眼查的 `_clients[route]` 为每条出口持有一个 `AsyncClient`，请求前先选出口、再用该出口的 client 发送，投资预算票与既有冷却以同一出口为键；处于冷却的出口会被新请求跳过。保留既有50/min规划预算及账本。搜索遇到裸302004、明确登录、HTTP401/403 仍抛不可重试异常并停止本次调用。投资页把这四类响应视为本页在该出口的拒绝：`_InvestmentPageState` 记录轮次和逐出口证据，`_send` 在等待 allocation lock 前写本页暂停并冷却出口，`_request_investment` 随即换下一个可用出口；整轮被拒后按60秒起、翻倍到600秒退避重排。页面最多执行8个有请求轮次或30分钟墙钟（先到先算）；只有每个当前 tyc_ok 出口在本页最近10分钟内都有至少两次明确拒绝才以 `denials_persistent` 结束，否则上限到期以 `retry_budget_exhausted` 结束并明确标记证据不完整。`TianyanchaInvestmentPageExhausted` 携带逐出口拒绝证据与 `skipped` 列表，后者列出被419 / 冷却 / 预算挡住而未询问的出口、HTTP状态、原因和是否曾经询问；被跳过出口不计作拒绝证据。429保留完整Retry-After（含HTTP日期和超过900秒的等待），本次调用停止；拒绝不伪造配额连击或成功。不能把整份路由列表交给 `ProxyPoolTransport`：它在内部轮询所有出口，记账出口与实际出包出口会不一致。
 
 子域名各来源按所选区域使用检测成功的手动代理，HTTP 探测使用同一手动池；客户端（`ProxyPoolTransport`：每入口最多 8 条连接、60 秒 keepalive，连接失败冷却 15 秒，只在已配置池内恢复，429 不触发传输层轮换）；不再先直连再代理兜底。DNS 验证使用系统解析器。
 
@@ -193,6 +193,6 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 
 ICP 消费器在输入、缓存恢复、主体队列、车道、路由、适配器请求和完整结果持久化边界记录单调时钟 span；YMICP 在共享页面预算进入 operation 的边界记录等待及 operation/释放耗时。不增加表或 SQL，不改变调度和租约释放路径。
 
-AnonymousTianyancha 把投资拒绝保存在单页请求的 `_InvestmentPageState`：`paused` 是该页当前轮已拒绝的出口，`denials` 是跨轮证据（时间、匿名 scope、HTTP 状态、errorCode、文案哈希、连续次数），`attempts` 是已付票的物理尝试数。拒绝在等待 allocation lock 之前先写本页暂停并冷却出口，尚在队列、未领取预算票的同页分配会看到暂停而停止；已进入预算领取的分配先完成。每轮只从当前 verified 出口中各尝试一次，整轮拒绝后退避 60/120/240/480/600 秒再重排；页面在成功、取消/租约丢失、或全部 tyc_ok 出口连续两轮（最近10分钟内）拒绝前不会结束。终态同时写 `tyc_investment_page_terminal` 结构化证据；暂停和证据不写数据库、不影响搜索/ICP或其它 provider 实例。
+AnonymousTianyancha 把投资拒绝保存在单页请求的 `_InvestmentPageState`：`paused` 是该页当前轮已拒绝的出口，`denials` 保存每个出口最近10分钟内的拒绝时间戳、匿名 scope、真实 HTTP 状态、errorCode、文案哈希和累计次数，`asked` / `skipped` 记录实际付票询问与因419、投资冷却或预算而未询问的出口及原因，`attempts` 是已付票的物理尝试数。拒绝在等待 allocation lock 之前先写本页暂停并冷却出口，尚在队列、未领取预算票的同页分配会看到暂停而停止；已进入预算领取的分配先完成。拒绝路径每出口每轮至多询问一次，整轮拒绝后退避 60/120/240/480/600 秒再重排；传输/5xx 的通用重试仍受 provider retries 上界。每页最多8个有请求轮次或30分钟墙钟，先到先算；到顶按 `retry_budget_exhausted` 结束并列出跳过出口，不能把它写成“全部出口拒绝”。终态同时写 `tyc_investment_page_terminal` 结构化证据（reason、complete、拒绝证据、skipped）；暂停和证据不写数据库、不影响搜索/ICP或其它 provider 实例。
 
 ICP 失败后的备用入口探测/预热由现有激活任务统一管理；失败页先释放本地入口并允许重试已就绪入口，不再同步等待备用认证完成。共享页面租约、物理预算、认证及退避规则保持，任务结束或取消时回收备用激活。

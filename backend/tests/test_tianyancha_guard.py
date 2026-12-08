@@ -153,7 +153,7 @@ async def test_bare_302004_retries_every_exit_then_proves_exhaustion(monkeypatch
         with pytest.raises(tianyancha.TianyanchaInvestmentPageExhausted) as error:
             await provider.investments("1")
         message = str(error.value)
-        assert "302004" in message and "重试" in message and "拒绝" in message
+        assert "600 秒" in message and "拒绝" in message
         assert "配额" not in message and "登录" not in message
         assert error.value.error_code == "302004"
         assert sent == routes + routes
