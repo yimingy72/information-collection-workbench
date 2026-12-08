@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
+  Alert,
   App,
   Button,
   Drawer,
@@ -10,6 +11,7 @@ import {
   Space,
   Switch,
   Table,
+  Tooltip,
 } from "antd";
 import type { TableProps } from "antd";
 import {
@@ -25,10 +27,33 @@ import {
   listHunterQueries,
   updateHunterQuery,
 } from "../api";
-import { LoadError, Pill, errorText, number } from "./ui";
+import { CopyCell, LoadError, Pill, errorText, number } from "./ui";
 import { formatDate } from "../formatters";
 import { useResource } from "../hooks/useResource";
-import type { HunterBalance, HunterQuery, HunterQueryValues } from "../types";
+import type {
+  HunterBalance,
+  HunterQuery,
+  HunterQueryValues,
+} from "../types";
+
+/**
+ * The backend PUT endpoint uses Pydantic `extra="forbid"` and only accepts
+ * these five writable fields. Never spread the view row here: `id`, `running`,
+ * `last_run_at`, ... would turn a simple on/off toggle into a 422.
+ */
+export const hunterQueryPayload = (
+  row: Pick<HunterQuery, "syntax" | "label" | "page_size" | "pages">,
+  enabled: boolean,
+): HunterQueryValues => ({
+  syntax: row.syntax,
+  label: row.label,
+  page_size: row.page_size,
+  pages: row.pages,
+  enabled,
+});
+
+export const hunterEgressLabel = (egress?: string | null) =>
+  egress === "direct" ? "本机直连" : egress === "proxy" ? "代理池" : "以服务端配置为准";
 
 export function HunterRules() {
   const { message } = App.useApp();
@@ -37,6 +62,7 @@ export function HunterRules() {
   const [busy, setBusy] = useState<string>();
   const [balance, setBalance] = useState<HunterBalance>();
   const [error, setError] = useState<string>();
+  const retryAction = useRef<(() => void) | undefined>(undefined);
   const operate = async (key: string, action: () => Promise<unknown>) => {
     setBusy(key);
     setError(undefined);
@@ -45,6 +71,36 @@ export function HunterRules() {
       void resource.reload();
     } catch (error) {
       setError(errorText(error));
+      retryAction.current = () => void operate(key, action);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+  const toggle = async (row: HunterQuery, enabled: boolean) => {
+    const payload = hunterQueryPayload(row, enabled);
+    const patch = (next: boolean) =>
+      resource.setData((current) =>
+        current
+          ? {
+              ...current,
+              items: current.items.map((item) =>
+                item.id === row.id ? { ...item, enabled: next } : item,
+              ),
+            }
+          : current,
+      );
+    setBusy(row.id);
+    setError(undefined);
+    patch(enabled);
+    try {
+      await updateHunterQuery(row.id, payload);
+      message.success(enabled ? "规则已启用，自动调度按计划消耗额度" : "规则已停用");
+    } catch (error) {
+      patch(!enabled);
+      const text = `切换启用失败：${errorText(error)}`;
+      setError(text);
+      message.error(text);
+      retryAction.current = () => void toggle(row, enabled);
     } finally {
       setBusy(undefined);
     }
@@ -52,20 +108,24 @@ export function HunterRules() {
   const columns: TableProps<HunterQuery>["columns"] = [
     {
       title: "名称 / Hunter 语法",
-      width: 430,
+      width: 360,
       render: (_, row) => (
-        <div>
+        <div style={{ minWidth: 0 }}>
           <strong>{row.label || "未命名规则"}</strong>
-          <code className="hunter-syntax">{row.syntax}</code>
+          <div style={{ marginTop: 4, minWidth: 0 }}>
+            <CopyCell value={row.syntax} displayValue={row.syntax} mono />
+          </div>
           {row.last_error && (
-            <small className="field-error">{row.last_error}</small>
+            <Tooltip title={row.last_error}>
+              <small className="field-error truncate">{row.last_error}</small>
+            </Tooltip>
           )}
         </div>
       ),
     },
     {
       title: "页数 × 每页",
-      width: 120,
+      width: 100,
       align: "right",
       render: (_, row) => (
         <span className="numeric">
@@ -74,8 +134,8 @@ export function HunterRules() {
       ),
     },
     {
-      title: "最近命中 / total",
-      width: 140,
+      title: "最近命中 / 总数",
+      width: 120,
       align: "right",
       render: (_, row) => (
         <span className="numeric">
@@ -86,7 +146,7 @@ export function HunterRules() {
     {
       title: "最近拉取",
       dataIndex: "last_run_at",
-      width: 150,
+      width: 128,
       render: (value: string) => (
         <span className="numeric secondary">
           {formatDate(value).slice(5, 16)}
@@ -95,31 +155,28 @@ export function HunterRules() {
     },
     {
       title: "启用",
-      width: 80,
+      width: 64,
       render: (_, row) => (
         <Switch
           checked={row.enabled}
           size="small"
           disabled={!!busy}
-          aria-label={`启用规则 ${row.label}`}
-          onChange={(enabled) =>
-            void operate(row.id, () =>
-              updateHunterQuery(row.id, { ...row, enabled }),
-            )
-          }
+          aria-label={`${row.enabled ? "停用" : "启用"}规则 ${row.label || row.syntax.slice(0, 12)}`}
+          onChange={(enabled) => void toggle(row, enabled)}
         />
       ),
     },
     {
       title: "操作",
-      width: 190,
+      width: 96,
+      fixed: "right",
       render: (_, row) => (
         <Space size={2}>
           <Button
             size="small"
             type="text"
             icon={<EditOutlined />}
-            aria-label="编辑语法"
+            aria-label={`编辑规则 ${row.label || "未命名规则"}`}
             onClick={() => setEditor(row)}
           />
           <Popconfirm
@@ -131,7 +188,7 @@ export function HunterRules() {
               danger
               size="small"
               icon={<DeleteOutlined />}
-              aria-label="删除语法"
+              aria-label={`删除规则 ${row.label || "未命名规则"}`}
               disabled={!!busy}
             />
           </Popconfirm>
@@ -142,12 +199,7 @@ export function HunterRules() {
   return (
     <>
       <div className="table-toolbar">
-        <div>
-          <h2 className="inline-heading">Hunter 既有规则</h2>
-          <p className="muted">
-            与子域名源中心共用同一 Hunter Key；既有自动调度会消耗查询额度。授权清单更新不执行这些规则。
-          </p>
-        </div>
+        <h2 className="inline-heading">Hunter 既有规则</h2>
         <Space>
           <Button
             icon={<WalletOutlined />}
@@ -176,10 +228,13 @@ export function HunterRules() {
             {balance.configured ? "已配置共享 Key" : "尚未配置 Key"}
           </Pill>
           <span>
+            出口模式 <b>{hunterEgressLabel(balance.egress)}</b>
+          </span>
+          <span>
             免费剩余 <b>{number(balance.rest_free_point)}</b>
           </span>
           <span>
-            每日免费 <b>{number(balance.day_free_point)}</b>
+            当日免费额度 <b>{number(balance.day_free_point)}</b>
           </span>
           <span>
             权益剩余 <b>{number(balance.rest_equity_point)}</b>
@@ -187,10 +242,29 @@ export function HunterRules() {
         </div>
       )}
       <p className="table-inline-note">
-        余额仅在点击时查询。
         <a href="#subdomain-sources">前往 Hunter 密钥配置 →</a>
       </p>
-      {error && <LoadError message={error} retry={() => setError(undefined)} />}
+      {error && (
+        <Alert
+          type="error"
+          showIcon
+          title={error}
+          action={
+            <Button
+              size="small"
+              onClick={() => {
+                const action = retryAction.current;
+                setError(undefined);
+                action?.();
+              }}
+            >
+              重试
+            </Button>
+          }
+          closable
+          onClose={() => setError(undefined)}
+        />
+      )}
       {resource.error && (
         <LoadError
           message={resource.error}
@@ -202,8 +276,20 @@ export function HunterRules() {
         dataSource={resource.data?.items ?? []}
         columns={columns}
         loading={resource.loading}
-        scroll={{ x: 1100 }}
+        scroll={{ x: 868 }}
+        tableLayout="fixed"
         pagination={{ defaultPageSize: 20 }}
+        expandable={{
+          columnWidth: 28,
+          expandedRowRender: (row) => (
+            <pre
+              className="hunter-syntax"
+              style={{ margin: 0, whiteSpace: "pre-wrap" }}
+            >
+              {row.syntax}
+            </pre>
+          ),
+        }}
       />
       {editor && (
         <Drawer
@@ -223,12 +309,21 @@ export function HunterRules() {
                     page_size: 10,
                     enabled: true,
                   }
-                : editor
+                : hunterQueryPayload(editor, editor.enabled)
             }
             onFinish={(values: HunterQueryValues) =>
               void operate("save", async () => {
-                if (editor === "new") await createHunterQuery(values);
-                else await updateHunterQuery(editor.id, values);
+                const payload = hunterQueryPayload(
+                  {
+                    syntax: values.syntax,
+                    label: values.label ?? "",
+                    page_size: Number(values.page_size),
+                    pages: Number(values.pages),
+                  },
+                  Boolean(values.enabled),
+                );
+                if (editor === "new") await createHunterQuery(payload);
+                else await updateHunterQuery(editor.id, payload);
                 setEditor(undefined);
                 message.success("语法已保存");
               })

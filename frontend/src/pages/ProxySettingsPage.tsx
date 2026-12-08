@@ -8,12 +8,17 @@ import {
   Pill,
   number,
 } from "../components/ui";
-import { ProxyNodes } from "../components/ProxyNodes";
+import { ProxyNodes, proxySourceLabel } from "../components/ProxyNodes";
 import { ProxyChannels } from "../components/ProxyChannels";
 import { HunterRules } from "../components/HunterRules";
 import { ProxyPolicy } from "../components/ProxyPolicy";
 import { ProxyInventory } from "../components/ProxyInventory";
-import { getProxyInventoryStatus, listProxySourceRuns } from "../api";
+import {
+  getProxyInventoryStatus,
+  getSettings,
+  listProxyPool,
+  listProxySourceRuns,
+} from "../api";
 import { formatDate } from "../formatters";
 import { useResource } from "../hooks/useResource";
 import type { ProxyHealth, ProxyInventoryMode, ProxySourceRun } from "../types";
@@ -24,6 +29,42 @@ function settingsSection(route: string) {
     ? section
     : undefined;
 }
+
+export const proxyRunStatusLabels: Record<string, string> = {
+  succeeded: "完成",
+  partial: "部分完成",
+  failed: "失败",
+  running: "运行中",
+  queued: "排队中",
+  done: "完成",
+};
+
+export const proxyRunPhaseLabels: Record<string, string> = {
+  done: "完成",
+  probing: "测活中",
+  fetching: "拉取中",
+  starting: "启动中",
+  queued: "排队中",
+  publishing: "写库中",
+  inventory_add: "新增授权清单内节点",
+  inventory_recheck: "复查授权清单内已有节点",
+};
+
+export const proxyRunStatusLabel = (status?: string | null) =>
+  (status && proxyRunStatusLabels[status]) || status || "—";
+
+export const proxyRunPhaseLabel = (phase?: string | null) =>
+  (phase && proxyRunPhaseLabels[phase]) || phase || "—";
+
+/** Human readable scope: inventory actions plus dictionary-mapped sources. */
+export const proxyRunScopeLabel = (run: ProxySourceRun) => {
+  if (run.phase?.startsWith("inventory_"))
+    return proxyRunPhaseLabel(run.phase);
+  const sources = run.source_ids?.length
+    ? run.source_ids.map((id) => proxySourceLabel(id)).join(" / ")
+    : "来源未记录";
+  return `既有来源任务 · ${sources}`;
+};
 
 export default function ProxySettingsPage({
   health,
@@ -42,6 +83,21 @@ export default function ProxySettingsPage({
   const [revision, setRevision] = useState(0);
   const runs = useResource(listProxySourceRuns);
   const inventory = useResource(getProxyInventoryStatus);
+  const counts = useResource(
+    async () => {
+      const [settingsView, pool] = await Promise.all([
+        getSettings(),
+        listProxyPool({ limit: 1 }),
+      ]);
+      return {
+        notice: settingsView.proxy_pool_notice,
+        poolTotal: pool.total,
+        dead: pool.counts?.dead ?? 0,
+        manualTotal: settingsView.manual_proxies.length,
+      };
+    },
+    [revision],
+  );
   useEffect(() => {
     const section = settingsSection(route);
     if (section) {
@@ -58,38 +114,73 @@ export default function ProxySettingsPage({
   const changed = () => {
     onHealthChange();
     void runs.reload();
+    void counts.reload();
   };
+  const poolTotal = counts.data?.poolTotal;
+  const manualTotal = counts.data?.manualTotal;
   return (
     <div className="page proxies-page">
-      <PageHeading
-        eyebrow="NETWORK INFRASTRUCTURE"
-        title="代理池"
-        description="查看节点与近期更新，按运维预配置的服务端授权清单同步。"
-      />
+      <PageHeading title="代理池" />
       <section className="panel proxy-health-panel">
         <HealthBar health={health} compact />
+        <div
+          style={{
+            marginTop: 12,
+            fontSize: 11,
+            color: "var(--secondary)",
+            display: "flex",
+            flexWrap: "wrap",
+            gap: "6px 18px",
+          }}
+        >
+          <span>
+            持久池 <b>{number(poolTotal)}</b>
+          </span>
+          <span>
+            手动 <b>{number(manualTotal)}</b>
+          </span>
+          <span>
+            全池可路由 <b>{number(health?.routable)}</b>
+          </span>
+        </div>
+        {counts.data?.notice && health?.ready === 0 && (
+          <Alert
+            style={{ marginTop: 12 }}
+            type="warning"
+            showIcon
+            title="代理池不可用"
+            description={counts.data.notice}
+          />
+        )}
+        {counts.error && (
+          <LoadError
+            message={counts.error}
+            retry={() => void counts.reload()}
+          />
+        )}
       </section>
       <section className="panel proxy-workspace">
         <div className="table-toolbar">
-          <div>
-            <h2 className="inline-heading">代理节点</h2>
-            <p className="muted">
-              刷新列表只读取已保存数据；同步只处理服务端只读授权清单，无需重复填写节点。
-            </p>
-          </div>
+          <h2 className="inline-heading">代理节点</h2>
           <Button icon={<SettingOutlined />} onClick={() => setSettings(true)}>
             来源与调度设置
           </Button>
         </div>
-        <Alert
-          type={inventory.data?.enabled ? "success" : "info"}
-          showIcon
-          title={inventory.data?.enabled ? `服务端授权清单 · ${inventory.data.count ?? 0} 个节点` : "清单同步默认关闭 / 仅限本地管理通道"}
-          description={inventory.error ?? inventory.data?.message ?? "正在读取管理通道状态"}
-        />
+        {inventory.data?.enabled ? (
+          <Alert
+            type="success"
+            showIcon
+            title={`服务端授权清单 · ${number(inventory.data.count)} 个节点`}
+            description={
+              inventory.error ?? inventory.data.message ?? "管理通道可用"
+            }
+          />
+        ) : null}
         <ProxyNodes
           inventoryEnabled={inventory.data?.enabled === true}
           refreshKey={revision}
+          poolTotal={poolTotal}
+          manualTotal={manualTotal}
           onHealthChange={changed}
           onInventory={setMode}
         />
@@ -98,7 +189,6 @@ export default function ProxySettingsPage({
         <div className="table-toolbar">
           <div>
             <h2 className="inline-heading">近期更新结果</h2>
-            <p className="muted">授权清单操作与既有来源任务，最近 10 次。</p>
           </div>
           <Button onClick={() => void runs.reload()} loading={runs.loading}>
             刷新运行记录
@@ -118,11 +208,7 @@ export default function ProxySettingsPage({
               title: "操作 / 范围",
               render: (_, run) => (
                 <div>
-                  {run.phase?.startsWith("inventory_")
-                    ? run.phase === "inventory_add"
-                      ? "新增授权清单内节点"
-                      : "复查授权清单内已有节点"
-                    : `既有来源任务 · ${run.source_ids?.join(" / ") ?? "来源未记录"}`}
+                  {proxyRunScopeLabel(run)}
                   <small className="block muted">
                     {formatDate(run.started_at)}
                   </small>
@@ -138,18 +224,12 @@ export default function ProxySettingsPage({
                       ? "danger"
                       : run.status === "partial"
                         ? "warning"
-                        : run.status === "succeeded"
+                        : ["succeeded", "done"].includes(run.status)
                           ? "success"
                           : "info"
                   }
                 >
-                  {{
-                    succeeded: "完成",
-                    partial: "部分完成",
-                    failed: "失败",
-                    running: "运行中",
-                    queued: "排队中",
-                  }[run.status] ?? run.status}
+                  {proxyRunStatusLabel(run.status)}
                 </Pill>
               ),
             },
@@ -179,8 +259,7 @@ export default function ProxySettingsPage({
                   ? run.summary.errors.join("；")
                   : "") ||
                 run.message ||
-                run.phase ||
-                "—",
+                proxyRunPhaseLabel(run.phase),
             },
           ]}
         />
@@ -226,6 +305,7 @@ export default function ProxySettingsPage({
           onSaved={() => {
             setRevision((n) => n + 1);
             changed();
+            void inventory.reload();
           }}
         />
       )}

@@ -13,10 +13,10 @@ import {
   Skeleton,
   Space,
   Switch,
+  Tooltip,
 } from "antd";
 import {
   ApiOutlined,
-  CheckCircleOutlined,
   ExportOutlined,
   ExperimentOutlined,
   LockOutlined,
@@ -42,6 +42,11 @@ import { formatDate } from "../formatters";
 import { useResource } from "../hooks/useResource";
 import type { SourceTest, SubdomainSource } from "../types";
 
+/** The API may return per-source decryption failures in a later revision. */
+type SourceWithDiagnostics = SubdomainSource & {
+  credential_error?: string | null;
+};
+
 const proxyLabels: Record<string, string> = {
   pool: "全局池",
   cn_pool: "国内池",
@@ -57,8 +62,54 @@ const testLabels: Record<string, string> = {
   unsupported: "不支持",
   unknown: "未知",
 };
+
+/** Readable labels for backend `blocked_reason` values. */
+export const blockedReasonLabels: Record<string, string> = {
+  not_configured: "缺密钥",
+  proxy_unavailable: "缺可用代理",
+  disabled: "已停用",
+  retired: "已退役",
+};
+
+export const blockedReasonLabel = (reason?: string | null) =>
+  (reason && blockedReasonLabels[reason]) || (reason ? `不可用：${reason}` : "");
+
 const httpSource = (source: SubdomainSource) =>
   source.network_transport !== "system_dns";
+const isRetired = (source: SubdomainSource) =>
+  source.availability === "retired" || source.blocked_reason === "retired";
+
+const proxyModeOf = (
+  source: SubdomainSource,
+  mode?: string | null,
+): string => {
+  const requested = mode || source.proxy_mode;
+  return requested === "direct" ? "pool" : requested || "pool";
+};
+
+export const poolAvailability = (
+  source: SubdomainSource,
+  proxyPools: Record<string, { available_count: number }>,
+  mode?: string | null,
+) =>
+  httpSource(source)
+    ? (proxyPools[proxyModeOf(source, mode)]?.available_count ?? 0)
+    : 0;
+
+/** Why the row-level test button is disabled, with an actionable reason. */
+export const sourceTestBlocker = (
+  source: SubdomainSource & { credential_error?: string | null },
+  available: number,
+): string | undefined => {
+  if (isRetired(source)) return "历史来源已退役，不能测试或派发";
+  if (source.auth_mode === "required" && !source.configured)
+    return "缺少密钥；展开配置填写 Key 后即可测试";
+  if (source.credential_error)
+    return "保存的密钥无法解密；请清空并重新配置密钥";
+  if (httpSource(source) && available === 0)
+    return "当前代理池没有可用入口；请先到代理池添加并检测代理";
+  return undefined;
+};
 
 function TestResult({ result }: { result: SourceTest }) {
   const checks = [
@@ -112,12 +163,12 @@ function TestResult({ result }: { result: SourceTest }) {
 
 function SourceConfiguration({
   source,
-  available,
+  proxyPools,
   onUpdate,
   onClose,
 }: {
-  source: SubdomainSource;
-  available: number;
+  source: SourceWithDiagnostics;
+  proxyPools: Record<string, { available_count: number }>;
   onUpdate: (source: SubdomainSource) => void;
   onClose: () => void;
 }) {
@@ -128,6 +179,9 @@ function SourceConfiguration({
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<SourceTest>();
+  const [hideLastTest, setHideLastTest] = useState(false);
+  const watchedMode = Form.useWatch("proxy_mode", form);
+  const available = poolAvailability(current, proxyPools, watchedMode);
   const credentials = () =>
     Object.fromEntries(
       current.credential_fields.flatMap((field) => {
@@ -154,7 +208,7 @@ function SourceConfiguration({
     });
   };
   const update = (next: SubdomainSource) => {
-    setCurrent(next);
+    setCurrent(next as SourceWithDiagnostics);
     onUpdate(next);
   };
   const handleError = async (error: unknown) => {
@@ -172,6 +226,7 @@ function SourceConfiguration({
     } else setError(errorText(error));
   };
   const save = async () => {
+    if (!dirty) return;
     try {
       await form.validateFields();
     } catch {
@@ -192,7 +247,9 @@ function SourceConfiguration({
         .filter((field) => field.secret)
         .forEach((field) => form.setFieldValue(field.name, undefined));
       setDirty(false);
-      message.success("配置已安全保存");
+      setResult(undefined);
+      setHideLastTest(true);
+      message.success("配置已安全保存，请重新测试以验证新凭证");
     } catch (error) {
       await handleError(error);
     } finally {
@@ -217,6 +274,7 @@ function SourceConfiguration({
           : {}),
       });
       setResult(response);
+      setHideLastTest(false);
     } catch (error) {
       await handleError(error);
     } finally {
@@ -233,7 +291,9 @@ function SourceConfiguration({
         .filter((field) => field.secret)
         .forEach((field) => form.setFieldValue(field.name, undefined));
       setDirty(false);
-      message.success("已清空保存的密钥");
+      setResult(undefined);
+      setHideLastTest(true);
+      message.success("已清空保存的密钥，可重新配置");
     } catch (error) {
       await handleError(error);
     } finally {
@@ -241,6 +301,7 @@ function SourceConfiguration({
     }
   };
   const noProxy = httpSource(current) && available === 0;
+  const testBlocker = sourceTestBlocker(current, available);
   return (
     <Drawer
       title={
@@ -259,9 +320,7 @@ function SourceConfiguration({
       styles={{ body: { padding: 24 } }}
     >
       <div className="drawer-intro">
-        <span className="eyebrow">SOURCE INTEGRATION</span>
         <h2>连接 {current.name}</h2>
-        <p>{current.description}</p>
       </div>
       <div className="source-application">
         <div>
@@ -272,7 +331,7 @@ function SourceConfiguration({
                 ? "已配密钥"
                 : "待配置 Key"}
           </Pill>
-          <span className="muted">版本 {current.revision}</span>
+          <span className="muted">配置版本 {current.revision}</span>
         </div>
         {(current.key_url || current.homepage) && (
           <a
@@ -293,7 +352,27 @@ function SourceConfiguration({
           type="info"
           showIcon
           title="与代理池共用同一 Hunter API Key"
-          description="保存或清空会同时影响子域名采集与 Hunter 代理拉取。Hunter 固定使用国内代理池。"
+          description="保存或清空会同时影响采集与 Hunter 拉取；出口以服务端配置为准。"
+        />
+      )}
+      {current.credential_error && (
+        <Alert
+          type="warning"
+          showIcon
+          title="保存的密钥无法解密"
+          description={
+            <div>
+              <p>{current.credential_error}</p>
+              <Popconfirm
+                title="清空此源保存的密钥？"
+                onConfirm={() => void clear()}
+              >
+                <Button danger size="small" loading={busy === "clear"}>
+                  清空并重配密钥
+                </Button>
+              </Popconfirm>
+            </div>
+          }
         />
       )}
       <Form
@@ -303,14 +382,17 @@ function SourceConfiguration({
         initialValues={{
           ...current.public_values,
           enabled: current.enabled,
-          proxy_mode:
-            current.proxy_mode === "direct" ? "pool" : current.proxy_mode,
+          proxy_mode: proxyModeOf(current),
         }}
         onValuesChange={() => setDirty(true)}
         className="source-config-form"
       >
         <Form.Item name="enabled" label="参与后续扫描" valuePropName="checked">
-          <Switch checkedChildren="已启用" unCheckedChildren="已停用" />
+          <Switch
+            checkedChildren="已启用"
+            unCheckedChildren="已停用"
+            aria-label={`${current.name} 参与后续扫描`}
+          />
         </Form.Item>
         {current.credential_fields.map((field) => (
           <Form.Item
@@ -321,11 +403,6 @@ function SourceConfiguration({
                 {field.label}{" "}
                 {field.secret && <LockOutlined className="muted" />}
               </span>
-            }
-            extra={
-              field.secret
-                ? "已保存的密钥不会回显；显隐按钮仅作用于本次新输入。"
-                : field.help
             }
             rules={[
               {
@@ -353,7 +430,7 @@ function SourceConfiguration({
               <Input
                 type={field.input_type === "email" ? "email" : "text"}
                 autoComplete="off"
-                placeholder={field.help}
+                placeholder={`输入${field.label}`}
               />
             )}
           </Form.Item>
@@ -362,11 +439,6 @@ function SourceConfiguration({
           <Form.Item
             name="proxy_mode"
             label="HTTP 代理策略"
-            extra={
-              current.id === "hunter"
-                ? "Hunter 仅通过已检测成功的国内代理入口访问。"
-                : "所有业务 HTTP 必须使用代理池；失败时仅在池内恢复。"
-            }
             rules={[
               { required: true, message: "请选择代理池" },
               {
@@ -379,12 +451,15 @@ function SourceConfiguration({
           >
             <Select
               disabled={current.id === "hunter"}
+              aria-label={`${current.name} HTTP 代理策略`}
               options={(current.allowed_proxy_modes.length
                 ? current.allowed_proxy_modes
                 : ["pool"]
               ).map((value) => ({
                 value,
-                label: proxyLabels[value] ?? value,
+                label: `${proxyLabels[value] ?? value}（可用 ${number(
+                  proxyPools[value]?.available_count ?? 0,
+                )}）`,
                 disabled: value === "direct",
               }))}
             />
@@ -396,20 +471,26 @@ function SourceConfiguration({
           </div>
         )}
       </Form>
-      <div className="configuration-budget">
-        <strong>系统限额保护</strong>
-        <p>检测与业务请求共享代理预算和冷却。保存配置不会重置限额。</p>
-      </div>
+      {httpSource(current) && (
+        <p className="field-help">
+          当前所选代理池可用 {number(available)} 个入口。
+        </p>
+      )}
       {noProxy && (
         <Alert
           type="warning"
           showIcon
-          title="暂无可用代理，请先在代理池添加并检测"
+          title={
+            <span>
+              当前所选代理池暂无可用入口，请先到{" "}
+              <a href="#proxies">代理池</a> 检测。
+            </span>
+          }
         />
       )}
-      {(result || current.last_test) && (
+      {(result || (!hideLastTest && current.last_test)) && (
         <div className="configuration-test">
-          <h3>最近检测结果</h3>
+          <h3>{result ? "本次测试结果" : "最近检测结果"}</h3>
           <TestResult result={result ?? current.last_test!} />
         </div>
       )}
@@ -438,17 +519,30 @@ function SourceConfiguration({
           </Button>
         </Popconfirm>
         <Space>
-          <Button
-            disabled={!!busy || noProxy}
-            loading={busy === "test"}
-            onClick={() => void test()}
+          <Tooltip
+            title={
+              testBlocker ??
+              (dirty
+                ? "先用当前表单值测试，不会保存"
+                : "测试已保存的配置")
+            }
           >
-            测试当前配置
-          </Button>
+            <span>
+              <Button
+                disabled={!!busy || noProxy || !!testBlocker}
+                loading={busy === "test"}
+                aria-label={`测试 ${current.name} 当前配置`}
+                onClick={() => void test()}
+              >
+                测试当前配置
+              </Button>
+            </span>
+          </Tooltip>
           <Button
             type="primary"
-            disabled={!!busy}
+            disabled={!dirty || !!busy}
             loading={busy === "save"}
+            aria-label={`保存 ${current.name} 配置`}
             onClick={() => void save()}
           >
             保存配置
@@ -466,16 +560,35 @@ export default function SubdomainSourcesPage() {
   const [keyword, setKeyword] = useState("");
   const [configuredOnly, setConfiguredOnly] = useState(false);
   const [abnormalOnly, setAbnormalOnly] = useState(false);
-  const [selected, setSelected] = useState<SubdomainSource>();
+  const [selected, setSelected] = useState<SourceWithDiagnostics>();
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
   const [results, setResults] = useState<Record<string, SourceTest>>({});
-  const items = resource.data?.items ?? [];
-  const available = resource.data?.proxy_pools.pool?.available_count ?? 0;
+  const items = (resource.data?.items ?? []) as SourceWithDiagnostics[];
+  const proxyPools = resource.data?.proxy_pools ?? {};
   const supported = items.filter(
-    (source) =>
-      !["check", "brute"].includes(source.category),
+    (source) => !["check", "brute"].includes(source.category),
   );
+  const dnsSources = items.filter((source) =>
+    ["check", "brute"].includes(source.category),
+  );
+  const enabledCount = supported.filter((source) => source.enabled).length;
+  const available = proxyPools.pool?.available_count ?? 0;
+  const keyBroken = /SUBDOMAIN_CREDENTIALS_KEY|主密钥|凭证.*密钥/i.test(
+    resource.error ?? "",
+  );
+  const testableIds = items
+    .filter((source) => {
+      const availableForSource = poolAvailability(source, proxyPools);
+      return (
+        source.enabled &&
+        !isRetired(source) &&
+        (source.auth_mode !== "required" || source.configured) &&
+        !source.credential_error &&
+        (!httpSource(source) || availableForSource > 0)
+      );
+    })
+    .map((source) => source.id);
   const filtered = useMemo(
     () =>
       items.filter((source) => {
@@ -500,7 +613,8 @@ export default function SubdomainSourcesPage() {
         if (
           abnormalOnly &&
           !(source.last_test && !source.last_test.ok) &&
-          !source.blocked_reason
+          !source.blocked_reason &&
+          !source.credential_error
         )
           return false;
         return `${source.name} ${source.description}`
@@ -516,7 +630,9 @@ export default function SubdomainSourcesPage() {
         ? {
             ...current,
             items: current.items.map((source) =>
-              source.id === next.id ? next : source,
+              source.id === next.id
+                ? { ...next, credential_error: undefined }
+                : source,
             ),
           }
         : current,
@@ -539,15 +655,10 @@ export default function SubdomainSourcesPage() {
     }
   };
   const batch = async () => {
-    const enabled = items.filter(
-      (source) => source.enabled,
-    );
-    if (!enabled.length) return;
+    if (!testableIds.length) return;
     setBatchBusy(true);
     try {
-      const response = await testSourceBatch(
-        enabled.map((source) => source.id),
-      );
+      const response = await testSourceBatch(testableIds);
       setResults((current) => ({
         ...current,
         ...Object.fromEntries(
@@ -569,31 +680,40 @@ export default function SubdomainSourcesPage() {
   return (
     <div className="page sources-page">
       <PageHeading
-        eyebrow="SOURCE INTEGRATIONS"
         title="子域名源与密钥"
-        description="连接可靠的情报来源。密钥安全保存，每个源的能力与状态清晰可见。"
         actions={
-          <Button
-            type="primary"
-            icon={<ExperimentOutlined />}
-            loading={batchBusy}
-            disabled={
-              !available ||
-              !items.some((source) => source.enabled)
+          <Tooltip
+            title={
+              testableIds.length
+                ? "仅测试当前可运行的已启用源；DNS 源不需要代理"
+                : "没有可测试的已启用源：请先配置密钥或可用代理"
             }
-            onClick={() => void batch()}
           >
-            一键批量检测已启用源
-          </Button>
+            <span>
+              <Button
+                type="primary"
+                icon={<ExperimentOutlined />}
+                loading={batchBusy}
+                disabled={!testableIds.length}
+                aria-label="一键批量检测已启用源"
+                onClick={() => void batch()}
+              >
+                一键批量检测已启用源
+              </Button>
+            </span>
+          </Tooltip>
         }
       />
       <div className="metric-strip source-metrics">
         <div>
-          <span>已启用数据源</span>
+          <span>已启用采集源</span>
           <strong>
-            {supported.filter((source) => source.enabled).length}
+            {enabledCount}
             <small> / {supported.length}</small>
           </strong>
+          <em>
+            另含 {dnsSources.length} 个 DNS/轻探源 · 共 {items.length} 个源
+          </em>
         </div>
         <div>
           <span>已配密钥源</span>
@@ -671,6 +791,7 @@ export default function SubdomainSourcesPage() {
                 size="small"
                 checked={configuredOnly}
                 onChange={setConfiguredOnly}
+                aria-label="仅显示已配置的数据源"
               />{" "}
               仅已配置
             </label>
@@ -679,18 +800,42 @@ export default function SubdomainSourcesPage() {
                 size="small"
                 checked={abnormalOnly}
                 onChange={setAbnormalOnly}
+                aria-label="仅显示异常的数据源"
               />{" "}
               仅异常
             </label>
           </Space>
-          <span className="muted">{filtered.length} 个源</span>
+          <span className="muted">
+            {filtered.length} / {items.length} 个源
+          </span>
         </div>
-        {resource.error && (
-          <LoadError
-            message={resource.error}
-            retry={() => void resource.reload()}
-          />
-        )}
+        {resource.error &&
+          (keyBroken ? (
+            <Alert
+              type="warning"
+              showIcon
+              title="子域名凭证主密钥未配置或格式无效"
+              description={
+                <div style={{ fontSize: 12, lineHeight: 1.8 }}>
+                  <p>
+                    请为 API 与 worker 配置相同的 SUBDOMAIN_CREDENTIALS_KEY
+                    （或 SUBDOMAIN_CREDENTIALS_KEY_FILE），重启服务后重试。
+                  </p>
+                  <p>
+                    主密钥缺失时所有源都无法解密；这不是单个来源的密钥损坏，无需逐个清空。
+                  </p>
+                  <Button size="small" onClick={() => void resource.reload()}>
+                    重新加载源目录
+                  </Button>
+                </div>
+              }
+            />
+          ) : (
+            <LoadError
+              message={resource.error}
+              retry={() => void resource.reload()}
+            />
+          ))}
         {resource.loading && !resource.data ? (
           <div className="directory-loading">
             <Skeleton active paragraph={{ rows: 8 }} />
@@ -698,17 +843,13 @@ export default function SubdomainSourcesPage() {
         ) : (
           filtered.map((source) => {
             const result = results[source.id] ?? source.last_test;
-            const sourceAvailable =
-              source.proxy_mode === "cn_pool"
-                ? (resource.data?.proxy_pools.cn_pool?.available_count ?? 0)
-                : source.proxy_mode === "overseas_pool"
-                  ? (resource.data?.proxy_pools.overseas_pool
-                      ?.available_count ?? 0)
-                  : available;
-            const noProxy = httpSource(source) && sourceAvailable === 0;
+            const sourceAvailable = poolAvailability(source, proxyPools);
+            const blocker = sourceTestBlocker(source, sourceAvailable);
+            const reason = blockedReasonLabel(source.blocked_reason);
+            const retired = isRetired(source);
             return (
               <div
-                className="source-row"
+                className={`source-row${retired ? " retired-source" : ""}`}
                 key={source.id}
               >
                 <span className="source-avatar">
@@ -723,19 +864,75 @@ export default function SubdomainSourcesPage() {
                   <p>
                     {source.description}
                   </p>
+                  {reason && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        display: "flex",
+                        gap: 8,
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <Pill tone={retired ? "neutral" : "warning"}>{reason}</Pill>
+                      {source.blocked_reason === "not_configured" && (
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0, height: "auto", fontSize: 11 }}
+                          onClick={() => setSelected(source)}
+                        >
+                          去配置
+                        </Button>
+                      )}
+                      {source.blocked_reason === "proxy_unavailable" && (
+                        <a href="#proxies" style={{ fontSize: 11 }}>
+                          去代理池
+                        </a>
+                      )}
+                      {source.credential_error && (
+                        <Button
+                          size="small"
+                          type="link"
+                          danger
+                          style={{ padding: 0, height: "auto", fontSize: 11 }}
+                          onClick={() => setSelected(source)}
+                        >
+                          去修复密钥
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {!reason && source.credential_error && (
+                    <div style={{ marginTop: 6 }}>
+                      <Button
+                        size="small"
+                        type="link"
+                        danger
+                        style={{ padding: 0, height: "auto", fontSize: 11 }}
+                        onClick={() => setSelected(source)}
+                      >
+                        去修复密钥
+                      </Button>
+                    </div>
+                  )}
                 </div>
                 <div className="source-auth">
                   <Pill
                     tone={
                       source.auth_mode !== "required"
-                          ? "neutral"
+                        ? "neutral"
+                        : source.credential_error
+                          ? "danger"
                           : source.configured
                             ? "success"
                             : "warning"
                     }
                   >
                     {source.auth_mode !== "required"
-                        ? "免密"
+                      ? "免密"
+                      : source.credential_error
+                        ? "密钥不可读"
                         : source.configured
                           ? "已配密钥"
                           : "待配置 Key"}
@@ -744,7 +941,7 @@ export default function SubdomainSourcesPage() {
                 <div className="source-transport">
                   <span className="soft-label">
                     {httpSource(source)
-                      ? (proxyLabels[source.proxy_mode] ?? "代理池")
+                      ? (proxyLabels[proxyModeOf(source)] ?? "代理池")
                       : "系统 DNS"}
                   </span>
                 </div>
@@ -773,57 +970,71 @@ export default function SubdomainSourcesPage() {
                     </span>
                   )}
                 </div>
-                <Switch
-                  size="small"
-                  checked={source.enabled}
-                  disabled={busyIds.has(source.id) || batchBusy}
-                  loading={busyIds.has(source.id)}
-                  aria-label={`启用 ${source.name}`}
-                  onChange={(enabled) =>
-                    void operate(source.id, async () =>
-                      update(await saveSource(source, { enabled })),
-                    )
+                <Tooltip
+                  title={
+                    retired
+                      ? "历史来源不可启用或派发"
+                      : source.enabled
+                        ? "停用此来源"
+                        : "启用此来源"
                   }
-                />
-                <Space size={6}>
-                  <Popover
-                    trigger="click"
-                    content={
-                      result ? (
-                        <TestResult result={result} />
-                      ) : (
-                        <span className="muted">点击后显示检测结果</span>
-                      )
-                    }
-                  >
-                    <Button
+                >
+                  <span>
+                    <Switch
                       size="small"
-                      disabled={
-                        noProxy ||
-                        batchBusy ||
-                        (source.auth_mode === "required" && !source.configured)
-                      }
+                      checked={source.enabled}
+                      disabled={busyIds.has(source.id) || batchBusy || retired}
                       loading={busyIds.has(source.id)}
-                      onClick={() =>
-                        void operate(source.id, async () => {
-                          const result = await testSource(source.id, {
-                            mode:
-                              source.auth_mode === "required"
-                                ? "credentials"
-                                : "connectivity",
-                          });
-                          setResults((current) => ({
-                            ...current,
-                            [source.id]: result,
-                          }));
-                        })
+                      aria-label={`${source.enabled ? "停用" : "启用"} ${source.name}`}
+                      onChange={(enabled) =>
+                        void operate(source.id, async () =>
+                          update(await saveSource(source, { enabled })),
+                        )
                       }
-                    >
-                      测试
-                    </Button>
-                  </Popover>
+                    />
+                  </span>
+                </Tooltip>
+                <Space size={6}>
+                  <Tooltip title={blocker ?? "测试当前已保存配置"}>
+                    <span>
+                      <Popover
+                        trigger="click"
+                        content={
+                          result ? (
+                            <TestResult result={result} />
+                          ) : (
+                            <span className="muted">点击后显示检测结果</span>
+                          )
+                        }
+                      >
+                        <Button
+                          size="small"
+                          disabled={!!blocker || batchBusy}
+                          loading={busyIds.has(source.id)}
+                          aria-label={`测试 ${source.name}`}
+                          onClick={() =>
+                            void operate(source.id, async () => {
+                              const result = await testSource(source.id, {
+                                mode:
+                                  source.auth_mode === "required"
+                                    ? "credentials"
+                                    : "connectivity",
+                              });
+                              setResults((current) => ({
+                                ...current,
+                                [source.id]: result,
+                              }));
+                            })
+                          }
+                        >
+                          测试
+                        </Button>
+                      </Popover>
+                    </span>
+                  </Tooltip>
                   <Button
                     size="small"
+                    aria-label={`配置 ${source.name}`}
                     onClick={() => setSelected(source)}
                   >
                     配置
@@ -850,10 +1061,7 @@ export default function SubdomainSourcesPage() {
         )}
         <div className="directory-footnote">
           <LockOutlined />
-          <span>
-            已保存密钥永不回显。HTTP 走已验证代理池，DNS
-            使用系统解析器；候选必须 DNS 验证后入库。
-          </span>
+          <span>密钥不回显 · HTTP 走代理池 · DNS 用系统解析器</span>
           <span>目录 {resource.data?.catalog_version ?? "—"}</span>
         </div>
       </div>
@@ -861,11 +1069,7 @@ export default function SubdomainSourcesPage() {
         <SourceConfiguration
           key={selected.id}
           source={selected}
-          available={
-            selected.proxy_mode === "cn_pool"
-              ? (resource.data?.proxy_pools.cn_pool?.available_count ?? 0)
-              : available
-          }
+          proxyPools={proxyPools}
           onUpdate={update}
           onClose={() => setSelected(undefined)}
         />
