@@ -78,6 +78,8 @@ http://[2001:db8::1]:8080
 | 入口预热 | 有实时 ICP 查询时，worker 对可用入口调用 YMICP `POST /internal/warmup`（JSL + 验证码写入会话池）；仍走 SharedIcpLimiter / HTTP 预算，失败不阻断查询 |
 | 预热流水线 | 预热与查询同时开始：哪个入口先热就先投递企业，剩余入口在后台继续预热；不再等全部入口热完。`ICP_WARMUP_CONCURRENCY` 默认 4 |
 | 入口存活探测 | 车道分配前对每个出口做一次 TCP + 工信部首页探测；探测并发 `ICP_PROBE_CONCURRENCY` 默认 20（1～64），不占用预热槽位。73 个出口原 4 并发实测约 100 秒，默认 20 并发预期约 20 秒，不再让首条 ICP 查询等 100 秒 |
+| 运行中容量刷新 | 每 `ICP_RUNTIME_ROUTE_REFRESH_SECONDS`（默认 30 秒）或容量不足时，用轻量 `get_proxy_runtime_config` 重读入口资格；新增符合 ICP 资格的手动 / 持久入口在原有 probe / warmup 通过后加入剩余主体。删除、禁用或撤销只停止该入口的新派发，在途页面按原规则收尾；旧入口的预算标识、已用计数、间隔、租约、健康和冷却不清零。健康按出口 URL 保留：scope 变化或删除后再加入不会把旧 `dead` 直接复活；重加不等于恢复，仍走既有恢复探测。scope 延迟切换以最新快照为准：页面在途期间 old→new→old 回切会撤回 stale pending，release 不会套用已过期的 new。 |
+| 入口激活重试 | 未验证入口首次 probe 因共享预算 / 瞬态连接失败时，按 15 / 30 秒有界退避（尊重适配器 Retry-After / 共享冷却），单任务最多尝试 3 次；明确 401 / 403 / 407、无效配置和 SOCKS4 不重试，且该停止状态跨普通刷新 / 删除再加入保留。入口识别以 route + budget scope + 生命周期代次校验；probe / warmup 只对捕获时的身份写入 ready，scope 变化、撤销或重加后的旧异步结果失效，新身份重新 probe。warmup 明确启用时，新增 / 重加 / scope 变化入口只在 on_lane_ready 或 warmup 完成后才可选；已验证入口一次 probe 失败仍按原行为继续使用。 |
 | 失败补查 | 主队列和轮内重试结束后，仍失败的主体再跑一整轮（`ICP_COMPANY_RETRY_ROUNDS`，默认 1，0 关闭），优先落在未失败入口的新代次会话上；两轮都失败才计入 partial 并写「二轮重试仍失败」 |
 | 主体最终状态 | 每个主体落库 pending / complete（有记录）/ zero（明确无备案）/ failed（含原因）；可按 run_id 统计总数与各状态计数，补查成功后旧状态被覆盖 |
 | 冷热观测 | `icp_page_result` / `icp_page_fetch` / `icp_warmup_*` 记录 `page_kind`（cold/warm）、认证年龄、剩余有效期、uses、续期标记与分段耗时；响应可带脱敏 `diagnostics` |
@@ -319,6 +321,7 @@ npm run build
 | `PROXY_PROBE_DOMESTIC_FALLBACK` / `PROXY_PROBE_DOMESTIC_TARGET_HOST` / `PROXY_PROBE_DOMESTIC_TARGET_PORT` | true / `beian.miit.gov.cn` / 443 | 海外目标失败后的独立国内连通分支；通过后才进入 ICP / TYC 检测，不代表已通过备案业务 |
 | `MANUAL_TYC_RECHECK_SECONDS` / `MANUAL_TYC_RECHECK_JITTER_SECONDS` | 21600 / 1800 | 手动入口后台 TYC 复检基线 6 小时，加每入口最多 30 分钟确定性抖动；429 仍按 Retry-After |
 | `ICP_CONCURRENCY` / `ICP_GLOBAL_MAX_INFLIGHT` / `ICP_WARMUP_CONCURRENCY` / `ICP_WARMUP_TIMEOUT_SECONDS` | 256 / 0 / 4 / 30 | 本地安全上限 / 跨进程容量（0 按健康池自动）/ 预热并发 / 超时；每入口预算不变 |
+| `ICP_RUNTIME_ROUTE_REFRESH_SECONDS` | 30（1～300） | 运行中重读轻量代理资格的快照间隔；只在有积压时触发，新增/撤销入口仍走既有 probe / warmup 和共享预算 |
 | `ICP_LANE_ADAPTIVE` / `ICP_LANE_COLD_RATIO_HIGH` / `ICP_LANE_COLD_RATIO_LOW` / `ICP_LANE_ADJUST_INTERVAL_SECONDS` / `ICP_LANE_WINDOW` | true / 0.30 / 0.10 / 30 / 50 | 按可避免 TTL 过期比例伸缩，排除 initial / uses / 未知慢页 |
 | `ICP_PAGE_TIMEOUT_SECONDS` / `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 30 / 28 / 28 | YMICP 硬超时必须低于后端页面超时；旧较大覆盖值自动钳制到后端上限减 2 秒 |
 | `ICP_RATE_LIMIT_MAX_PAUSES` / `PROXY_MAX_LATENCY_MS` / `HUNTER_DAILY_MAX_POINTS` | 6 / 8000 / 500 | 共享冷却恢复次数 / 主池候选延迟准入 / Hunter 每日累计预留上限 |
