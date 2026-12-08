@@ -1,15 +1,38 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Key } from "react";
-import { App, Button, Segmented, Space, Table, Tabs, Tooltip } from "antd";
+import {
+  App,
+  Button,
+  Input,
+  Popconfirm,
+  Segmented,
+  Select,
+  Space,
+  Table,
+  Tabs,
+  Tooltip,
+} from "antd";
 import type { TableProps } from "antd";
-import { ArrowRightOutlined, ReloadOutlined } from "@ant-design/icons";
+import {
+  ArrowRightOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+} from "@ant-design/icons";
 import { getIcpCompanies, retryIcpCompanies } from "../api";
-import { CopyCell, LoadError, Pill, errorText, isTerminal, number } from "./ui";
+import {
+  CopyCell,
+  LoadError,
+  Pill,
+  errorText,
+  isTerminal,
+  number,
+} from "./ui";
 import { TableFrame } from "./TableFrame";
 import { formatPercent, sourceTags } from "../formatters";
 import { useDebounce, useResource } from "../hooks/useResource";
 import type {
   IcpCompany,
+  IcpCompanies as IcpCompanyData,
   IcpRow,
   InvestmentRow,
   QueryView,
@@ -18,6 +41,64 @@ import type {
 import type { ScanSeed } from "./NewScanDrawer";
 
 type TreeRow = InvestmentRow & { key: string; children?: TreeRow[] };
+
+type SortState = { key: string; order: "ascend" | "descend" } | null;
+
+/** Include every visible field so duplicate licence rows cannot collide. */
+const icpRowKey = (row: IcpRow) =>
+  [
+    row.domain,
+    row.unit_name,
+    row.main_licence,
+    row.service_licence,
+    row.update_time,
+  ].join("\0");
+
+type SubjectFilter =
+  | "all"
+  | "found"
+  | "empty"
+  | "pending"
+  | "incomplete"
+  | "unknown";
+
+const SUBJECT_VIEW: Record<SubjectFilter, string> = {
+  all: "all",
+  found: "all",
+  empty: "empty",
+  pending: "pending",
+  incomplete: "pending",
+  unknown: "pending",
+};
+
+const LOCAL_SUBJECT_FILTERS = new Set<SubjectFilter>([
+  "found",
+  "pending",
+  "incomplete",
+  "unknown",
+]);
+
+const subjectMatches = (row: IcpCompany, filter: SubjectFilter) => {
+  if (filter === "found")
+    return row.status === "complete" && row.record_count > 0;
+  if (filter === "pending")
+    return row.status === "pending" || row.status === "running";
+  if (filter === "incomplete") return row.status === "incomplete";
+  if (filter === "unknown") return row.status === "unknown";
+  return true;
+};
+
+const classifyReason = (reason: string) => {
+  if (/预算|超时|timeout|deadline|time budget/i.test(reason))
+    return { label: "预算超时", tone: "warning" };
+  if (/创宇盾|盾|challenge|拦截|滑块/i.test(reason))
+    return { label: "创宇盾拦截", tone: "danger" };
+  if (/代理|proxy|egress|出口|429|409|冷却|cooldown/i.test(reason))
+    return { label: "代理异常", tone: "warning" };
+  if (/上游|总数|总\u00a0?数|不一致|5\d\d|接口|服务端|upstream|total/i.test(reason))
+    return { label: "上游异常", tone: "danger" };
+  return { label: "其他", tone: "neutral" };
+};
 
 function investmentTree(rows: InvestmentRow[]) {
   const outgoing = new Map<string, number[]>();
@@ -59,6 +140,38 @@ function investmentTree(rows: InvestmentRow[]) {
   return roots;
 }
 
+/** Local filters that need the complete (bounded) subject set, not one page. */
+async function loadAllSubjects(
+  runId: string,
+  view: string,
+  signal: AbortSignal,
+): Promise<IcpCompanyData> {
+  const items: IcpCompany[] = [];
+  let counts: IcpCompanyData["counts"] | undefined;
+  for (let offset = 0; offset < 4000; offset += 200) {
+    const response = await getIcpCompanies(
+      runId,
+      view,
+      offset / 200 + 1,
+      200,
+      signal,
+    );
+    counts = response.counts;
+    items.push(...response.items);
+    if (response.items.length < 200 || items.length >= response.total) break;
+  }
+  return {
+    items,
+    total: items.length,
+    counts: counts ?? {
+      all_count: 0,
+      pending_count: 0,
+      empty_count: 0,
+      found_count: 0,
+    },
+  };
+}
+
 function IcpCompanies({
   run,
   onRetry,
@@ -67,18 +180,37 @@ function IcpCompanies({
   onRetry: (run: Run) => void;
 }) {
   const { message } = App.useApp();
-  const [view, setView] = useState("all");
+  const [filter, setFilter] = useState<SubjectFilter>("all");
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(20);
   const [selected, setSelected] = useState<Key[]>([]);
   const [busy, setBusy] = useState(false);
   const progress = useDebounce(run.progress, 1500);
+  const localMode = LOCAL_SUBJECT_FILTERS.has(filter);
+  const view = SUBJECT_VIEW[filter];
   const data = useResource(
-    () => getIcpCompanies(run.id, view, page, size),
-    [run.id, run.status, progress, view, page, size],
+    async (signal) =>
+      localMode
+        ? loadAllSubjects(run.id, view, signal)
+        : getIcpCompanies(run.id, view, page, size, signal),
+    [run.id, run.status, progress, view, localMode, page, size],
   );
   const counts = data.data?.counts;
   const running = !isTerminal(run.status);
+  const filtered = useMemo(
+    () =>
+      localMode
+        ? (data.data?.items ?? []).filter((row) => subjectMatches(row, filter))
+        : (data.data?.items ?? []),
+    [data.data?.items, filter, localMode],
+  );
+  const total = localMode ? filtered.length : (data.data?.total ?? 0);
+  const rows = localMode
+    ? filtered.slice((page - 1) * size, page * size)
+    : (data.data?.items ?? []);
+  useEffect(() => {
+    if (total > 0 && (page - 1) * size >= total) setPage(1);
+  }, [page, size, total]);
   const retry = async (names?: string[]) => {
     setBusy(true);
     try {
@@ -91,31 +223,23 @@ function IcpCompanies({
       setBusy(false);
     }
   };
+  const defaultTargets =
+    (counts?.pending_count ?? 0) +
+    (counts?.zero_state_count ?? counts?.empty_count ?? 0);
+  const targetCount = selected.length || defaultTargets;
   const columns: TableProps<IcpCompany>["columns"] = [
     {
       title: "公司主体",
       dataIndex: "company_name",
-      width: 300,
+      width: 260,
       render: (value: string) => <CopyCell value={value} />,
     },
     {
       title: "核验状态",
-      width: 145,
-      render: (_, row) => (
-        <Pill
-          tone={
-            row.status === "complete"
-              ? row.record_count
-                ? "success"
-                : "neutral"
-              : row.status === "incomplete"
-                ? "warning"
-                : row.status === "running"
-                  ? "info"
-                  : "neutral"
-          }
-        >
-          {row.status === "complete"
+      width: 140,
+      render: (_, row) => {
+        const label =
+          row.status === "complete"
             ? row.record_count
               ? "有备案"
               : "明确无备案"
@@ -124,14 +248,34 @@ function IcpCompanies({
               : row.status === "unknown"
                 ? "历史待核验"
                 : row.status === "running"
-                  ? "查询中"
-                  : "排队查询中"}
-        </Pill>
-      ),
+                  ? running
+                    ? "查询中"
+                    : "已中断/未查"
+                  : running
+                    ? "排队查询中"
+                    : "已中断/未查";
+        return (
+          <Pill
+            tone={
+              row.status === "complete"
+                ? row.record_count
+                  ? "success"
+                  : "neutral"
+                : row.status === "incomplete"
+                  ? "warning"
+                  : row.status === "running"
+                    ? "info"
+                    : "neutral"
+            }
+          >
+            {label}
+          </Pill>
+        );
+      },
     },
     {
-      title: "已获取 / 官网 total",
-      width: 160,
+      title: "已获取 / 官网总数",
+      width: 145,
       align: "right",
       render: (_, row) => (
         <span className="numeric">
@@ -142,88 +286,144 @@ function IcpCompanies({
     {
       title: "完整性证据",
       dataIndex: "reason",
-      ellipsis: true,
-      render: (value: string, row) => (
-        <Tooltip title={value}>
-          <span className="secondary">
-            {value ||
-              (row.status === "complete"
-                ? row.from_cache
-                  ? "完整缓存，已核对总数"
-                  : "已核对官网 total"
-                : "等待完整性核验")}
-          </span>
-        </Tooltip>
-      ),
+      render: (value: string, row) => {
+        if (row.status === "incomplete" && value) {
+          const reason = classifyReason(value);
+          return (
+            <Tooltip title={value}>
+              <span className={`reason-tag reason-${reason.tone}`}>
+                {reason.label}
+              </span>
+            </Tooltip>
+          );
+        }
+        const fallback =
+          row.status === "incomplete"
+            ? "查询未完成（原因未记录）"
+            : row.status === "complete"
+              ? row.from_cache
+                ? "完整缓存，已核对官网总数"
+                : "已核对官网总数"
+              : row.status === "unknown"
+                ? "历史任务缺少核验证据"
+                : running
+                  ? "等待查询"
+                  : "已中断/未查";
+        return (
+          <Tooltip title={value}>
+            <span className="secondary">{value || fallback}</span>
+          </Tooltip>
+        );
+      },
     },
     {
       title: "操作",
-      width: 90,
+      width: 84,
+      align: "right",
       render: (_, row) => (
-        <Button
-          type="link"
-          size="small"
+        <Popconfirm
+          title={`补查「${row.company_name}」？`}
+          description="将新建一个补查任务并消耗查询额度，原始结果保留。"
+          onConfirm={() => void retry([row.company_name])}
           disabled={running || busy}
-          onClick={() => void retry([row.company_name])}
         >
-          补查
-        </Button>
+          <Button type="link" size="small" disabled={running || busy}>
+            补查
+          </Button>
+        </Popconfirm>
       ),
+    },
+  ];
+  const chips: {
+    key: SubjectFilter;
+    label: string;
+    count?: number;
+    tone: string;
+  }[] = [
+    { key: "all", label: "全部主体", count: counts?.all_count, tone: "neutral" },
+    {
+      key: "found",
+      label: "有备案",
+      count: counts?.complete_state_count,
+      tone: "success",
+    },
+    {
+      key: "empty",
+      label: "明确无备案",
+      count: counts?.zero_state_count ?? counts?.empty_count,
+      tone: "neutral",
+    },
+    {
+      key: "pending",
+      label: "排队查询中",
+      count: counts?.pending_state_count,
+      tone: "info",
+    },
+    {
+      key: "incomplete",
+      label: "不完整",
+      count: counts?.failed_state_count,
+      tone: "warning",
+    },
+    {
+      key: "unknown",
+      label: "历史待核验",
+      count: counts?.unknown_state_count,
+      tone: "neutral",
     },
   ];
   return (
     <>
-      <div className="subject-counts">
-        <Pill tone="success">
-          有备案 {number(counts?.complete_state_count)}
-        </Pill>
-        <Pill>
-          明确无备案 {number(counts?.zero_state_count ?? counts?.empty_count)}
-        </Pill>
-        <Pill tone="info">
-          排队查询中 {number(counts?.pending_state_count)}
-        </Pill>
-        <Pill tone="warning">不完整 {number(counts?.failed_state_count)}</Pill>
-        <Pill>历史待核验 {number(counts?.unknown_state_count)}</Pill>
+      <div className="subject-counts" role="group" aria-label="主体状态筛选">
+        {chips.map((chip) => (
+          <button
+            key={chip.key}
+            className={`subject-chip${filter === chip.key ? " active" : ""}`}
+            aria-pressed={filter === chip.key}
+            onClick={() => {
+              setFilter(chip.key);
+              setPage(1);
+              setSelected([]);
+            }}
+          >
+            <i className={`health-${chip.tone === "success" ? "success" : chip.tone === "warning" ? "warning" : chip.tone === "info" ? "info" : "neutral"}`} />
+            {chip.label}
+            <b>{number(chip.count ?? 0)}</b>
+          </button>
+        ))}
       </div>
-      <div className="table-toolbar">
-        <Segmented
-          value={view}
-          options={[
-            { label: "全部主体", value: "all" },
-            { label: "未查到", value: "missing" },
-            { label: "待补查", value: "pending" },
-            { label: "无备案", value: "empty" },
-          ]}
-          onChange={(value) => {
-            setView(value);
-            setPage(1);
-            setSelected([]);
-          }}
-        />
+      <div className="subject-toolbar">
+        <span className="secondary">
+          点击状态芯片即可筛选；补查会新建任务并保留原始结果。
+        </span>
         <Space>
           <Button
             icon={<ReloadOutlined />}
             onClick={() => void data.reload()}
             aria-label="刷新主体列表"
           />
-          <Button
-            type="primary"
-            disabled={running}
-            loading={busy}
-            onClick={() =>
-              void retry(selected.length ? selected.map(String) : undefined)
-            }
+          <Popconfirm
+            title={`补查 ${targetCount} 家主体？`}
+            description="将新建一个补查任务并消耗查询额度；原始结果会完整保留。"
+            onConfirm={() => void retry(selected.length ? selected.map(String) : undefined)}
+            disabled={running || busy || targetCount === 0}
           >
-            {selected.length
-              ? `补查所选 ${selected.length} 家`
-              : "一键补查未查到的主体"}
-          </Button>
+            <Button
+              type="primary"
+              disabled={running || busy || targetCount === 0}
+              loading={busy}
+            >
+              {selected.length
+                ? `补查所选 ${selected.length} 家`
+                : `一键补查未查到的主体（${number(targetCount)} 家）`}
+            </Button>
+          </Popconfirm>
         </Space>
       </div>
       <p className="table-inline-note">
         {selected.length ? `已跨页选择 ${selected.length} 家主体。` : ""}
-        补查另建任务，保留原始结果；“明确无备案”仅指完整查询返回 0 条。
+        补查另建任务保留原始结果；“明确无备案”仅指完整查询返回 0 条。
+        {!running && " 任务已结束，未执行主体不再排队。"}
       </p>
       {data.error && (
         <LoadError message={data.error} retry={() => void data.reload()} />
@@ -232,7 +432,7 @@ function IcpCompanies({
         pagination={{
           current: page,
           pageSize: size,
-          total: data.data?.total ?? 0,
+          total,
           onChange: (next, nextSize) => {
             setPage(size === nextSize ? next : 1);
             setSize(nextSize);
@@ -242,15 +442,22 @@ function IcpCompanies({
         <Table<IcpCompany>
           rowKey="company_name"
           columns={columns}
-          dataSource={data.data?.items ?? []}
+          dataSource={rows}
           loading={data.loading}
           pagination={false}
-          scroll={{ x: 980 }}
+          scroll={{ x: 900 }}
           rowSelection={{
             selectedRowKeys: selected,
             onChange: setSelected,
             preserveSelectedRowKeys: true,
             getCheckboxProps: () => ({ disabled: running }),
+          }}
+          locale={{
+            emptyText: (
+              <div className="table-empty">
+                <p>当前筛选下暂无主体记录</p>
+              </div>
+            ),
           }}
         />
       </TableFrame>
@@ -271,29 +478,137 @@ export function CollectionResults({
   const [tree, setTree] = useState(false);
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(20);
-  const [domains, setDomains] = useState<Key[]>([]);
+  const [selectedRows, setSelectedRows] = useState<Key[]>([]);
+  const domains = useMemo(
+    () => [
+      ...new Set(
+        query.icp_records
+          .filter((row) => selectedRows.includes(icpRowKey(row)))
+          .map((row) => row.domain)
+          .filter(Boolean),
+      ),
+    ],
+    [query.icp_records, selectedRows],
+  );
+  const [icpKeyword, setIcpKeyword] = useState("");
+  const [investKeyword, setInvestKeyword] = useState("");
+  const [holdingFilter, setHoldingFilter] = useState("all");
+  const [depthFilter, setDepthFilter] = useState("all");
+  const [icpSort, setIcpSort] = useState<SortState>(null);
+  const [investSort, setInvestSort] = useState<SortState>(null);
+  const icpTerm = useDebounce(icpKeyword, 150).trim().toLowerCase();
+  const investTerm = useDebounce(investKeyword, 150).trim().toLowerCase();
+  const initialTab = useRef(true);
+
+  // Show the tab that actually has data instead of an empty ICP table on a
+  // task whose enterprise results arrived first.
+  useEffect(() => {
+    if (!initialTab.current) return;
+    if (!query.icp_records.length && query.investments.length) {
+      setTab("investment");
+      initialTab.current = false;
+    } else if (query.icp_records.length || query.investments.length) {
+      initialTab.current = false;
+    }
+  }, [query.icp_records.length, query.investments.length]);
+
+  const filteredIcp = useMemo(() => {
+    const rows = query.icp_records.filter((row) => {
+      if (!icpTerm) return true;
+      return [
+        row.domain,
+        row.unit_name,
+        row.main_licence,
+        row.service_licence,
+        row.nature_name,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(icpTerm);
+    });
+    if (!icpSort) return rows;
+    return [...rows].sort((a, b) => {
+      const left = String(a[icpSort.key as keyof IcpRow] ?? "");
+      const right = String(b[icpSort.key as keyof IcpRow] ?? "");
+      const result = left.localeCompare(right, "zh-CN");
+      return icpSort.order === "descend" ? -result : result;
+    });
+  }, [query.icp_records, icpTerm, icpSort]);
+
+  const filteredInvestments = useMemo(() => {
+    const rows = query.investments.filter((row) => {
+      if (
+        investTerm &&
+        !`${row.parent_name} ${row.child_name} ${row.source}`
+          .toLowerCase()
+          .includes(investTerm)
+      )
+        return false;
+      const holding = Number(row.holding_percent);
+      if (holdingFilter !== "all") {
+        if (!Number.isFinite(holding)) return false;
+        if (holdingFilter === "100" && holding < 100) return false;
+        if (holdingFilter !== "100" && holding < Number(holdingFilter))
+          return false;
+      }
+      if (depthFilter !== "all") {
+        if (depthFilter === "3" && row.depth < 3) return false;
+        if (depthFilter !== "3" && row.depth !== Number(depthFilter))
+          return false;
+      }
+      return true;
+    });
+    if (!investSort) return rows;
+    return [...rows].sort((a, b) => {
+      if (investSort.key === "holding_percent" || investSort.key === "depth") {
+        const left = Number(a[investSort.key] ?? 0);
+        const right = Number(b[investSort.key] ?? 0);
+        return investSort.order === "descend" ? right - left : left - right;
+      }
+      const left = String(a[investSort.key as keyof InvestmentRow] ?? "");
+      const right = String(b[investSort.key as keyof InvestmentRow] ?? "");
+      const result = left.localeCompare(right, "zh-CN");
+      return investSort.order === "descend" ? -result : result;
+    });
+  }, [query.investments, investTerm, holdingFilter, depthFilter, investSort]);
+
   const treeData = useMemo(
-    () => (tree ? investmentTree(query.investments) : []),
-    [tree, query.investments],
+    () => (tree ? investmentTree(filteredInvestments) : []),
+    [tree, filteredInvestments],
   );
   const investments: TableProps<InvestmentRow>["columns"] = [
     {
       title: tree ? "被投企业 / 股权层级" : "投资方",
       dataIndex: tree ? "child_name" : "parent_name",
-      width: 300,
+      key: tree ? "child_name" : "parent_name",
+      width: 270,
+      sorter: !tree,
+      sortOrder:
+        investSort?.key === (tree ? "child_name" : "parent_name")
+          ? investSort.order
+          : null,
       render: (value: string) => <CopyCell value={value} />,
     },
     {
       title: tree ? "投资方" : "被投企业",
       dataIndex: tree ? "parent_name" : "child_name",
-      width: 300,
+      key: tree ? "parent_name" : "child_name",
+      width: 270,
+      sorter: !tree,
+      sortOrder:
+        investSort?.key === (tree ? "parent_name" : "child_name")
+          ? investSort.order
+          : null,
       render: (value: string) => <CopyCell value={value} />,
     },
     {
       title: "直接持股",
       dataIndex: "holding_percent",
-      width: 110,
+      key: "holding_percent",
+      width: 100,
       align: "right",
+      sorter: !tree,
+      sortOrder: investSort?.key === "holding_percent" ? investSort.order : null,
       render: (value: number | string | null) => (
         <span className="numeric">{formatPercent(value)}</span>
       ),
@@ -301,14 +616,18 @@ export function CollectionResults({
     {
       title: "深度",
       dataIndex: "depth",
-      width: 90,
+      key: "depth",
+      width: 80,
       align: "right",
+      sorter: !tree,
+      sortOrder: investSort?.key === "depth" ? investSort.order : null,
       render: (value: number) => <span className="numeric">{value} 层</span>,
     },
     {
       title: "来源",
       dataIndex: "source",
-      width: 130,
+      key: "source",
+      width: 120,
       render: (value: string) => (
         <span className="soft-label">{sourceTags(value).join("、")}</span>
       ),
@@ -316,34 +635,49 @@ export function CollectionResults({
   ];
   const records: TableProps<IcpRow>["columns"] = [
     {
-      title: "域名",
+      title: "域名 / 地址",
       dataIndex: "domain",
-      width: 200,
+      key: "domain",
+      width: 170,
+      sorter: true,
+      sortOrder: icpSort?.key === "domain" ? icpSort.order : null,
       render: (value: string) => <CopyCell value={value} mono />,
     },
     {
       title: "主办单位",
       dataIndex: "unit_name",
-      width: 250,
+      key: "unit_name",
+      width: 210,
+      sorter: true,
+      sortOrder: icpSort?.key === "unit_name" ? icpSort.order : null,
       render: (value: string) => <CopyCell value={value} />,
     },
     {
       title: "主体备案号",
       dataIndex: "main_licence",
-      width: 195,
+      key: "main_licence",
+      width: 145,
+      sorter: true,
+      sortOrder: icpSort?.key === "main_licence" ? icpSort.order : null,
       render: (value: string) => <CopyCell value={value} mono />,
     },
     {
       title: "服务备案号",
       dataIndex: "service_licence",
-      width: 200,
+      key: "service_licence",
+      width: 145,
+      sorter: true,
+      sortOrder: icpSort?.key === "service_licence" ? icpSort.order : null,
       render: (value: string) => <CopyCell value={value} mono />,
     },
-    { title: "单位性质", dataIndex: "nature_name", width: 110 },
+    { title: "单位性质", dataIndex: "nature_name", width: 90 },
     {
       title: "更新时间",
       dataIndex: "update_time",
-      width: 130,
+      key: "update_time",
+      width: 110,
+      sorter: true,
+      sortOrder: icpSort?.key === "update_time" ? icpSort.order : null,
       render: (value: string) => (
         <Tooltip title={value}>
           <span className="secondary numeric">
@@ -353,8 +687,20 @@ export function CollectionResults({
       ),
     },
   ];
-  const rows =
-    tab === "icp" ? query.icp_records : tree ? treeData : query.investments;
+  const total =
+    tab === "icp"
+      ? filteredIcp.length
+      : tree
+        ? treeData.length
+        : filteredInvestments.length;
+  const paged =
+    tab === "icp"
+      ? filteredIcp.slice((page - 1) * size, page * size)
+      : tree
+        ? treeData.slice((page - 1) * size, page * size)
+        : filteredInvestments.slice((page - 1) * size, page * size);
+  const icpEmpty = tab === "icp" && !filteredIcp.length;
+  const missingDomains = domains.length > 200;
   return (
     <section className="panel result-panel">
       <Tabs
@@ -389,99 +735,207 @@ export function CollectionResults({
         <IcpCompanies run={query.run} onRetry={onRetry} />
       ) : (
         <>
-          <div className="table-toolbar">
-            <span className="secondary">
-              {tab === "icp"
-                ? "备案完整性以主体状态与官网 total 核对为准"
-                : "每条关系保留直接持股比例与穿透深度"}
-            </span>
+          <div className="table-toolbar result-toolbar">
+            <div className="toolbar-filters">
+              {tab === "icp" ? (
+                <>
+                  <Input
+                    allowClear
+                    prefix={<SearchOutlined />}
+                    aria-label="搜索 ICP 备案"
+                    placeholder="搜索域名、主办单位、备案号"
+                    value={icpKeyword}
+                    onChange={(event) => {
+                      setIcpKeyword(event.target.value);
+                      setPage(1);
+                    }}
+                  />
+                  <span className="secondary toolbar-hint">
+                    已加载 {filteredIcp.length} /{" "}
+                    {query.icp_records.length} 条
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Input
+                    allowClear
+                    prefix={<SearchOutlined />}
+                    aria-label="搜索企业与股权"
+                    placeholder="搜索企业名称或来源"
+                    value={investKeyword}
+                    onChange={(event) => {
+                      setInvestKeyword(event.target.value);
+                      setPage(1);
+                    }}
+                  />
+                  <Select
+                    aria-label="持股范围"
+                    value={holdingFilter}
+                    options={[
+                      { label: "全部持股", value: "all" },
+                      { label: "≥20%", value: "20" },
+                      { label: "≥51%", value: "51" },
+                      { label: "全资 100%", value: "100" },
+                    ]}
+                    onChange={(value) => {
+                      setHoldingFilter(value);
+                      setPage(1);
+                    }}
+                  />
+                  <Select
+                    aria-label="穿透深度"
+                    value={depthFilter}
+                    options={[
+                      { label: "全部深度", value: "all" },
+                      { label: "1 层", value: "1" },
+                      { label: "2 层", value: "2" },
+                      { label: "≥3 层", value: "3" },
+                    ]}
+                    onChange={(value) => {
+                      setDepthFilter(value);
+                      setPage(1);
+                    }}
+                  />
+                  <Segmented
+                    options={[
+                      { label: "列表", value: false },
+                      { label: "树形层级", value: true },
+                    ]}
+                    value={tree}
+                    onChange={(value) => {
+                      setTree(value as boolean);
+                      setPage(1);
+                    }}
+                  />
+                </>
+              )}
+            </div>
             {tab === "icp" ? (
-              <Button
-                type="primary"
-                disabled={!domains.length || domains.length > 200}
-                icon={<ArrowRightOutlined />}
-                onClick={() =>
-                  onNewScan({ kind: "subdomain", domains: domains.map(String) })
+              <Tooltip
+                title={
+                  missingDomains
+                    ? `已选 ${domains.length} 个域名，单次最多 200 个`
+                    : undefined
                 }
               >
-                将所选 {domains.length} 个域名送入子域名扫描
-              </Button>
-            ) : (
-              <Segmented
-                options={[
-                  { label: "列表", value: false },
-                  { label: "树形层级", value: true },
-                ]}
-                value={tree}
-                onChange={(value) => {
-                  setTree(value as boolean);
-                  setPage(1);
-                }}
-              />
-            )}
+                <Button
+                  type="primary"
+                  disabled={!domains.length || missingDomains}
+                  icon={<ArrowRightOutlined />}
+                  onClick={() =>
+                    onNewScan({ kind: "subdomain", domains: domains.map(String) })
+                  }
+                >
+                  送入子域名扫描（{domains.length}）
+                </Button>
+              </Tooltip>
+            ) : null}
           </div>
-          <TableFrame
-            pagination={{
-              current: page,
-              pageSize: size,
-              total: rows.length,
-              onChange: (next, nextSize) => {
-                setPage(size === nextSize ? next : 1);
-                setSize(nextSize);
-              },
-            }}
-          >
-            {tab === "icp" ? (
-              <Table<IcpRow>
-                rowKey={(row) =>
-                  [row.domain, row.unit_name, row.service_licence].join("\0")
-                }
-                columns={records}
-                dataSource={query.icp_records.slice(
-                  (page - 1) * size,
-                  page * size,
-                )}
-                pagination={false}
-                scroll={{ x: 1120 }}
-                rowSelection={{
-                  selectedRowKeys: query.icp_records
-                    .filter((row) => domains.includes(row.domain))
-                    .map((row) =>
-                      [row.domain, row.unit_name, row.service_licence].join(
-                        "\0",
-                      ),
-                    ),
-                  onChange: (_, selectedRows) =>
-                    setDomains([
-                      ...new Set(
-                        selectedRows.map((row) => row.domain).filter(Boolean),
-                      ),
-                    ]),
-                  preserveSelectedRowKeys: true,
-                }}
-              />
-            ) : (
-              <Table<InvestmentRow>
-                rowKey={(row) =>
-                  "key" in row
-                    ? String(row.key)
-                    : [
-                        row.parent_name,
-                        row.child_name,
-                        row.depth,
-                        row.holding_percent,
-                      ].join("\0")
-                }
-                columns={investments}
-                dataSource={(tree ? treeData : query.investments).slice(
-                  (page - 1) * size,
-                  page * size,
-                )}
-                pagination={false}
-                scroll={{ x: 960 }}
-              />
-            )}
-          </TableFrame>
+          {tab === "icp" && domains.length > 0 && (
+            <div className={`selection-hint${missingDomains ? " over" : ""}`}>
+              <span>
+                已选 <b>{domains.length}</b> 个域名 · 上限 200
+                {missingDomains ? "，请减少后再送扫" : ""}
+              </span>
+              <Button
+                type="link"
+                size="small"
+                onClick={() => setSelectedRows([])}
+              >
+                清空选择
+              </Button>
+            </div>
+          )}
+          {icpEmpty ? (
+            <div className="table-empty icp-empty">
+              <p>
+                {icpTerm
+                  ? "当前搜索条件暂无 ICP 记录。"
+                  : "ICP 暂无可展示记录。"}
+              </p>
+              {query.investments.length > 0 && (
+                <Button
+                  type="link"
+                  onClick={() => {
+                    setTab("investment");
+                    setPage(1);
+                  }}
+                >
+                  企业与股权已有 {number(query.investments.length)} 条，查看股权结果 →
+                </Button>
+              )}
+            </div>
+          ) : (
+            <TableFrame
+              pagination={{
+                current: page,
+                pageSize: size,
+                total,
+                onChange: (next, nextSize) => {
+                  setPage(size === nextSize ? next : 1);
+                  setSize(nextSize);
+                },
+              }}
+            >
+              {tab === "icp" ? (
+                <Table<IcpRow>
+                  key="icp-records"
+                  rowKey={icpRowKey}
+                  columns={records}
+                  dataSource={paged as IcpRow[]}
+                  pagination={false}
+                  scroll={{ x: 900 }}
+                  onChange={(_, __, sorter) => {
+                    const active = Array.isArray(sorter) ? sorter[0] : sorter;
+                    setIcpSort(
+                      active?.order
+                        ? {
+                            key: String(active.columnKey),
+                            order: active.order,
+                          }
+                        : null,
+                    );
+                    setPage(1);
+                  }}
+                  rowSelection={{
+                    selectedRowKeys: selectedRows,
+                    onChange: setSelectedRows,
+                    preserveSelectedRowKeys: true,
+                  }}
+                />
+              ) : (
+                <Table<InvestmentRow>
+                  key={tree ? "investment-tree" : "investment-records"}
+                  rowKey={(row) =>
+                    "key" in row
+                      ? String(row.key)
+                      : [
+                          row.parent_name,
+                          row.child_name,
+                          row.depth,
+                          row.holding_percent,
+                        ].join("\0")
+                  }
+                  columns={investments}
+                  dataSource={paged as InvestmentRow[]}
+                  pagination={false}
+                  scroll={{ x: 860 }}
+                  onChange={(_, __, sorter) => {
+                    const active = Array.isArray(sorter) ? sorter[0] : sorter;
+                    setInvestSort(
+                      active?.order
+                        ? {
+                            key: String(active.columnKey),
+                            order: active.order,
+                          }
+                        : null,
+                    );
+                    setPage(1);
+                  }}
+                />
+              )}
+            </TableFrame>
+          )}
         </>
       )}
     </section>

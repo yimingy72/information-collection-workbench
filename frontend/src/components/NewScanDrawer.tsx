@@ -24,10 +24,10 @@ import {
 import {
   createCollectionRun,
   createSubdomainRun,
+  getOverview,
   getSettings,
   getSourceCatalog,
   listIcpDomainRuns,
-  listProxyPool,
 } from "../api";
 import { useResource } from "../hooks/useResource";
 import { errorText, LoadError, Pill } from "./ui";
@@ -41,41 +41,48 @@ export type ScanSeed = {
 
 export function parseDomains(text: string) {
   const valid = new Set<string>();
-  const invalid: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of text.split(/[\s,，;；]+/).filter(Boolean)) {
-    try {
-      const value = raw.toLowerCase().replace(/^\*\./, "");
-      const url = new URL(value.includes("://") ? value : `https://${value}`);
-      const domain = url.hostname.replace(/\.$/, "");
-      if (
-        !["http:", "https:"].includes(url.protocol) ||
-        url.username ||
-        url.password ||
-        url.port ||
-        url.pathname !== "/" ||
-        url.search ||
-        url.hash ||
-        domain.length > 253 ||
-        !domain.includes(".") ||
-        /^\d+(\.\d+){3}$/.test(domain) ||
-        !domain
-          .split(".")
-          .every((label) =>
-            /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label),
-          )
-      )
-        throw new Error();
-      valid.add(domain);
-    } catch {
-      invalid.push(raw);
+  const invalid: { line: number; value: string }[] = [];
+  let candidates = 0;
+  // Report whole lines (or comma-separated entries) instead of splitting
+  // "not a domain" into three unrelated tokens.
+  text.split(/\r?\n/).forEach((lineText, index) => {
+    for (const raw of lineText
+      .split(/[,，;；]+/)
+      .map((value) => value.trim())
+      .filter(Boolean)) {
+      candidates += 1;
+      try {
+        const value = raw.toLowerCase().replace(/^\*\./, "");
+        const url = new URL(value.includes("://") ? value : `https://${value}`);
+        const domain = url.hostname.replace(/\.$/, "");
+        if (
+          !["http:", "https:"].includes(url.protocol) ||
+          url.username ||
+          url.password ||
+          url.port ||
+          url.pathname !== "/" ||
+          url.search ||
+          url.hash ||
+          domain.length > 253 ||
+          !domain.includes(".") ||
+          /^\d+(\.\d+){3}$/.test(domain) ||
+          !domain
+            .split(".")
+            .every((label) =>
+              /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label),
+            )
+        )
+          throw new Error();
+        valid.add(domain);
+      } catch {
+        invalid.push({ line: index + 1, value: raw });
+      }
     }
-    seen.add(raw.toLowerCase());
-  }
+  });
   return {
     domains: [...valid],
     invalid,
-    duplicates: Math.max(0, seen.size - valid.size - invalid.length),
+    duplicates: Math.max(0, candidates - valid.size - invalid.length),
   };
 }
 
@@ -106,30 +113,31 @@ function ScanForm({
   const [dictionary, setDictionary] = useState<
     "off" | "small" | "medium" | "large"
   >("small");
+  const [passive, setPassive] = useState(true);
   const [deep, setDeep] = useState(true);
   const [http, setHttp] = useState(true);
   const [checks, setChecks] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string>();
+  const depth = Form.useWatch("depth", form) ?? 1;
+  const holding = Form.useWatch("holding_percent", form) ?? 0;
   const parsed = useMemo(() => parseDomains(domainsText), [domainsText]);
-  const readiness = useResource(async () => {
-    const [settings, pool] = await Promise.all([
-      getSettings(),
-      listProxyPool({ limit: 1 }),
+  const readiness = useResource(async (signal) => {
+    const [overview, settings] = await Promise.all([
+      getOverview(signal),
+      getSettings(signal),
     ]);
-    return (
-      settings.proxy_summary?.total_routable ??
-      settings.manual_proxies.filter(
-        (node) =>
-          node.enabled &&
-          ["healthy", "active", "ok"].includes(node.status) &&
-          !(node.cooldown_seconds ?? 0),
-      ).length + (pool.counts.active ?? 0)
-    );
+    return {
+      ready: overview.proxies.ready,
+      total: overview.proxies.total,
+      routable: overview.proxies.routable,
+      notice: settings.proxy_pool_notice ?? "",
+    };
   });
   const catalog = useResource(getSourceCatalog);
-  const history = useResource(() => listIcpDomainRuns(200));
-  const ready = (readiness.data ?? 0) > 0;
+  const history = useResource((signal) => listIcpDomainRuns(200, signal));
+  const ready = (readiness.data?.ready ?? 0) > 0;
+  const discoveryEnabled = passive || dictionary !== "off";
   const validSubdomain =
     inputMode === "manual"
       ? parsed.domains.length > 0 &&
@@ -139,7 +147,9 @@ function ScanForm({
   const canSubmit =
     ready &&
     (kind === "collection" ||
-      (validSubdomain && (selection !== "custom" || sourceIds.length > 0)));
+      (validSubdomain &&
+        discoveryEnabled &&
+        (selection !== "custom" || sourceIds.length > 0)));
 
   useEffect(() => {
     form.setFieldsValue({
@@ -166,7 +176,7 @@ function ScanForm({
         onCreated(kind, run.id);
       } else {
         const options: SubdomainOptions = {
-          passive: true,
+          passive,
           brute_force: dictionary !== "off",
           deep_scan: dictionary !== "off" && deep,
           http_probe: http,
@@ -278,6 +288,34 @@ function ScanForm({
               style={{ width: "100%" }}
             />
           </Form.Item>
+          <div className="holding-presets">
+            <span>快捷档位</span>
+            {(
+              [
+                ["全部 0%", 0],
+                ["重要投资 ≥20%", 20],
+                ["控股 ≥51%", 51],
+                ["全资 100%", 100],
+              ] as const
+            ).map(([label, value]) => (
+              <Button
+                key={value}
+                size="small"
+                type={Number(holding) === value ? "primary" : "default"}
+                onClick={() => form.setFieldsValue({ holding_percent: value })}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          {Number(depth) >= 3 && Number(holding) < 20 && (
+            <Alert
+              type="warning"
+              showIcon
+              title="预计扫描规模较大"
+              description={`当前为 ${depth} 层且持股阈值 ${holding}%，可能扩展出上千家企业并持续较长时间。建议提高阈值（如 ≥20% 或 ≥51%），或确认授权范围无误后再继续。`}
+            />
+          )}
           <div className="form-note">
             <SafetyCertificateOutlined />
             <span>
@@ -319,10 +357,19 @@ function ScanForm({
                 <span>上限 200 个</span>
               </div>
               {!!parsed.invalid.length && (
-                <p className="field-error">
-                  无效输入：{parsed.invalid.slice(0, 5).join("、")}
-                  ；请移除路径、端口或 IP。
-                </p>
+                <div className="field-error">
+                  {(parsed.invalid.length > 5
+                    ? parsed.invalid.slice(0, 5)
+                    : parsed.invalid
+                  ).map((item) => (
+                    <p key={`${item.line}-${item.value}`}>
+                      第 {item.line} 行“{item.value}”不是有效根域名
+                    </p>
+                  ))}
+                  {parsed.invalid.length > 5 && (
+                    <p>另有 {parsed.invalid.length - 5} 行无效，请逐行检查。</p>
+                  )}
+                </div>
               )}
               {parsed.domains.length > 200 && (
                 <p className="field-error">超出 200 个域名上限，请分批创建。</p>
@@ -403,6 +450,17 @@ function ScanForm({
               源目录尚未加载，可使用默认范围；自定义配置需重试。
             </p>
           )}
+          <div className="switch-row">
+            <div>
+              <strong>被动数据源</strong>
+              <p>FOFA、Hunter 与公开被动源；和 DNS 字典至少启用一项</p>
+            </div>
+            <Switch
+              checked={passive}
+              aria-label="启用被动数据源"
+              onChange={setPassive}
+            />
+          </div>
           <div className="field-label strategy-label">DNS 字典爆破档位</div>
           <Segmented
             block
@@ -418,6 +476,11 @@ function ScanForm({
           <p className="field-help">
             字典越大，覆盖面与解析耗时越高。DNS 验证使用系统解析器。
           </p>
+          {!discoveryEnabled && (
+            <p className="field-error">
+              被动数据源和 DNS 字典至少启用一项，否则没有可执行的发现手段。
+            </p>
+          )}
           <div className="switch-row">
             <div>
               <strong>变体衍生</strong>
@@ -462,9 +525,7 @@ function ScanForm({
           <Pill tone={ready ? "success" : "warning"}>
             {readiness.loading
               ? "正在核验代理"
-              : ready
-                ? `${readiness.data} 个可用代理`
-                : "暂无可用代理"}
+              : `${readiness.data?.ready ?? 0} / ${readiness.data?.total ?? 0} 个代理就绪`}
           </Pill>
           <Button
             type="text"
@@ -474,7 +535,35 @@ function ScanForm({
             onClick={() => void readiness.reload()}
           />
         </div>
-        <p>已合并手动入口与持久代理池。HTTP 仅走代理池。</p>
+        <p>
+          与顶栏同一口径（已检测可用 / 全部代理）。业务 HTTP
+          走代理池；Hunter 出口按服务端配置。
+        </p>
+        {readiness.data?.notice && (
+          <Alert
+            type="warning"
+            showIcon
+            title={readiness.data.notice}
+            action={
+              <Button
+                size="small"
+                onClick={() => {
+                  onClose();
+                  onNavigate("proxies");
+                }}
+              >
+                前往代理池
+              </Button>
+            }
+          />
+        )}
+        {!ready &&
+          !readiness.loading &&
+          (readiness.data?.routable ?? 0) > 0 && (
+            <p className="field-error">
+              全部代理正在冷却或隔离，创建后会等待恢复；建议先前往代理池确认。
+            </p>
+          )}
         {readiness.error && <p className="field-error">{readiness.error}</p>}
         {!ready && !readiness.loading && (
           <a href="#proxies" onClick={onClose}>

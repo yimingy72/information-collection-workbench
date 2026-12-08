@@ -9,7 +9,7 @@ export function workbenchTheme(dark: boolean): ThemeConfig {
       colorPrimaryHover: dark ? "#115E59" : "#0B625C",
       colorPrimaryActive: "#115E59",
       colorTextLightSolid: "#FFFFFF",
-      colorLink: dark ? "#2DD4BF" : "#0F766E",
+      colorLink: dark ? "#2DD4BF" : "#0B6A62",
       colorSuccess: "#047857",
       colorWarning: "#B45309",
       colorError: "#B91C1C",
@@ -18,8 +18,8 @@ export function workbenchTheme(dark: boolean): ThemeConfig {
       colorBgElevated: dark ? "#131A22" : "#FFFFFF",
       colorText: dark ? "#F1F5F9" : "#0F172A",
       colorTextSecondary: dark ? "#94A3B8" : "#475569",
-      colorTextTertiary: dark ? "#8B9BB0" : "#64748B",
-      colorTextPlaceholder: dark ? "#94A3B8" : "#64748B",
+      colorTextTertiary: dark ? "#9AA9BC" : "#56657A",
+      colorTextPlaceholder: dark ? "#94A3B8" : "#5B6B7F",
       colorBorder: dark ? "#223040" : "#E5E7EB",
       colorBorderSecondary: dark ? "#223040" : "#EAECEF",
       colorFillAlter: dark ? "#1A2430" : "#F7F8FA",
@@ -60,7 +60,12 @@ export function workbenchTheme(dark: boolean): ThemeConfig {
         headerBg: dark ? "#1A2430" : "#F7F8FA",
         headerColor: dark ? "#94A3B8" : "#475569",
         headerSplitColor: "transparent",
-        rowHoverBg: dark ? "#1A2430" : "#F7FAFA",
+        rowHoverBg: dark ? "#1A2430" : "#F4F8F7",
+        // Ant Design's default selected background is a muddy grey-green in
+        // light mode (#A8B5B2), which drops teal links to ~2.6:1 contrast.
+        // Pin both themes so selected rows stay legible and on-brand.
+        rowSelectedBg: dark ? "#13312F" : "#EAF5F3",
+        rowSelectedHoverBg: dark ? "#183C39" : "#DFF0ED",
         cellPaddingBlock: 10,
         cellPaddingBlockSM: 7,
         cellPaddingInline: 16,

@@ -42,7 +42,12 @@ export function AppShell({
   const mobile = !screens.lg;
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const selected = page.startsWith("tasks") ? "tasks" : page.split("?")[0];
+  const selected =
+    page.split("?")[0] === "not-found"
+      ? ""
+      : page.startsWith("tasks")
+        ? "tasks"
+        : page.split("?")[0];
   const items = [
     {
       type: "group" as const,
@@ -103,7 +108,7 @@ export function AppShell({
             {!collapsed && (
               <>
                 <Pill tone="success">工作空间已就绪</Pill>
-                <p>所有 HTTP 查询均通过代理池</p>
+                <p>业务 HTTP 走代理池（Hunter 出口按服务端配置）</p>
               </>
             )}
             <Button

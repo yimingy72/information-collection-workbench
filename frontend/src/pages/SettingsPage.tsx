@@ -120,7 +120,8 @@ export default function SettingsPage({
           </div>
           <div>
             <span>HTTP 网络策略</span>
-            <strong>强制代理池</strong>
+            <strong>业务 HTTP 走代理池</strong>
+            <small className="muted">Hunter 出口按服务端配置</small>
           </div>
           <div>
             <span>DNS 验证</span>

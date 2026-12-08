@@ -6,6 +6,38 @@ import type { ProxyHealth } from "../types";
 
 export type Tone = "success" | "info" | "warning" | "danger" | "neutral";
 
+/** localStorage/sessionStorage can throw in private mode or when disabled. */
+export const safeStorage = {
+  get(key: string) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  set(key: string, value: string) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+      // Preferences simply do not persist; never crash the app for this.
+    }
+  },
+  getSession(key: string) {
+    try {
+      return window.sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  setSession(key: string, value: string) {
+    try {
+      window.sessionStorage.setItem(key, value);
+    } catch {
+      // Navigation still works; only the return path is lost.
+    }
+  },
+};
+
 export const isTerminal = (status: string) =>
   ["succeeded", "partial", "failed", "cancelled"].includes(status);
 export const number = (value?: number | null) =>
@@ -170,6 +202,36 @@ export function Countdown({ until }: { until: string }) {
   ) : null;
 }
 
+export function healthBuckets(health?: ProxyHealth) {
+  const ready = health?.ready ?? 0;
+  const cooling = health?.cooling ?? 0;
+  const probing = health?.probing ?? 0;
+  const dead = health?.dead ?? 0;
+  const disabled = health?.disabled ?? 0;
+  // The backend also has configured/error/verified-but-cooling states that
+  // do not belong to any of the original five buckets. Without this bucket
+  // the legend silently adds up to less than the reported total.
+  const unclassified = Math.max(
+    0,
+    (health?.total ?? 0) -
+      ready -
+      cooling -
+      probing -
+      dead -
+      disabled,
+  );
+  const pieces: [string, number, string][] = [
+    ["健康", ready, "success"],
+    ["冷却", cooling, "warning"],
+    ["探测", probing, "info"],
+    ["失效", dead, "danger"],
+    ["停用", disabled, "neutral"],
+    ["未验证/异常", unclassified, "unclassified"],
+  ];
+  const total = pieces.reduce((sum, [, count]) => sum + count, 0);
+  return { pieces, total, unclassified, ready };
+}
+
 export function HealthBar({
   health,
   compact = false,
@@ -178,20 +240,14 @@ export function HealthBar({
   compact?: boolean;
 }) {
   if (!health) return <p className="muted">代理健康数据加载中</p>;
-  const pieces: [string, number, string][] = [
-    ["健康", health.ready, "success"],
-    ["冷却", health.cooling, "warning"],
-    ["探测", health.probing, "info"],
-    ["失效", health.dead, "danger"],
-    ["停用", health.disabled, "neutral"],
-  ];
+  const { pieces, total, ready } = healthBuckets(health);
   return (
     <div className={`health-summary${compact ? " health-compact" : ""}`}>
       <div className="health-total">
         <span>可用代理</span>
         <strong>
-          {number(health.ready)}
-          <small> / {number(health.total)}</small>
+          {number(ready)}
+          <small> / {number(total)}</small>
         </strong>
       </div>
       <div className="health-bar" aria-label="代理健康比例">
@@ -217,6 +273,9 @@ export function HealthBar({
         ))}
       </div>
       <div className="health-regions">
+        <span>
+          可路由 <b>{number(health.routable)}</b>
+        </span>
         <span>
           国内可用 <b>{number(health.cn_ready)}</b>
         </span>
