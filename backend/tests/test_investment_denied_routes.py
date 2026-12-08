@@ -281,11 +281,13 @@ async def test_pause_serializes_with_already_started_reservation(setup, caplog):
 async def test_queued_reservation_cannot_take_ticket_after_denial(setup, caplog):
     """A reservation only queued when the refusal arrives must not buy a ticket.
 
-    The holder owns the allocation lock and has already paid; it is admitted and
-    may finish.  The queued reservation has not paid yet.  Recording the pause
-    only after acquiring the lock lets the queued reservation win the lock
-    first, buy a new ticket and send after the denial response.  The barrier
-    below makes the lock order deterministic without wall-clock sleeps.
+    The holder owns the allocation lock and has entered the shared-budget claim;
+    whether its ticket is committed when the pause is observed is not asserted.
+    It is treated as an already-started claim and may finish. The queued
+    reservation has not started the claim yet. Recording the pause only after
+    acquiring the lock lets that reservation win the lock first, start a new
+    claim and send after the denial response. The barrier below makes the lock
+    order deterministic without wall-clock sleeps.
     """
     sent = []
     first_entered, deny, holder_claiming, release_holder = (
@@ -320,7 +322,7 @@ async def test_queued_reservation_cannot_take_ticket_after_denial(setup, caplog)
         first = asyncio.create_task(source.investments("101"))
         await first_entered.wait()
         holder = asyncio.create_task(source.investments("103"))
-        await holder_claiming.wait()  # Holder owns the lock and is paying.
+        await holder_claiming.wait()  # Holder owns the lock and has entered the claim.
         queued = asyncio.create_task(source.investments("102"))
         await allocation.waiting.wait()
         assert allocation.waiters == 1
@@ -331,7 +333,7 @@ async def test_queued_reservation_cannot_take_ticket_after_denial(setup, caplog)
         release_holder.set()
         with pytest.raises(tyc.TianyanchaAccessDenied):
             await first
-        assert await holder == ([], 0)  # Already-paid work finishes.
+        assert await holder == ([], 0)  # Already-started claim finishes.
         with pytest.raises(tyc.TianyanchaInvestmentRoutesPaused):
             await queued
         assert calls == len(setup.claims) == len(sent) == len(events(caplog)) == 2
