@@ -383,6 +383,6 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)。
 
 ICP 运行日志新增 `icp_phase`、`icp_queue_take`、`icp_input_batch` 和 YMICP `icp_budget_timing`，用于区分输入等待、排队、路由等待、页面服务与落库；不改变缓存 TTL、认证、限流或结果完整性规则。详见运维文档的 ICP 耗时归因。
 
-投资页收到 302004、明确登录或 HTTP401/403 后，先在 allocation lock 之前写入本页暂停并短暂冷却该出口，再换下一个 verified 出口；本页全轮被拒时按 60 秒起、翻倍到 600 秒退避，仍留在此任务队列中重排。终态只有四种：成功；每个当前 tyc_ok 出口在最近 10 分钟内都至少两次明确拒绝（`denials_persistent`）；达到每页 8 个有请求轮次或 30 分钟硬截止（`retry_budget_exhausted`，明确标记不完整；截止后不再领取新票、不再发新包）；取消 / 租约丢失。上限或拒绝终态会列出被 419 / 冷却 / 预算挡住的出口及原因，被跳过的出口不计作拒绝证据；419 出口不会被静默从证据里删除。已排队但未领票的请求会看到暂停 / 冷却，不会在拒绝响应后补发；已领票在途请求正常收尾且保留预算。429 仍按完整 Retry-After 停止，不伪造成功或额度耗尽。
+投资页收到 302004、明确登录或 HTTP401/403 后，先在 allocation lock 之前写入本页暂停并短暂冷却该出口，再换下一个 verified 出口；本页全轮被拒时按 60 秒起、翻倍到 600 秒退避，仍留在此任务队列中重排。终态只有四种：成功；每个当前 tyc_ok 出口在最近 10 分钟内都至少两次明确拒绝（`denials_persistent`）；达到每页 8 个有请求轮次或 30 分钟硬截止（`retry_budget_exhausted`，明确标记不完整；截止后不再领取新票、不再发新包）；取消 / 租约丢失。上限或拒绝终态会列出被 419 / 冷却 / 预算挡住的出口及原因，被跳过的出口不计作拒绝证据；419 出口不会被静默从证据里删除。`skipped` 逐项含 `scope`、`reason`、`http_status`、`delay_seconds`、`asked_before`、`sent`、`observed_at`；reason 包括 `not_asked`（未领票）、`paid_but_not_sent`（已领票但截止拦在发送前）、`sent_without_denial`（已发包但无拒绝证据）、`in_flight_before_deadline`（在途拒绝跨过截止，仅诊断，不计入拒绝证据）以及 `egress_cooldown` / `investment_cooldown` / `budget_deferred`。跨截止的在途 302004/401/403 记录在终态 `in_flight` 并标 `in_flight_before_deadline`，不会写入 `evidence`。已排队但未领票的请求会看到暂停 / 冷却，不会在拒绝响应后补发；已领票在途请求正常收尾且保留预算。429 仍按完整 Retry-After 停止，不伪造成功或额度耗尽。
 
 ICP 失败后的备用入口探测/预热由现有激活任务统一管理；失败页先释放本地入口并允许重试已就绪入口，不再同步等待备用认证完成。共享页面租约、物理预算、认证及退避规则保持，任务结束或取消时回收备用激活。
