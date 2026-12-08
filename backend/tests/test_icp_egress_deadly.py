@@ -221,6 +221,34 @@ async def test_three_connect_failures_quarantine_that_exit(virtual_time, error):
     await scheduler.release(index)
 
 
+@pytest.mark.asyncio
+async def test_shared_cooldown_from_runtime_config_is_seeded_before_first_page(virtual_time):
+    """A process must not send a page into an entry already cooling in PostgreSQL.
+
+    ``get_proxy_runtime_config`` exposes ``cooldown_seconds``; the scheduler used
+    to initialise every egress to zero and only learn cooldown after its own
+    first WAF.  A restarted/new task could therefore pick a cooling entry and
+    wait in YMICP's page-lease budget until the hard timeout.
+    """
+    scheduler = miit._IcpProxyPoolScheduler(
+        ["http://a.test:8080", "http://b.test:8080"], 5,
+        pause_seconds=0, min_interval_seconds=0,
+        wait_for_activation=False,
+        route_cooldowns={"http://a.test:8080": 30.0},
+        probe=lambda route: asyncio.sleep(0),
+    )
+
+    assert not scheduler._ready(0, virtual_time.time())
+    assert scheduler._ready(1, virtual_time.time())
+
+    route, index, _ = await scheduler.acquire(0)
+    assert route == "http://b.test:8080"
+    await scheduler.release(index)
+
+    virtual_time.now += 30.1
+    assert scheduler._ready(0, virtual_time.time())
+
+
 # --- 4: failure counts decay -----------------------------------------------
 
 

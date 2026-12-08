@@ -576,6 +576,7 @@ class _IcpProxyPoolScheduler:
         probe: Callable[[str], Awaitable[None]] | None = None,
         wait_for_activation: bool = False,
         route_latencies: dict[str, int] | None = None,
+        route_cooldowns: dict[str, float] | None = None,
     ) -> None:
         self.routes = [route for route in routes if route]
         self.route_latencies = [(route_latencies or {}).get(route, 999999) for route in self.routes]
@@ -627,9 +628,21 @@ class _IcpProxyPoolScheduler:
             ),
         )
         self.probe = probe or _probe_egress_route
+        # The PostgreSQL budget is shared across tasks and processes.  A new
+        # process must not treat an entry that is still inside its shared
+        # cooldown as ready: doing so sends a page into YMICP's lease wait,
+        # where it can burn the per-company budget before any request starts.
+        try:
+            loop_now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            loop_now = time.monotonic()
+        cooldowns = route_cooldowns or {}
         # Per-egress request window + health. Indexed by ``budget_indices[lane]``.
         self.used = [0 for _ in self.egresses]
-        self.cooldown_until = [0.0 for _ in self.egresses]
+        self.cooldown_until = [
+            (loop_now + remaining if (remaining := max(0.0, float(cooldowns.get(egress, 0.0)))) > 0 else 0.0)
+            for egress in self.egresses
+        ]
         self.burst_started = [0.0 for _ in self.egresses]
         self.next_request_at = [0.0 for _ in self.egresses]
         self.successful = [False for _ in self.egresses]
@@ -1872,6 +1885,12 @@ async def _collect_icp_from_queue(
         route_latencies={
             **{manual_proxy_url(row): row.get("latency_ms") or 999999 for row in runtime_config.get("manual_proxies", [])},
             **{row["url"]: row.get("latency_ms") or 999999 for row in runtime_config.get("proxy_pool_nodes", [])},
+        },
+        route_cooldowns={
+            **{manual_proxy_url(row): float(row.get("cooldown_seconds") or 0.0)
+               for row in runtime_config.get("manual_proxies", [])},
+            **{row["url"]: float(row.get("cooldown_seconds") or 0.0)
+               for row in runtime_config.get("proxy_pool_nodes", [])},
         },
     )
     # Probing is best effort and shares the PostgreSQL page budget. Without a
