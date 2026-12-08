@@ -287,7 +287,7 @@ sudo systemctl daemon-reload
 
 在“基础配置 → 代理池配置”添加 `http://[用户:密码@]主机:端口`、`https://...` 或 `socks5://...` / `socks5h://...`。支持省略 HTTP 协议与 IPv6 主机。特殊字符请百分号编码，例如密码中的 `@` 用 `%40`。
 
-批量导入支持每行一个 URL 的 TXT，或代理 URL 数组 / 含 proxies 数组的 JSON（支持 socks5 / proxy_url 等地址字段）。最多 1000 个，重复不改密码或状态，无效行单独报告；新增入口需检测。`only_healthy` 只删除明确 `400/404/502` 的新候选；共享冷却 `429`、入口冷却 `409`、限流服务 `503` 保留为 `configured`，响应 `deferred_cooldown` / `notice` 提示待复检，不会把冷却中的正常代理误删。PUT 编辑默认 `keep_password=true`，URL 未带新密码时保留原密码，显式 `clear_password=true` 才清空。表格勾选后可批量删除，删除不清空历史限流额度。检测通过代理访问备案官网，正常 521 Cookie 验证页属于连通；不测出口 IP，不跳过 TLS 校验。真实 429 只写共享冷却和提示，**不把入口判为 `error`，也不改 `enabled`**，保留配置供冷却后复测；共享冷却通知本身不延长全局冷却，只有新发生的上游 429 才推进冷却。
+批量导入支持每行一个 URL 的 TXT，或代理 URL 数组 / 含 proxies 数组的 JSON（支持 socks5 / proxy_url 等地址字段）。最多 1000 个，重复不改密码或状态，无效行单独报告；新增入口需检测。`only_healthy` 只删除明确 `400/404/502` 的新候选；共享冷却 `429`、入口冷却 `409`、限流服务 `503` 保留为 `configured`，响应 `deferred_cooldown` / `notice` 提示待复检，不会把冷却中的正常代理误删。PUT 编辑默认 `keep_password=true`，URL 未带新密码时保留原密码；URL 未带 username 且未显式 `clear_password=true` 时一并保留原 username，避免只改端口后形成 `:secret@host`。显式 `clear_password=true` 才清空；它与 URL 新密码同时提供按矛盾输入拒绝，`keep_password=false` 与 `clear_password=true` 可同时使用。表格勾选后可批量删除，删除不清空历史限流额度。检测通过代理访问备案官网，正常 521 Cookie 验证页属于连通；不测出口 IP，不跳过 TLS 校验。真实 429 只写共享冷却和提示，**不把入口判为 `error`，也不改 `enabled`**，保留配置供冷却后复测；共享冷却通知本身不延长全局冷却，只有新发生的上游 429 才推进冷却。
 
 ### 代理健康语义（迁移 046）
 

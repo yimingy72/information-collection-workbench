@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -168,6 +169,16 @@ def _manual_proxy_view(row: dict) -> ManualProxyView:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
+
+
+def _proxy_url_has_username(value: str) -> bool:
+    """Whether the submitted URL explicitly carries userinfo (even empty)."""
+    raw = str(value or "").strip()
+    try:
+        parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+    except ValueError:
+        return False
+    return parsed.username is not None
 
 
 def _parse_manual_proxy(value: str) -> dict[str, object]:
@@ -1090,13 +1101,21 @@ async def update_manual_proxy(proxy_id: UUID, request: ManualProxyRequest) -> Ma
         password = None
     else:
         password = ""
+    username = str(values["username"])
+    # The URL may only change host/port. Replacing the stored username with an
+    # empty string would pair the preserved password with no user and build an
+    # invalid ``:secret@host`` route. Preserve userinfo only when the caller did
+    # not explicitly clear credentials or supply a new username.
+    if (not request.clear_password and not _proxy_url_has_username(request.proxy_url)
+            and (request.keep_password or new_password)):
+        username = str(row.get("username") or "")
     try:
         updated = await current_repo().update_manual_proxy(
             proxy_id,
             scheme=str(values["scheme"]),
             host=str(values["host"]),
             port=int(values["port"]),
-            username=str(values["username"]),
+            username=username,
             password=password,
             enabled=request.enabled,
         )

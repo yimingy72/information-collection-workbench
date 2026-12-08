@@ -9,6 +9,7 @@ import json
 from datetime import datetime, timezone
 from uuid import uuid4
 
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
@@ -19,6 +20,7 @@ from app.icp_budget import IcpSharedRateLimited
 from app.models import ManualProxyImportRequest, ManualProxyRequest
 from app.subdomain_engine.base import SourceFailure
 from app.subdomain_sources import encrypt_credentials
+from test_proxy_sources_postgres import pg_repo  # noqa: F401 - registers the isolated PostgreSQL fixture
 
 
 NOW = datetime.now(timezone.utc)
@@ -118,25 +120,78 @@ class ProxyRepo:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("url, request_kwargs, expected", [
-    ("http://proxy.test:8080", {}, None),
-    ("http://proxy.test:8081", {"keep_password": True}, None),
-    ("http://user:new-private-secret@proxy.test:8080", {}, "new-private-secret"),
-    ("http://proxy.test:8080", {"clear_password": True}, ""),
-    ("http://proxy.test:8080", {"keep_password": False}, ""),
+@pytest.mark.parametrize("url, request_kwargs, expected_password, expected_username", [
+    ("http://proxy.test:8080", {}, None, "user"),
+    ("http://proxy.test:8081", {"keep_password": True}, None, "user"),
+    ("http://user:new-private-secret@proxy.test:8080", {}, "new-private-secret", "user"),
+    ("http://other:new-private-secret@proxy.test:8080", {}, "new-private-secret", "other"),
+    ("http://proxy.test:8080", {"clear_password": True}, "", ""),
+    ("http://proxy.test:8080", {"keep_password": False, "clear_password": True}, "", ""),
+    ("http://proxy.test:8080", {"keep_password": False}, "", ""),
 ])
-async def test_manual_proxy_edit_only_changes_password_explicitly(monkeypatch, url, request_kwargs, expected):
+async def test_manual_proxy_edit_only_changes_password_and_userinfo_explicitly(
+        monkeypatch, url, request_kwargs, expected_password, expected_username):
     repo = ProxyRepo(proxy_row())
     monkeypatch.setattr(main, "repo", repo)
     response = await main.update_manual_proxy(
         repo.row["id"], ManualProxyRequest(proxy_url=url, **request_kwargs))
-    assert repo.captured["password"] == expected
-    assert response.has_password is (expected is None or bool(expected))
+    assert repo.captured["password"] == expected_password
+    assert repo.captured["username"] == expected_username
+    assert response.has_password is (expected_password is None or bool(expected_password))
 
 
-def test_manual_proxy_password_intent_conflict_is_rejected():
-    with pytest.raises(ValueError):
-        ManualProxyRequest(proxy_url="http://proxy.test:8080", keep_password=False, clear_password=True)
+def test_manual_proxy_clear_password_allows_both_flag_combinations():
+    for request_kwargs in ({"clear_password": True},
+                           {"keep_password": False, "clear_password": True}):
+        request = ManualProxyRequest(proxy_url="http://proxy.test:8080", **request_kwargs)
+        assert request.clear_password
+    # An empty password in the URL is not a replacement credential.
+    ManualProxyRequest(proxy_url="http://user:@proxy.test:8080", clear_password=True)
+    with pytest.raises(ValueError, match="新密码"):
+        ManualProxyRequest(proxy_url="http://user:newpass@proxy.test:8080", clear_password=True)
+
+
+@pytest.mark.asyncio
+async def test_put_manual_proxy_preserves_real_postgres_credentials(pg_repo, monkeypatch):
+    monkeypatch.setattr(main, "repo", pg_repo)
+    row = await pg_repo.create_manual_proxy(
+        scheme="http", host="creds.test", port=8080, username="alice",
+        password="stored-private-secret", enabled=True)
+    updated = await pg_repo.update_manual_proxy(
+        row["id"], scheme="http", host="creds.test", port=8081,
+        username="alice", password=None, enabled=True)
+    assert updated["username"] == "alice" and updated["password"] == "stored-private-secret"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        response = await client.put(
+            f"/api/v1/settings/manual-proxies/{row['id']}", json={"proxy_url": "http://creds.test:8082"})
+        assert response.status_code == 200, response.text
+        saved = await pg_repo.get_manual_proxy(row["id"])
+        assert (saved["host"], saved["port"], saved["username"], saved["password"]) == (
+            "creds.test", 8082, "alice", "stored-private-secret")
+        assert response.json()["has_password"] is True
+
+        response = await client.put(
+            f"/api/v1/settings/manual-proxies/{row['id']}",
+            json={"proxy_url": "http://creds.test:8082", "clear_password": True})
+        assert response.status_code == 200, response.text
+        saved = await pg_repo.get_manual_proxy(row["id"])
+        assert saved["username"] == "" and saved["password"] == ""
+
+        response = await client.put(
+            f"/api/v1/settings/manual-proxies/{row['id']}",
+            json={"proxy_url": "http://bob:new-secret@creds.test:8083"})
+        assert response.status_code == 200, response.text
+        saved = await pg_repo.get_manual_proxy(row["id"])
+        assert (saved["username"], saved["password"]) == ("bob", "new-secret")
+
+        response = await client.put(
+            f"/api/v1/settings/manual-proxies/{row['id']}",
+            json={"proxy_url": "http://creds.test:8083",
+                  "keep_password": False, "clear_password": True})
+        assert response.status_code == 200, response.text
+        saved = await pg_repo.get_manual_proxy(row["id"])
+        assert saved["password"] == ""
 
 
 @pytest.mark.asyncio

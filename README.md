@@ -348,7 +348,7 @@ YMICP 上游来源及许可见 [third_party/ICP_Query](third_party/ICP_Query)。
 
 默认启用 crt.sh、CertSpotter、HackerTarget、RapidDNS、urlscan、Wayback、DNS 记录与 SRV。IP138、查子域、Robtex、MySSL、Racent、Chaos 数据集为可选实验源；站点元数据须显式 `checks=web_metadata`。OTX 与 DNSDumpster 必须配置官方 API Key；23 个历史失效源已从目录与页面彻底移除，任务历史证据保留。其他测绘 / 情报源见后端目录接口，缺少必填凭证时零外网请求。子域名通用 HTTP 使用检测成功的手动入口及经两级测活并自动准入的 `global_ok` 持久池，支持通用 SOCKS4；overseas_pool 额外要求海外地域。Hunter 的 cn_pool 只接受明确国内的已验证手动入口或具有 `icp_ok` 的已批准非 SOCKS4 入口；unknown 不当作国内入口，公开通用候选不会因标注 cn 而进入 ICP / 天眼查 / Hunter。
 
-手动代理的 POST / PUT `/api/v1/settings/manual-proxies[/{id}]` 支持可选 `region_hint: cn|overseas|unknown`，由用户确认地域后设置；省略时保持原标记。不通过出口 IP 探测推断地域。PUT 默认 `keep_password=true`：地址未携带新密码时保留数据库中的原密码，只有提供新密码或显式 `clear_password=true` 才覆盖 / 清空；`keep_password=false` 才退回旧的替换语义。手动代理地址默认拒绝环回、链路本地、云元数据与内网目标（`PROXY_ALLOW_PRIVATE_ENDPOINTS=true` 才放行）。
+手动代理的 POST / PUT `/api/v1/settings/manual-proxies[/{id}]` 支持可选 `region_hint: cn|overseas|unknown`，由用户确认地域后设置；省略时保持原标记。不通过出口 IP 探测推断地域。PUT 默认 `keep_password=true`：地址未携带新密码时保留数据库中的原密码；地址未携带 username 且未显式 `clear_password=true` 时同时保留原 username（避免只改端口后组装出 `:secret@host`）。只有提供新密码 / 新 username 或显式 `clear_password=true` 才覆盖；`clear_password=true` 与 URL 中的新密码同时提供会返回 422，而 `keep_password=false` 与 `clear_password=true` 可同时使用（均表示清空）。手动代理地址默认拒绝环回、链路本地、云元数据与内网目标（`PROXY_ALLOW_PRIVATE_ENDPOINTS=true` 才放行）。
 
 049 的池节点地域列为 `region`，050 的手动入口列为 `region_hint`；读取优先采用有效 `region`，unknown / 缺省再读有效 hint，不把 unknown 当 cn。总览的 routable / ready / cooling / probing / dead / disabled 与 cn_ready / global_ready 同时覆盖两类池；未批准公开候选不计为可路由。Hunter 子域采集和代理池使用同一加密 Key 与 `hunter:<SHA256(key)>` 共享发送槽，URL-safe base64 查询不传时间范围。
 

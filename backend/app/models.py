@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -417,9 +418,20 @@ class ManualProxyRequest(BaseModel):
         return str(value or "").strip()
 
     @model_validator(mode="after")
-    def reject_conflicting_password_intent(self):
-        if self.clear_password and not self.keep_password:
-            raise ValueError("clear_password 与 keep_password=false 不能同时使用")
+    def reject_clear_with_new_password(self):
+        # ``clear_password=true`` is compatible with either keep_password value;
+        # both mean "clear". The only real conflict is an explicit clear that
+        # simultaneously supplies a non-empty replacement password in the URL.
+        if not self.clear_password:
+            return self
+        raw = self.proxy_url
+        try:
+            parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+            password = unquote(parsed.password or "")
+        except (ValueError, UnicodeError):
+            return self
+        if password:
+            raise ValueError("clear_password=true 时不能再在 proxy_url 中提供新密码")
         return self
 
 

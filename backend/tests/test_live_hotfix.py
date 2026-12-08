@@ -241,9 +241,10 @@ async def test_manual_only_healthy_import_deletes_explicit_failure_but_keeps_coo
     assert (body["added"], body["failed"], body["deferred_cooldown"]) == (
         expected_added, expected_failed, expected_deferred)
     rows = await pg_repo.list_manual_proxies()
-    assert len(rows) == expected_rows and rows[0]["host"] == "1.1.1.1" and rows[0]["status"] == "ok"
+    by_host = {row["host"]: row for row in rows}
+    assert len(rows) == expected_rows and by_host["1.1.1.1"]["status"] == "ok"
     if rejection == 429:
-        assert rows[1]["host"] == "2.2.2.2" and rows[1]["status"] == "configured"
+        assert by_host["2.2.2.2"]["status"] == "configured"
         assert "保留" in body["notice"]
 
 
