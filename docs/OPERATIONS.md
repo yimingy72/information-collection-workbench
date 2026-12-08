@@ -677,3 +677,5 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 此变更含 YMICP 预算包装日志，后续授权部署需同时重建 worker/API（Dockerfile.local）和 YMICP 镜像；只更新 worker 会缺少预算分解。本地无 Docker 的验证环境可用隔离 PostgreSQL 与 MockTransport，不代表验证了真实镜像和网络吞吐。
 
 若任务提示所有投资连接因明确访问拒绝暂停，这是本任务局部的停止派发，不是额度耗尽或永久节点失效。用 tyc_investment_attempt 的 scope/gid/page 核对拒绝与已在途收尾；未发请求不应有物理日志或预算票。不要通过刷新资格、复制会话、预热或自动重建任务重试拒绝页；此措施不能证明上游原因或恢复完整召回。
+
+ICP 失败后的备用入口探测/预热由现有激活任务统一管理；失败页先释放本地入口并允许重试已就绪入口，不再同步等待备用认证完成。共享页面租约、物理预算、认证及退避规则保持，任务结束或取消时回收备用激活。

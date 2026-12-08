@@ -2364,7 +2364,11 @@ async def _collect_icp_from_queue(
                     for route in route_proxies:
                         if route not in tested:
                             tested.add(route)
-                            await activate(route)
+                            # Reserve setup belongs to the supervised activation
+                            # loop. A failed page must release its lane and try
+                            # already-ready routes while this entry warms.
+                            tasks.add(asyncio.create_task(activate(route)))
+                            activation_changed.set()
                             break
 
                 proxy_pool_scheduler.activate_reserve = activate_reserve
