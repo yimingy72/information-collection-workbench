@@ -135,7 +135,7 @@ test("显式替换密码时发送新凭证且不带 keep_password", () => {
   assert.equal(plan.clearsPassword, false);
 });
 
-test("清空已有密码必须标记为需要二次确认", () => {
+test("清空已有密码必须显式发送 clear_password", () => {
   const plan = nodes.planManualProxyEdit(savedNode, {
     ...keepDraft,
     port: 8080,
@@ -143,11 +143,15 @@ test("清空已有密码必须标记为需要二次确认", () => {
   });
   assert.equal(plan.action, "update");
   assert.equal(plan.clearsPassword, true);
+  assert.equal(plan.body.clear_password, true);
+  assert.equal("keep_password" in plan.body, false);
+  assert.equal(plan.body.proxy_url, "http://scanner@10.1.2.3:8080");
   const noPassword = nodes.planManualProxyEdit(
     { ...savedNode, has_password: false },
     { ...keepDraft, password: "", mode: "replace" },
   );
   assert.equal(noPassword.clearsPassword, false);
+  assert.equal("clear_password" in noPassword.body, false);
 });
 
 test("手动入口状态筛选覆盖 testing 与派生的 cooling", () => {
@@ -204,21 +208,35 @@ test("代理来源与运行状态使用中文映射", () => {
   );
 });
 
-test("批量导入结果按新增 / 冷却待复检 / 失败跳过分类", () => {
+test("批量导入结果按新增通过 / 冷却待复检 / 失败跳过分类", () => {
   const notProbed = nodes.summarizeProxyImport(
     { added: 4, duplicates: 2, invalid: 1 },
     false,
   );
   assert.equal(notProbed.addedThrough, null);
-  assert.equal(notProbed.coolingKept, 4);
+  assert.equal(notProbed.coolingKept, null);
   assert.equal(notProbed.skipped, 3);
   const probed = nodes.summarizeProxyImport(
-    { added: 4, duplicates: 2, invalid: 1, failed: 3 },
+    { added: 4, duplicates: 2, invalid: 1, failed: 1 },
     true,
   );
   assert.equal(probed.addedThrough, 4);
-  assert.equal(probed.coolingKept, null);
-  assert.equal(probed.skipped, 6);
+  assert.equal(probed.coolingKept, 0);
+  assert.equal(probed.skipped, 4);
+  const deferred = nodes.summarizeProxyImport(
+    { added: 4, duplicates: 2, invalid: 1, failed: 0, deferred_cooldown: 3 },
+    true,
+  );
+  assert.equal(deferred.addedThrough, 1);
+  assert.equal(deferred.coolingKept, 3);
+  assert.equal(deferred.skipped, 3);
+  const serverDeferred = nodes.summarizeProxyImport(
+    { added: 4, duplicates: 1, invalid: 0, deferred_cooldown: 2 },
+    false,
+  );
+  assert.equal(serverDeferred.addedThrough, 2);
+  assert.equal(serverDeferred.coolingKept, 2);
+  assert.equal(serverDeferred.skipped, 1);
 });
 
 test("代理来源刷新间隔按人类可读单位显示", () => {

@@ -320,9 +320,7 @@ function SourceConfiguration({
       styles={{ body: { padding: 24 } }}
     >
       <div className="drawer-intro">
-        <span className="eyebrow">SOURCE INTEGRATION</span>
         <h2>连接 {current.name}</h2>
-        <p>{current.description}</p>
       </div>
       <div className="source-application">
         <div>
@@ -354,7 +352,7 @@ function SourceConfiguration({
           type="info"
           showIcon
           title="与代理池共用同一 Hunter API Key"
-          description="保存或清空会同时影响子域名采集与 Hunter 代理拉取。实际出口以服务端配置为准：HUNTER_EGRESS_MODE=proxy 时经国内代理池，direct 时由服务端直连。"
+          description="保存或清空会同时影响采集与 Hunter 拉取；出口以服务端配置为准。"
         />
       )}
       {current.credential_error && (
@@ -365,12 +363,8 @@ function SourceConfiguration({
           description={
             <div>
               <p>{current.credential_error}</p>
-              <p>
-                可先清空该源密钥再重新配置；其他来源与目录不受影响。
-              </p>
               <Popconfirm
                 title="清空此源保存的密钥？"
-                description="清空后需重新填写密钥才能参与扫描。"
                 onConfirm={() => void clear()}
               >
                 <Button danger size="small" loading={busy === "clear"}>
@@ -410,11 +404,6 @@ function SourceConfiguration({
                 {field.secret && <LockOutlined className="muted" />}
               </span>
             }
-            extra={
-              field.secret
-                ? "已保存的密钥不会回显；显隐按钮仅作用于本次新输入。"
-                : field.help
-            }
             rules={[
               {
                 required:
@@ -441,7 +430,7 @@ function SourceConfiguration({
               <Input
                 type={field.input_type === "email" ? "email" : "text"}
                 autoComplete="off"
-                placeholder={field.help}
+                placeholder={`输入${field.label}`}
               />
             )}
           </Form.Item>
@@ -450,11 +439,6 @@ function SourceConfiguration({
           <Form.Item
             name="proxy_mode"
             label="HTTP 代理策略"
-            extra={
-              current.id === "hunter"
-                ? "界面固定为国内代理池；是否直连由服务端 HUNTER_EGRESS_MODE 决定。"
-                : "所有业务 HTTP 必须使用代理池；失败时仅在池内恢复。"
-            }
             rules={[
               { required: true, message: "请选择代理池" },
               {
@@ -487,23 +471,19 @@ function SourceConfiguration({
           </div>
         )}
       </Form>
-      <p className="field-help">
-        {httpSource(current)
-          ? `当前所选代理池可用 ${number(available)} 个入口（随表单选择实时计算，不用已保存值）。`
-          : "DNS 与站点轻探使用系统解析器，不需要 HTTP 代理。"}
-      </p>
-      <div className="configuration-budget">
-        <strong>系统限额保护</strong>
-        <p>检测与业务请求共享代理预算和冷却。保存配置不会重置限额。</p>
-      </div>
+      {httpSource(current) && (
+        <p className="field-help">
+          当前所选代理池可用 {number(available)} 个入口。
+        </p>
+      )}
       {noProxy && (
         <Alert
           type="warning"
           showIcon
-          title="当前所选代理池暂无可用入口"
-          description={
+          title={
             <span>
-              请先到 <a href="#proxies">代理池</a> 添加并检测代理，或切换代理策略。
+              当前所选代理池暂无可用入口，请先到{" "}
+              <a href="#proxies">代理池</a> 检测。
             </span>
           }
         />
@@ -700,9 +680,7 @@ export default function SubdomainSourcesPage() {
   return (
     <div className="page sources-page">
       <PageHeading
-        eyebrow="SOURCE INTEGRATIONS"
         title="子域名源与密钥"
-        description="连接可靠的情报来源。密钥安全保存，每个源的能力与状态清晰可见。"
         actions={
           <Tooltip
             title={
@@ -1083,10 +1061,7 @@ export default function SubdomainSourcesPage() {
         )}
         <div className="directory-footnote">
           <LockOutlined />
-          <span>
-            已保存密钥永不回显。HTTP 走已验证代理池，DNS
-            使用系统解析器；候选必须 DNS 验证后入库。
-          </span>
+          <span>密钥不回显 · HTTP 走代理池 · DNS 用系统解析器</span>
           <span>目录 {resource.data?.catalog_version ?? "—"}</span>
         </div>
       </div>

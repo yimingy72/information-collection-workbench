@@ -199,12 +199,7 @@ export function HunterRules() {
   return (
     <>
       <div className="table-toolbar">
-        <div>
-          <h2 className="inline-heading">Hunter 既有规则</h2>
-          <p className="muted">
-            与子域名源中心共用同一 Hunter Key；既有自动调度会消耗查询额度。授权清单更新不执行这些规则。
-          </p>
-        </div>
+        <h2 className="inline-heading">Hunter 既有规则</h2>
         <Space>
           <Button
             icon={<WalletOutlined />}
@@ -234,14 +229,12 @@ export function HunterRules() {
           </Pill>
           <span>
             出口模式 <b>{hunterEgressLabel(balance.egress)}</b>
-            <small className="block muted">以服务端 HUNTER_EGRESS_MODE 为准</small>
           </span>
           <span>
             免费剩余 <b>{number(balance.rest_free_point)}</b>
           </span>
           <span>
             当日免费额度 <b>{number(balance.day_free_point)}</b>
-            <small className="block muted">免费点数每日刷新</small>
           </span>
           <span>
             权益剩余 <b>{number(balance.rest_equity_point)}</b>
@@ -249,7 +242,6 @@ export function HunterRules() {
         </div>
       )}
       <p className="table-inline-note">
-        余额仅在点击时查询，打开设置不会自动消耗额度。
         <a href="#subdomain-sources">前往 Hunter 密钥配置 →</a>
       </p>
       {error && (

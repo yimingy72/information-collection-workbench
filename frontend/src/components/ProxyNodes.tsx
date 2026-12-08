@@ -49,7 +49,12 @@ import { CopyCell, LoadError, Pill, errorText, number } from "./ui";
 import { TableFrame } from "./TableFrame";
 import { formatDate } from "../formatters";
 import { useDebounce, useResource } from "../hooks/useResource";
-import type { ManualProxy, ProxyInventoryMode, ProxyPoolNode } from "../types";
+import type {
+  ManualProxy,
+  ManualProxyImport,
+  ProxyInventoryMode,
+  ProxyPoolNode,
+} from "../types";
 
 type NodeRow =
   | { origin: "manual"; node: ManualProxy; id: string }
@@ -117,6 +122,13 @@ type ManualProxyUpdateBody = {
   proxy_url: string;
   enabled: boolean;
   keep_password?: boolean;
+  clear_password?: boolean;
+};
+
+/** PR #51 returns deferred cooling counts and an operator notice. */
+export type ManualProxyImportResult = ManualProxyImport & {
+  deferred_cooldown?: number;
+  notice?: string;
 };
 
 const putManualProxy = (id: string, body: ManualProxyUpdateBody) =>
@@ -177,10 +189,13 @@ export const planManualProxyEdit = (
       body: { proxy_url: proxyUrl, enabled: draft.enabled, keep_password: true },
       clearsPassword: false,
     };
+  const clearsPassword = Boolean(node.has_password && !draft.password);
   return {
     action: "update",
-    body: { proxy_url: proxyUrl, enabled: draft.enabled },
-    clearsPassword: Boolean(node.has_password && !draft.password),
+    body: clearsPassword
+      ? { proxy_url: proxyUrl, enabled: draft.enabled, clear_password: true }
+      : { proxy_url: proxyUrl, enabled: draft.enabled },
+    clearsPassword,
   };
 };
 
@@ -552,13 +567,22 @@ export const summarizeProxyImport = (
     duplicates: number;
     invalid: number;
     failed?: number;
+    deferred_cooldown?: number;
   },
   probed: boolean,
-): ImportSummary => ({
-  addedThrough: probed ? result.added : null,
-  coolingKept: probed ? null : result.added,
-  skipped: result.duplicates + result.invalid + (result.failed ?? 0),
-});
+): ImportSummary => {
+  const deferred = Math.max(0, result.deferred_cooldown ?? 0);
+  // A server-side deferral proves the import was probed even if the local
+  // switch was off, so surface it instead of hiding the returned count.
+  const probedByServer = probed || deferred > 0;
+  return {
+    addedThrough: probedByServer
+      ? Math.max(0, result.added - deferred)
+      : null,
+    coolingKept: probedByServer ? deferred : null,
+    skipped: result.duplicates + result.invalid + (result.failed ?? 0),
+  };
+};
 
 function ProxyImport({
   onClose,
@@ -571,18 +595,25 @@ function ProxyImport({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string>();
   const [summary, setSummary] = useState<ImportSummary>();
+  const [notice, setNotice] = useState<string>();
   const [onlyHealthy, setOnlyHealthy] = useState(false);
   const preview = useMemo(() => parseProxyImport(content), [content]);
   const submit = async () => {
     setBusy(true);
     setFeedback(undefined);
     setSummary(undefined);
+    setNotice(undefined);
     try {
-      const result = await importManualProxies(content, onlyHealthy);
+      const result = (await importManualProxies(
+        content,
+        onlyHealthy,
+      )) as ManualProxyImportResult;
       const counts = summarizeProxyImport(result, onlyHealthy);
+      const deferred = Math.max(0, result.deferred_cooldown ?? 0);
       setSummary(counts);
+      setNotice(result.notice || undefined);
       setFeedback(
-        `已添加 ${result.added}，已存在 ${result.duplicates}，无效 ${result.invalid}${
+        `已添加 ${result.added}${deferred ? `（其中冷却待复检 ${deferred}）` : ""}，已存在 ${result.duplicates}，无效 ${result.invalid}${
           onlyHealthy ? `，测活未通过 ${result.failed ?? 0}` : ""
         }。${result.errors
           .map((item) => `第 ${item.line} 行：${item.detail}`)
@@ -601,7 +632,7 @@ function ProxyImport({
     <Drawer title="批量导入手动引导入口" open size={560} onClose={onClose}>
       <div className="drawer-intro">
         <h2>TXT 或 JSON，一次整理入池</h2>
-        <p>每批最多 1,000 条。重复入口不会覆盖已有凭证。</p>
+        <p>每批最多 1,000 条；重复入口不会覆盖已有凭证。</p>
       </div>
       <label className="file-import">
         <ImportOutlined /> 选择 TXT / JSON 文件
@@ -656,14 +687,19 @@ function ProxyImport({
           </Pill>
         </div>
       )}
+      {notice && (
+        <Alert
+          type="warning"
+          showIcon
+          title="部分新代理待复检"
+          description={notice}
+        />
+      )}
       {feedback && (
         <div className="configuration-budget" role="status">
           {feedback}
         </div>
       )}
-      <p className="field-help">
-        默认仅验证地址格式：仅验证连通性；遇 429/409 共享冷却的节点会保留为待复检，不会误删。凭证不写入浏览器存储。
-      </p>
       <Space align="start">
         <Switch
           checked={onlyHealthy}
@@ -673,7 +709,8 @@ function ProxyImport({
         <div>
           <span>导入后测活（仅保留测通节点）</span>
           <small className="block muted">
-            开启后服务端会调用共享预算测活，冷却与真实失败会被一并移除。
+            开启后按共享预算测活：仅删除真实连接/认证失败；429/409
+            冷却保留待复检。
           </small>
         </div>
       </Space>
@@ -1217,10 +1254,6 @@ export function ProxyNodes({
       ),
     },
   ];
-  const scopeLabel =
-    origin === "pool"
-      ? `持久代理池 (${number(poolTotal ?? pool.data?.total)})`
-      : `手动入口 (${number(manualTotal ?? (manual.data?.manual_proxies ?? []).length)})`;
   return (
     <>
       <div className="table-toolbar">
@@ -1376,10 +1409,7 @@ export function ProxyNodes({
         />
       </div>
       <div className="table-toolbar node-actions">
-        <span className="muted">
-          {scopeLabel} · 共 {number(total)} 个入口 ·{" "}
-          {origin === "pool" ? "服务端分页与能力筛选" : "手动入口独立管理"}
-        </span>
+        <span className="muted">{number(total)} 个入口</span>
         <Space>
           <Button
             icon={<ReloadOutlined />}
@@ -1566,11 +1596,6 @@ export function ProxyNodes({
           }}
         />
       </TableFrame>
-      <p className="table-inline-note">
-        {origin === "pool"
-          ? "新增 / 复查仅处理运维预配置的服务端授权范围。客户端不能提交地址或改变探测目的地；检测遵守共享冷却、租约与预算，冷却跳过不计为失败。"
-          : "手动引导入口检测不做出口 IP 回显，ICP 检测使用共享预算；启停意图与检测健康分开，429/409 冷却不会计为失败。"}
-      </p>
       {editing && (
         <ProxyEditor
           node={editing === "new" ? undefined : editing}

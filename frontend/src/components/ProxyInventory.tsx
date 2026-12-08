@@ -28,11 +28,10 @@ export function ProxyInventory({ mode, count, onClose, onSaved }: {
       <h2>服务端授权清单 · {count} 个节点</h2>
       <p>{mode === "add" ? "仅新增运维清单中尚未入持久池的节点。" : "仅复查运维清单中已在持久池的节点；缺失项不会新增。"}</p>
     </div>
-    <p className="field-help">授权由运维预先配置的只读挂载清单限定；无需再次填写节点或 reference，客户端也不能追加地址或更改探测目的地。空清单不读库、不写库、不出站，清单外节点保持原样。</p>
-    <p className="field-help">此操作仅经受文件权限保护的本地管理通道开放。浏览器经 SSH 本地转发访问，无需管理密钥；不搜索免费节点，不调用 Hunter，沿用既有检测、冷却与预算。</p>
-    <details><summary>同范围本地管理命令</summary>
+    <p className="field-help">授权范围由运维只读清单限定；仅限本地管理通道，不搜索免费节点。</p>
+    <details><summary>本地管理命令</summary>
       <code className="hunter-syntax">python3 scripts/sync_proxy_inventory.py --mode {mode}</code>
-      <p className="field-help">在管理 socket 所在的主机、以拥有该 socket 权限的管理员身份执行；容器内使用 python -m app.proxy_inventory_cli --mode {mode}。</p>
+      <p className="field-help">在管理主机以 socket 权限执行；容器内使用 python -m app.proxy_inventory_cli --mode {mode}。</p>
     </details>
     {error && <Alert type="error" showIcon title="同步失败" description={error} role="alert" />}
     {result && <div className="configuration-budget" role="status">

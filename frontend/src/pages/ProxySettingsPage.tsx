@@ -1,14 +1,6 @@
 import { useEffect, useState } from "react";
-import {
-  Alert,
-  Button,
-  Collapse,
-  Drawer,
-  Popover,
-  Space,
-  Table,
-} from "antd";
-import { InfoCircleOutlined, SettingOutlined } from "@ant-design/icons";
+import { Alert, Button, Collapse, Drawer, Space, Table } from "antd";
+import { SettingOutlined } from "@ant-design/icons";
 import {
   HealthBar,
   LoadError,
@@ -124,30 +116,16 @@ export default function ProxySettingsPage({
     void runs.reload();
     void counts.reload();
   };
-  const total = health?.total ?? 0;
-  const classified =
-    (health?.ready ?? 0) +
-    (health?.cooling ?? 0) +
-    (health?.probing ?? 0) +
-    (health?.dead ?? 0) +
-    (health?.disabled ?? 0);
-  const unclassified = Math.max(0, total - classified);
   const poolTotal = counts.data?.poolTotal;
   const manualTotal = counts.data?.manualTotal;
   return (
     <div className="page proxies-page">
-      <PageHeading
-        eyebrow="NETWORK INFRASTRUCTURE"
-        title="代理池"
-        description="持久池与手动入口分别管理、合并准入；检测共享冷却预算，不直连。"
-      />
+      <PageHeading title="代理池" />
       <section className="panel proxy-health-panel">
         <HealthBar health={health} compact />
         <div
           style={{
-            marginTop: 14,
-            paddingTop: 12,
-            borderTop: "1px solid var(--divider)",
+            marginTop: 12,
             fontSize: 11,
             color: "var(--secondary)",
             display: "flex",
@@ -156,23 +134,21 @@ export default function ProxySettingsPage({
           }}
         >
           <span>
-            合计 <b>{number(total)}</b> = 持久池{" "}
-            <b>{number(poolTotal)}</b> + 手动入口 <b>{number(manualTotal)}</b>
+            持久池 <b>{number(poolTotal)}</b>
           </span>
           <span>
-            可路由 <b>{number(health?.routable)}</b>
+            手动 <b>{number(manualTotal)}</b>
           </span>
           <span>
-            未分类（未验证 / 异常） <b>{number(unclassified)}</b>
+            全池可路由 <b>{number(health?.routable)}</b>
           </span>
-          <span className="muted">健康条只按最终可用性分段，节点表含更多中间态。</span>
         </div>
-        {counts.data?.notice && (
+        {counts.data?.notice && health?.ready === 0 && (
           <Alert
             style={{ marginTop: 12 }}
             type="warning"
             showIcon
-            title="代理池提示"
+            title="代理池不可用"
             description={counts.data.notice}
           />
         )}
@@ -185,12 +161,7 @@ export default function ProxySettingsPage({
       </section>
       <section className="panel proxy-workspace">
         <div className="table-toolbar">
-          <div>
-            <h2 className="inline-heading">代理节点</h2>
-            <p className="muted">
-              刷新列表只读取已保存数据；同步只处理服务端只读授权清单，无需重复填写节点。
-            </p>
-          </div>
+          <h2 className="inline-heading">代理节点</h2>
           <Button icon={<SettingOutlined />} onClick={() => setSettings(true)}>
             来源与调度设置
           </Button>
@@ -204,50 +175,7 @@ export default function ProxySettingsPage({
               inventory.error ?? inventory.data.message ?? "管理通道可用"
             }
           />
-        ) : (
-          <Popover
-            trigger="click"
-            placement="bottomLeft"
-            title="授权清单同步说明"
-            content={
-              <div style={{ maxWidth: 380, fontSize: 12, lineHeight: 1.8 }}>
-                <p>
-                  清单同步只经受文件权限保护的本地管理通道开放，浏览器需经 SSH
-                  本地转发访问；普通 HTTP 页面无法同步。
-                </p>
-                <p>
-                  无需再次填写节点；空清单不读库、不写库、不出站。冷却、租约与共享预算继续生效。
-                </p>
-                <p>
-                  {inventory.error ??
-                    inventory.data?.message ??
-                    "正在读取管理通道状态"}
-                </p>
-              </div>
-            }
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                padding: "8px 20px",
-                borderTop: "1px solid var(--divider)",
-                background: "var(--surface-alt)",
-                fontSize: 11,
-                color: "var(--secondary)",
-                cursor: "help",
-              }}
-            >
-              <InfoCircleOutlined />
-              <span>
-                清单同步默认关闭 · 仅限本地管理通道（当前为普通 HTTP
-                访问，节点检测仍可用）
-              </span>
-              <span style={{ color: "var(--link)" }}>查看说明</span>
-            </div>
-          </Popover>
-        )}
+        ) : null}
         <ProxyNodes
           inventoryEnabled={inventory.data?.enabled === true}
           refreshKey={revision}
@@ -261,7 +189,6 @@ export default function ProxySettingsPage({
         <div className="table-toolbar">
           <div>
             <h2 className="inline-heading">近期更新结果</h2>
-            <p className="muted">授权清单操作与既有来源任务，最近 10 次。</p>
           </div>
           <Button onClick={() => void runs.reload()} loading={runs.loading}>
             刷新运行记录

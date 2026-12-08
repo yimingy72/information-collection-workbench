@@ -179,12 +179,7 @@ export function ProxyChannels() {
   return (
     <>
       <div className="table-toolbar">
-        <div>
-          <h2 className="inline-heading">来源设置</h2>
-          <p className="muted">
-            管理既有来源的启用与调度意图；主页面的授权清单更新不调用这些来源。
-          </p>
-        </div>
+        <h2 className="inline-heading">来源设置</h2>
         <Button
           loading={resource.loading}
           onClick={() => void resource.reload()}
@@ -206,10 +201,6 @@ export function ProxyChannels() {
         pagination={false}
         scroll={{ x: 760 }}
       />
-      <p className="table-inline-note">
-        启用开关影响既有后台调度，Hunter 已启用且配置 Key
-        时会按原计划消耗额度；来源标签不代表节点获授权。此处不提供公开节点搜索、探测与自动入池的一键操作。
-      </p>
       <Modal
         title={`调整刷新间隔 · ${editing ? proxyChannelSourceLabel(editing) : ""}`}
         open={!!editing}

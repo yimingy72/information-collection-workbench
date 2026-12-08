@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import { App, Button, Form, InputNumber, Skeleton } from "antd";
-import { SafetyCertificateOutlined } from "@ant-design/icons";
 import { getProxyPoolSettings, saveProxyPoolSettings } from "../api";
-import { LoadError, Pill, errorText } from "./ui";
+import { LoadError, errorText } from "./ui";
 import { formatDate } from "../formatters";
 import { useResource } from "../hooks/useResource";
 
@@ -23,10 +22,9 @@ export function ProxyPolicy() {
     });
   }, [resource.data, form]);
   return (
-    <div className="policy-layout">
+    <div style={{ padding: "24px 20px" }}>
       <div>
         <h2 className="inline-heading">调度与探活策略</h2>
-        <p className="muted">以人类可读的时间单位配置，保存时转换为秒。</p>
         {resource.error && (
           <LoadError
             message={resource.error}
@@ -65,7 +63,6 @@ export function ProxyPolicy() {
                 name="fetch_hours"
                 label="Hunter 拉取间隔"
                 rules={[{ required: true, message: "请输入拉取间隔" }]}
-                extra="范围 1–168 小时"
               >
                 <InputNumber min={1} max={168} precision={2} suffix="小时" />
               </Form.Item>
@@ -73,7 +70,6 @@ export function ProxyPolicy() {
                 name="probe_minutes"
                 label="探活间隔"
                 rules={[{ required: true, message: "请输入探活间隔" }]}
-                extra="范围 5–43,200 分钟"
               >
                 <InputNumber min={5} max={43200} precision={2} suffix="分钟" />
               </Form.Item>
@@ -114,20 +110,6 @@ export function ProxyPolicy() {
           最近保存 {formatDate(resource.data?.updated_at)}
         </p>
       </div>
-      <aside className="policy-guardrails">
-        <SafetyCertificateOutlined />
-        <h3>共享预算护栏</h3>
-        <Pill>只读 · 不可绕过</Pill>
-        <ul>
-          <li>每入口 5 次 / 8 秒，完成后至少间隔 0.4 秒。</li>
-          <li>单页租约，全局最多 40 个在途请求。</li>
-          <li>真实 429 按共享冷却与 Retry-After 等待。</li>
-          <li>连续创宇盾从 8 秒起平滑递增退避。</li>
-          <li>重新认证、重启与换库均不会清零额度。</li>
-          <li>不检测出口 IP，不回落直连。</li>
-        </ul>
-        <a href="#subdomain-sources">管理共享 Hunter 密钥 →</a>
-      </aside>
     </div>
   );
 }
