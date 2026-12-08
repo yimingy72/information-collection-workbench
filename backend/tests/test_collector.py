@@ -267,3 +267,71 @@ async def test_icp_consumer_uses_incremental_name_cursor(monkeypatch):
     assert "子企业1" in fed
     assert "子企业2" in fed
     assert calls[0] == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_unknown_holding_percent_is_kept_and_traversed_when_threshold_is_zero():
+    class Provider:
+        id = "test"
+        label = "test"
+
+        async def search(self, keyword):
+            root = Company("root", "root", {})
+            return root, [root]
+
+        async def all_pages(self, fetch):
+            return (await fetch(1))[0]
+
+        async def investments(self, company, page):
+            if company == "root":
+                return [Investment("known", "known", 100, {}),
+                        Investment("unknown", "unknown", None, {})], 2
+            return [], 0
+
+    repo = TraversalRepo()
+    errors = await collector._collect_one(
+        repo, Provider(), collector.RunSpec(uuid4(), "root", 2, 0, ["invest"]))
+    assert errors == []
+    assert {"known", "unknown"} <= set(repo.entities)
+    unknown = next(row for row in repo.relationships if row[2] == repo.entities["unknown"])
+    assert unknown[4] is None
+    assert unknown[8]["holding_unknown"] is True
+    assert "比例未知" in unknown[6]
+    payload = next(row[3] for row in repo.results if row[1] == repo.entities["unknown"])
+    assert payload["holding_percent"] is None and payload["holding_unknown"] is True
+
+
+@pytest.mark.asyncio
+async def test_unknown_holding_percent_above_zero_warns_and_still_penetrates():
+    class Provider:
+        id = "test"
+        label = "test"
+
+        async def search(self, keyword):
+            root = Company("root", "root", {})
+            return root, [root]
+
+        async def all_pages(self, fetch):
+            return (await fetch(1))[0]
+
+        async def investments(self, company, page):
+            if company == "root":
+                return [Investment("peered", "peered", 80, {}),
+                        Investment("unknown", "unknown", None, {})], 2
+            return ([Investment("grandchild", "grandchild", 100, {})], 1) if company == "unknown" else ([], 0)
+
+    class CoverageRepo(TraversalRepo):
+        def __init__(self):
+            super().__init__()
+            self.work = []
+
+        async def record_scan_work(self, run_id, kind, stage, key, state):
+            self.work.append((stage, key, state))
+
+    repo = CoverageRepo()
+    errors = await collector._collect_one(
+        repo, Provider(), collector.RunSpec(uuid4(), "root", 3, 51, ["invest"]))
+    assert len(errors) == 1 and "缺少持股比例" in errors[0]
+    assert {"peered", "unknown", "grandchild"} <= set(repo.entities)
+    assert any(stage == "_coverage" and "holding_percent_unknown" in key and state == "failed"
+               for stage, key, state in repo.work)

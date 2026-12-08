@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -19,11 +20,19 @@ from app.concurrency import shared_semaphore
 from .base import SourceFailure
 
 
+# ``httpx`` emits one INFO line per request with the full URL, including auth
+# query strings. The filter below keeps the status line but removes the URL.
+# A scope marker identifies subdomain-source traffic only while that collector
+# is actually issuing a request; proxy-source and Hunter traffic keeps a
+# neutral label instead of being misreported as a subdomain request.
+_http_log_scope: contextvars.ContextVar[str | None] = contextvars.ContextVar("http_log_scope", default=None)
+
+
 class _SafeHTTPLog(logging.Filter):
     def filter(self, record):
-        # httpx's INFO message includes full auth query strings. Preserve status
-        # diagnostics without URLs; httpcore DEBUG can contain auth headers.
-        record.msg, record.args = "子域名 HTTP 请求（URL 与认证信息已隐藏）", ()
+        scope = _http_log_scope.get()
+        label = f"{scope} HTTP 请求" if scope else "HTTP 请求"
+        record.msg, record.args = f"{label}（URL 与认证信息已隐藏）", ()
         return True
 
 
@@ -131,6 +140,7 @@ class CollectorContext:
             await asyncio.sleep(max(0, self._next_at - time.monotonic()))
             self._next_at = time.monotonic() + self.spec.min_interval_seconds
         self.requests += 1
+        scope_token = _http_log_scope.set("子域名来源")
         try:
             async with asyncio.timeout(10):
                 async with self.client.stream(method, url, **kwargs) as response:
@@ -146,6 +156,8 @@ class CollectorContext:
             raise SourceFailure("TIMEOUT", "来源请求超时") from None
         except (httpx.HTTPError, OSError):
             raise SourceFailure("NETWORK_ERROR", "来源网络连接失败") from None
+        finally:
+            _http_log_scope.reset(scope_token)
         self.http_status = response.status_code
         if response.status_code == 429:
             wait = retry_seconds(response)

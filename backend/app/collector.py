@@ -350,9 +350,21 @@ async def _collect_one(
                 if reset is not None:
                     await reset()
 
+        unknown_ratio = [investment for investment in investments if investment.holding_percent is None]
+        if unknown_ratio and spec.holding_percent > 0:
+            # Unknown is not "below threshold". Keep the relationship and make
+            # the uncertainty explicit in coverage telemetry and run warnings.
+            await record_work(
+                repo, spec.id, "_coverage",
+                f"{provider_id}:{company.external_id}:holding_percent_unknown", "failed",
+            )
+            errors.append(
+                f"{source}：{company.name} 有 {len(unknown_ratio)} 个投资关系缺少持股比例，"
+                "已按未知保留并继续穿透"
+            )
         kept = [
             investment for investment in investments
-            if investment.holding_percent is not None and investment.holding_percent >= spec.holding_percent
+            if investment.holding_percent is None or investment.holding_percent >= spec.holding_percent
         ]
         if not kept:
             return
@@ -372,16 +384,20 @@ async def _collect_one(
         queued_children: list[tuple[Company, UUID]] = []
         for investment, child_id in zip(kept, child_ids, strict=True):
             child = Company(investment.external_id, investment.name, investment.payload)
-            ref = f"{child.name} {level + 1}级投资 {investment.holding_percent:.2f}% - {company.name}"
+            holding_unknown = investment.holding_percent is None
+            ratio = "比例未知" if holding_unknown else f"{investment.holding_percent:.2f}%"
+            ref = f"{child.name} {level + 1}级投资 {ratio} - {company.name}"
             result_rows.append((
                 spec.id, child_id, "invest",
-                {"name": investment.name, "holding_percent": investment.holding_percent, "source": source},
+                {"name": investment.name, "holding_percent": investment.holding_percent,
+                 "holding_unknown": holding_unknown, "source": source},
                 _url(provider, INVEST_URL),
                 investment.payload,
             ))
             relationship_rows.append((
                 spec.id, entity_id, child_id, "invest", investment.holding_percent, level + 1,
-                ref, _url(provider, INVEST_URL), {**investment.payload, "source": source},
+                ref, _url(provider, INVEST_URL),
+                {**investment.payload, "source": source, "holding_unknown": holding_unknown},
             ))
             queued_children.append((child, child_id))
         add_results = getattr(repo, "add_results", None)

@@ -180,6 +180,13 @@ def _parse_manual_proxy(value: str) -> dict[str, object]:
         raise HTTPException(400, str(exc)) from exc
 
 
+# A temporary inability to prove health (shared 429, entry cooldown, limiter
+# outage) must never delete a just-imported proxy. Only an explicit business
+# failure is grounds for removing a new node.
+_IMPORT_DELETE_STATUSES = {400, 404, 502}
+_IMPORT_DEFER_STATUSES = {409, 429, 503}
+
+
 def _manual_proxy_error(exc: Exception) -> str:
     return redact_proxy_error(exc)
 
@@ -486,11 +493,15 @@ app.add_middleware(
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
+async def health() -> dict[str, object]:
     if pool is None:
         raise HTTPException(503, "database is not ready")
     await pool.fetchval("SELECT 1")
-    return {"status": "ok"}
+    # Read-only availability probe: never decrypt stored ciphertext and never
+    # return any key material. A missing optional credential key is not a
+    # process failure; it only disables FOFA/Hunter source configuration.
+    from app.subdomain_sources import credentials_key_available
+    return {"status": "ok", "credentials_key_ok": credentials_key_available()}
 
 
 @app.post("/api/v1/collection-runs", response_model=RunSummary, status_code=201)
@@ -1067,7 +1078,18 @@ async def update_manual_proxy(proxy_id: UUID, request: ManualProxyRequest) -> Ma
     row = await current_repo().get_manual_proxy(proxy_id)
     if row is None:
         raise HTTPException(404, "代理不存在")
-    password = str(values["password"])
+    # Never infer a credential wipe from a URL that omits userinfo. The old
+    # full-replacement contract turned a routine edit (or a port-only change)
+    # into an empty password and took every dependent query down with it.
+    new_password = str(values["password"])
+    if request.clear_password:
+        password: str | None = ""
+    elif new_password:
+        password = new_password
+    elif request.keep_password:
+        password = None
+    else:
+        password = ""
     try:
         updated = await current_repo().update_manual_proxy(
             proxy_id,
@@ -1099,7 +1121,7 @@ async def import_manual_proxies(request: ManualProxyImportRequest) -> ManualProx
     store = current_repo()
     before = {row["id"] for row in await store.list_manual_proxies()} if request.only_healthy else set()
     added = await store.import_manual_proxies(values, request.enabled)
-    duplicates, failed_count = len(values) - added, 0
+    duplicates, failed_count, deferred = len(values) - added, 0, 0
     if request.only_healthy:
         urls = {manual_proxy_url(row) for row in values}
         rows = [row for row in await store.list_manual_proxies() if manual_proxy_url(dict(row)) in urls]
@@ -1108,17 +1130,30 @@ async def import_manual_proxies(request: ManualProxyImportRequest) -> ManualProx
             async with semaphore:
                 try:
                     await test_manual_proxy(row["id"])
-                    return None
-                except HTTPException:
-                    # Only verified new imports survive. An inconclusive test
-                    # never removes or overwrites an existing operator entry.
-                    return row["id"] if row["id"] not in before else None
-        failed = [node_id for node_id in await asyncio.gather(*(verify(row) for row in rows)) if node_id]
+                    return "ok"
+                except HTTPException as exc:
+                    # An inconclusive test never removes or overwrites an
+                    # existing operator entry.
+                    if row["id"] in before:
+                        return "existing"
+                    if exc.status_code in _IMPORT_DEFER_STATUSES:
+                        return "deferred"
+                    if exc.status_code in _IMPORT_DELETE_STATUSES:
+                        return "delete"
+                    return "deferred"
+        outcomes = await asyncio.gather(*(verify(row) for row in rows))
+        failed = [row["id"] for row, outcome in zip(rows, outcomes) if outcome == "delete"]
+        deferred = sum(outcome == "deferred" for outcome in outcomes)
         await store.delete_manual_proxies(failed)
         failed_count = len(failed)
         added = max(0, added - len(failed))
+    notice = ""
+    if deferred:
+        notice = (f"{deferred} 个新代理因共享冷却或限流暂未完成测活，已保留为 configured，"
+                  "请在冷却结束后重新检测（未按失败删除）。")
     return ManualProxyImportResponse(
         added=added, duplicates=duplicates, invalid=len(errors), errors=errors, failed=failed_count,
+        deferred_cooldown=deferred, notice=notice,
     )
 
 
@@ -1211,8 +1246,11 @@ async def test_manual_proxy(proxy_id: UUID) -> ManualProxyTestResponse:
         raise HTTPException(409, str(exc)) from exc
     except IcpSharedRateLimited as exc:
         # A shared 429 is an upstream throttle, not a broken proxy: restore the
-        # pre-probe status and never touch enabled or failure_count.
-        await limiter.cooldown(None, exc.delay)
+        # pre-probe status and never touch enabled or failure_count. Only a
+        # fresh upstream 429 may push the shared cooldown further; a passive
+        # cooldown notice from another process/run must not extend it.
+        if exc.upstream:
+            await limiter.cooldown(None, exc.delay)
         await store.set_manual_proxy_result(
             proxy_id,
             status=str(values.get("status") or "configured"),
@@ -1488,6 +1526,11 @@ async def get_hunter_balance() -> HunterBalanceView:
 async def get_proxy_pool_settings() -> ProxyPoolSettingsView | JSONResponse:
     try:
         return _proxy_pool_settings_view(await current_repo().get_proxy_pool_settings())
+    except SourceFailure as exc:
+        # Keep the actionable credential code (for example
+        # CREDENTIALS_KEY_UNAVAILABLE); the generic 503 hides the only reason
+        # an operator can act on. No ciphertext or key fragment crosses here.
+        return error_response(exc)
     except Exception:
         return api_error(503, "SETTINGS_UNAVAILABLE", "代理池设置暂不可用，请稍后重试", retryable=True)
 

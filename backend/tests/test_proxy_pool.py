@@ -20,7 +20,7 @@ from proxy_helpers import proxy_config
     ('host.test:8080', 'http'), ('https://host.test:443', 'https'),
     ('socks://user:p%40ss@host.test:1080', 'socks5'),
     ('socks5://host.test:1080', 'socks5'), ('socks5h://host.test:1080', 'socks5h'),
-    ('http://[::1]:8080', 'http'),
+    ('http://[2606:4700:4700::1111]:8080', 'http'),
 ])
 def test_proxy_protocols_and_credentials_roundtrip(value, scheme):
     row = parse_proxy_url(value)
@@ -38,6 +38,26 @@ def test_proxy_protocols_and_credentials_roundtrip(value, scheme):
 def test_invalid_proxy_urls_fail_without_exposing_credentials(value):
     with pytest.raises(ValueError):
         parse_proxy_url(value)
+
+
+@pytest.mark.parametrize('value', [
+    'http://127.0.0.1:8080', 'http://127.10.20.30:8080', 'http://[::1]:8080',
+    'socks5://localhost:1080', 'socks5://api.localhost:1080',
+    'http://169.254.169.254:80', 'http://[fe80::1]:8080',
+    'http://10.0.0.5:8080', 'http://192.168.1.5:8080',
+    'http://metadata.google.internal:80', 'http://instance-data.ec2.internal:80',
+])
+def test_manual_proxy_rejects_loopback_link_local_private_and_metadata(value):
+    # The API dials this stored address later; these targets are SSRF primitives.
+    with pytest.raises(ValueError, match='内网|环回|元数据'):
+        parse_proxy_url(value)
+
+
+def test_private_endpoints_require_explicit_operator_opt_in(monkeypatch):
+    from app.proxy_pool import app_settings
+    monkeypatch.setattr(app_settings, 'proxy_allow_private_endpoints', True)
+    assert parse_proxy_url('http://127.0.0.1:8080')['host'] == '127.0.0.1'
+    assert parse_proxy_url('socks5://localhost:1080')['scheme'] == 'socks5'
 
 
 def test_pool_only_drops_dead_nodes():

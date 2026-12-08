@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import re
@@ -16,6 +17,7 @@ import certifi
 
 from app.icp_budget import IcpSharedRateLimited, retry_after_seconds
 from app.concurrency import shared_semaphore
+from app.settings import settings as app_settings
 
 ICP_PROBE_URL = "https://beian.miit.gov.cn/"
 logger = logging.getLogger(__name__)
@@ -89,6 +91,33 @@ def is_connection_failure(error: BaseException | None) -> bool:
     return any(marker in detail for marker in _CONNECT_FAILURE_MARKERS)
 
 
+_METADATA_HOSTNAMES = {
+    "localhost", "localhost.localdomain", "metadata", "metadata.google.internal",
+    "instance-data", "instance-data.ec2.internal",
+}
+
+
+def _reject_unsafe_proxy_host(host: str) -> None:
+    """Keep the manual proxy dial target out of the local/metadata network.
+
+    The manual proxy list is writable from the API, and the server later dials
+    the stored address. Allowing loopback or link-local targets would turn that
+    entry into a generic SSRF primitive against the host and cloud metadata.
+    Operators with a legitimate private-network proxy can opt in explicitly.
+    """
+    if app_settings.proxy_allow_private_endpoints:
+        return
+    name = str(host or "").strip().rstrip(".").casefold()
+    if name in _METADATA_HOSTNAMES or name.endswith(".localhost"):
+        raise ValueError("代理地址不能使用环回、链路本地或云元数据主机名；如确需内网代理，请设置 PROXY_ALLOW_PRIVATE_ENDPOINTS=true")
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return
+    if not address.is_global:
+        raise ValueError("代理地址不能使用环回、链路本地、内网或云元数据地址；如确需内网代理，请设置 PROXY_ALLOW_PRIVATE_ENDPOINTS=true")
+
+
 def parse_proxy_url(value: str) -> dict[str, Any]:
     raw = str(value or "").strip()
     if any(character.isspace() for character in raw):
@@ -108,6 +137,7 @@ def parse_proxy_url(value: str) -> dict[str, Any]:
         host = parsed.hostname
         if ":" not in host:
             host = host.encode("idna").decode("ascii")
+        _reject_unsafe_proxy_host(host)
         return {
             "scheme": scheme,
             "host": host,

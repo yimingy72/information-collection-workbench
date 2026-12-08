@@ -84,6 +84,23 @@ def decrypt_credentials(source_id: str, ciphertext: bytes | None) -> dict:
         raise SourceFailure("CREDENTIALS_CORRUPTED", "凭证密文损坏、主密钥不匹配或来源绑定无效，请恢复密钥或重新配置") from None
 
 
+def credentials_key_available() -> bool:
+    """Whether a master key can be constructed, without touching any ciphertext."""
+    try:
+        credentials_fernet()
+        return True
+    except SourceFailure:
+        return False
+
+
+CREDENTIAL_FAILURE_CODES = {"CREDENTIALS_KEY_UNAVAILABLE", "CREDENTIALS_CORRUPTED"}
+
+
+def credential_failure_reason(error: SourceFailure) -> str:
+    return ("credentials_key_unavailable" if error.code == "CREDENTIALS_KEY_UNAVAILABLE"
+            else "credentials_corrupted")
+
+
 def default_settings(spec):
     return {"source_id": spec.id, "enabled": spec.default_enabled, "proxy_mode": spec.proxy_mode,
             "public_values": {}, "credentials_ciphertext": None, "revision": 0,
@@ -132,19 +149,45 @@ class SubdomainSourceService:
                        **decrypt_credentials(source_id, row.get("credentials_ciphertext"))}
         return spec, row, credentials
 
-    def view(self, spec, row, values, config=None):
+    async def load_safe(self, source_id):
+        """Load one source without turning a credential fault into an outage.
+
+        Only the credential envelope degrades (missing/rotated master key or
+        corrupt ciphertext); database and programming errors still propagate.
+        The returned error is a ``SourceFailure`` so callers can expose its
+        structured code without reading any ciphertext.
+        """
+        try:
+            spec, row, values = await self.load(source_id)
+            return spec, row, values, None
+        except SourceFailure as exc:
+            if exc.code not in CREDENTIAL_FAILURE_CODES:
+                raise
+            spec = get_spec(source_id)
+            row = await self.repo.get_subdomain_source_settings(source_id)
+            row = dict(row) if row else default_settings(spec)
+            return spec, row, dict(row.get("public_values") or {}), exc
+
+    def view(self, spec, row, values, config=None, credential_error=None):
         fields = spec.credential_fields
         missing = [f["name"] for f in fields if f["required"] and not values.get(f["name"])]
         configured = bool(values) and not missing
         reason = "retired" if spec.availability == "retired" else "disabled" if not row["enabled"] else (
             "not_configured" if spec.auth_mode == "required" and missing else None)
-        if not reason and config is not None and spec.network_transport != "system_dns" and not proxy_routes(config, row["proxy_mode"]):
+        if credential_error is not None:
+            # A single broken envelope must not imply that neighbouring sources
+            # are broken too. Keep the row visible so the operator can clear the
+            # unusable ciphertext and configure the source again.
+            configured = False
+            reason = credential_failure_reason(credential_error)
+        elif not reason and config is not None and spec.network_transport != "system_dns" and not proxy_routes(config, row["proxy_mode"]):
             reason = "proxy_unavailable"
         metadata = {k: v for k, v in spec.as_dict().items() if k not in {"default_enabled", "min_interval_seconds"}}
         return {**metadata, "docs_url": spec.homepage, "credential_status": {f["name"]: {"configured": bool(values.get(f["name"]))} for f in fields},
                 "public_values": {f["name"]: values[f["name"]] for f in fields if not f["secret"] and f["name"] in values},
                 "configured": configured, "missing_fields": missing, "enabled": row["enabled"],
                 "eligible": reason is None, "blocked_reason": reason, "proxy_mode": row["proxy_mode"],
+                "credential_error": credential_error.as_dict() if credential_error is not None else None,
                 "last_test": row.get("last_test"), "revision": row["revision"],
                 "credential_revision": row["credential_revision"], "updated_at": row.get("updated_at")}
 
@@ -152,8 +195,8 @@ class SubdomainSourceService:
         config = await self.repo.get_runtime_config()
         items = []
         for sid in CATALOG:
-            spec, row, values = await self.load(sid)
-            items.append(self.view(spec, row, values, config))
+            spec, row, values, credential_error = await self.load_safe(sid)
+            items.append(self.view(spec, row, values, config, credential_error))
         return {"catalog_version": CATALOG_VERSION,
                 "policy": {"http_proxy_required": True, "dns_mode": "system", "secret_readback": "configured_only"},
                 "groups": GROUPS, "proxy_pools": {mode: {"available_count": len(proxy_routes(config, mode))}
@@ -191,11 +234,23 @@ class SubdomainSourceService:
         return self.view(spec, dict(saved), values, await self.repo.get_runtime_config())
 
     async def clear(self, source_id, if_match=None, include_public=False):
-        spec, row, values = await self.load(source_id)
+        spec, row, values, credential_error = await self.load_safe(source_id)
         check_revision(row, if_match)
-        cleared = [f["name"] for f in spec.credential_fields if values.get(f["name"]) and (f["secret"] or include_public)]
-        if cleared:
+        if credential_error is not None:
+            # Recovery path: the ciphertext cannot be read with the current key,
+            # but the operator must still be able to discard it and configure
+            # the source again. Public values remain readable and are preserved
+            # unless explicitly included.
+            cleared = [f["name"] for f in spec.credential_fields if f["secret"]]
+            if include_public:
+                cleared += [f["name"] for f in spec.credential_fields
+                            if not f["secret"] and values.get(f["name"])]
             values = {k: v for k, v in values.items() if k not in cleared}
+        else:
+            cleared = [f["name"] for f in spec.credential_fields if values.get(f["name"]) and (f["secret"] or include_public)]
+            if cleared:
+                values = {k: v for k, v in values.items() if k not in cleared}
+        if cleared:
             row.update(credentials_ciphertext=None, public_values=values, last_test=None,
                        credential_revision=row["credential_revision"] + 1)
             saved = await self.repo.save_subdomain_source_settings(row, row["revision"])
@@ -277,10 +332,27 @@ class SubdomainSourceService:
                 "failed": sum(not i["ok"] and i["status"] != "skipped" for i in items)}
 
     async def legacy_settings(self):
-        _, _, fofa = await self.load("fofa")
-        _, _, hunter = await self.load("hunter")
-        return {"fofa_email": fofa.get("email", ""), "fofa_key": fofa.get("api_key", ""),
-                "hunter_key": hunter.get("api_key", "")}
+        """Best-effort legacy FOFA/Hunter view for the runtime config.
+
+        The proxy, enterprise and ICP paths must never fail because an optional
+        third-party credential envelope cannot be opened. Callers receive empty
+        keys plus a structured ``credential_error`` and can keep working.
+        """
+        api = {"fofa_email": "", "fofa_key": "", "hunter_key": "", "credential_error": None}
+        failures = []
+        for source_id in ("fofa", "hunter"):
+            _, _, values, credential_error = await self.load_safe(source_id)
+            if credential_error is not None:
+                failures.append(credential_error)
+                continue
+            if source_id == "fofa":
+                api["fofa_email"] = values.get("email", "")
+                api["fofa_key"] = values.get("api_key", "")
+            else:
+                api["hunter_key"] = values.get("api_key", "")
+        if failures:
+            api["credential_error"] = failures[0].as_dict()
+        return api
 
     async def legacy_update(self, *, fofa_email, fofa_key=None, hunter_key=None):
         # Legacy empty strings explicitly clear keys; new PATCH rejects empty
@@ -304,14 +376,20 @@ class SubdomainSourceService:
                 await self.patch(sid, {"credentials": changes, **({"enabled": True} if key else {})})
         return await self.legacy_settings()
 
-    async def select(self, options):
+    async def select(self, options, config=None):
         selection = options.get("source_selection") or {"mode": "all_enabled"}
         mode = selection.get("mode", "all_enabled")
         requested = selection.get("source_ids", []) if mode == "custom" else list(CATALOG)
         selected, skipped = [], []
-        config = await self.repo.get_runtime_config()
+        # Reuse the caller's single runtime read; the previous second call could
+        # disagree with the config used to build the HTTP routes.
+        config = config if config is not None else await self.repo.get_runtime_config()
         for sid in dict.fromkeys(requested):
-            spec, row, values = await self.load(sid)
+            spec, row, values, credential_error = await self.load_safe(sid)
+            if credential_error is not None:
+                skipped.append({"source_id": sid,
+                                "reason": credential_failure_reason(credential_error)})
+                continue
             if spec.availability == "retired":
                 if mode == "custom":
                     raise SourceFailure("SOURCE_RETIRED", "选定的数据源已退役")

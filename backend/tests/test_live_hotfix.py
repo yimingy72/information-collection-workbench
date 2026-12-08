@@ -194,8 +194,10 @@ async def test_verified_rediscovery_reuses_legacy_socks5h_identity(pg_repo):
     assert await pg_repo.pool.fetchval("SELECT count(*) FROM proxy_pool_nodes") == 1
 
 
-def test_only_explicit_manual_configuration_can_carry_proxy_credentials_or_private_host():
+def test_only_explicit_manual_configuration_can_carry_proxy_credentials_or_private_host(monkeypatch):
     from app.proxy_sources.service import candidate_for_node
+    from app.settings import settings
+    monkeypatch.setattr(settings, "proxy_allow_private_endpoints", True)
     row = {"url": "http://user:secret@127.0.0.1:8080"}
     assert candidate_for_node(row, "maximilianfeix") is None
     manual = candidate_for_node(row, "manual")
@@ -216,8 +218,12 @@ async def test_very_slow_verified_proxy_is_excluded_from_the_main_pool(monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", [429, 502])
-async def test_manual_only_healthy_import_never_keeps_unverified_new_rows(pg_repo, monkeypatch, rejection):
+@pytest.mark.parametrize("rejection, expected_added, expected_failed, expected_deferred, expected_rows", [
+    (429, 2, 0, 1, 2),
+    (502, 1, 1, 0, 1),
+])
+async def test_manual_only_healthy_import_deletes_explicit_failure_but_keeps_cooldown(
+        pg_repo, monkeypatch, rejection, expected_added, expected_failed, expected_deferred, expected_rows):
     from app import main
     from fastapi import HTTPException
     monkeypatch.setattr(main, "repo", pg_repo)
@@ -231,9 +237,14 @@ async def test_manual_only_healthy_import_never_keeps_unverified_new_rows(pg_rep
         response = await client.post("/api/v1/settings/manual-proxies/batch-import", json={
             "content": "http://1.1.1.1:8080\nhttp://2.2.2.2:8080", "only_healthy": True})
     assert response.status_code == 200
-    assert response.json()["added"] == response.json()["failed"] == 1
+    body = response.json()
+    assert (body["added"], body["failed"], body["deferred_cooldown"]) == (
+        expected_added, expected_failed, expected_deferred)
     rows = await pg_repo.list_manual_proxies()
-    assert len(rows) == 1 and rows[0]["host"] == "1.1.1.1" and rows[0]["status"] == "ok"
+    assert len(rows) == expected_rows and rows[0]["host"] == "1.1.1.1" and rows[0]["status"] == "ok"
+    if rejection == 429:
+        assert rows[1]["host"] == "2.2.2.2" and rows[1]["status"] == "configured"
+        assert "保留" in body["notice"]
 
 
 @pytest.mark.asyncio

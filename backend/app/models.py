@@ -405,11 +405,22 @@ class ManualProxyRequest(BaseModel):
     proxy_url: str = Field(min_length=1, max_length=2000)
     enabled: bool = True
     region_hint: Literal["cn", "overseas", "unknown"] | None = None
+    # Editing an existing entry must not silently drop the stored password when
+    # the operator resubmits an address without userinfo. Only an explicit
+    # replacement (password present) or clear_password=True changes it.
+    keep_password: bool = True
+    clear_password: bool = False
 
     @field_validator("proxy_url")
     @classmethod
     def strip_proxy_url(cls, value: str) -> str:
         return str(value or "").strip()
+
+    @model_validator(mode="after")
+    def reject_conflicting_password_intent(self):
+        if self.clear_password and not self.keep_password:
+            raise ValueError("clear_password 与 keep_password=false 不能同时使用")
+        return self
 
 
 class ManualProxyImportRequest(BaseModel):
@@ -430,6 +441,11 @@ class ManualProxyImportResponse(BaseModel):
     invalid: int
     errors: list[ManualProxyImportError]
     failed: int = 0
+    # New nodes whose health could not be proven right now (shared 429, entry
+    # cooldown or a temporary limiter outage). They stay configured for a later
+    # recheck instead of being deleted as if they were broken.
+    deferred_cooldown: int = 0
+    notice: str = ""
 
 
 class ManualProxyDeleteRequest(BaseModel):
