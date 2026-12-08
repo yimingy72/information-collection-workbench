@@ -369,6 +369,58 @@ async def test_failed_probe_keeps_the_run_alive_on_remaining_lanes(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_retry_uses_ready_lane_while_reserve_warmup_is_pending(monkeypatch):
+    reserve_started = asyncio.Event()
+    finish_reserve = asyncio.Event()
+    other_started = asyncio.Event()
+    retried = asyncio.Event()
+    calls = []
+    reserve_cancelled = asyncio.Event()
+
+    async def warmup(client, routes, **kwargs):
+        if routes == ["http://proxy2.test:8080"]:
+            reserve_started.set()
+            try:
+                await finish_reserve.wait()
+            finally:
+                reserve_cancelled.set()
+        await kwargs["on_lane_ready"](0)
+
+    async def page(client, name, page, **kwargs):
+        calls.append((name, kwargs["route_proxy"]))
+        if name == "A" and sum(item[0] == "A" for item in calls) == 1:
+            await other_started.wait()
+            raise miit.IcpPageError("fixture failure")
+        if name == "B":
+            other_started.set()
+            await reserve_started.wait()
+        else:
+            retried.set()
+        return {"rows": [], "pages": 1, "total": 0}
+
+    monkeypatch.setattr(miit, "ICP_CONCURRENCY", 2)
+    monkeypatch.setattr(miit, "ICP_WARMUP_ENABLED", True)
+    monkeypatch.setattr(miit, "_build_egress_probe", lambda *args: None)
+    monkeypatch.setattr(miit, "_warmup_ready_proxies", warmup)
+    monkeypatch.setattr(miit, "_fetch_page", page)
+    repo = _Repo(3)
+    task = asyncio.create_task(miit.collect_icp(repo, uuid4(), ["A", "B"]))
+    try:
+        await asyncio.wait_for(reserve_started.wait(), 2)
+        # The reserve cannot finish, but B's healthy lane can serve A.
+        await asyncio.wait_for(retried.wait(), 2)
+        assert await asyncio.wait_for(task, 2) == []
+        assert [name for name, _ in calls] == ["A", "B", "A"]
+        assert calls[-1][1] == calls[1][1]
+        assert sorted(row[0] for row in repo.cache_writes) == ["A", "B"]
+        assert reserve_cancelled.is_set()
+    finally:
+        finish_reserve.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_page_failure_unbinds_company_session_and_switches_egress(monkeypatch):
     calls = []
 
