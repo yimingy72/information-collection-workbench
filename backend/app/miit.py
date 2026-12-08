@@ -3138,7 +3138,7 @@ async def _collect_icp_from_queue(
                 refresh_wake = asyncio.Event()
                 request_runtime_refresh = refresh_wake.set
                 refresh_failures = 0
-                last_refresh_at = 0.0
+                last_refresh_at = _loop_time()
                 last_refresh_request_at = 0.0
 
                 def activation_key(route: str) -> tuple[str, str]:
@@ -3218,6 +3218,12 @@ async def _collect_icp_from_queue(
 
                 async def refresh_runtime_routes() -> None:
                     nonlocal last_refresh_at
+                    repo_dict = getattr(repo, "__dict__", {})
+                    if (
+                        "get_runtime_config" in repo_dict
+                        and "get_proxy_runtime_config" not in repo_dict
+                    ):
+                        return
                     getter = getattr(repo, "get_proxy_runtime_config", None)
                     if getter is None:
                         return
@@ -3874,83 +3880,87 @@ async def _collect_icp_from_queue(
                             ):
                                 breaker_reason = "所有可用 ICP 入口因重复真实 HTTP 429 在本轮被隔离"
                                 break
-                        if warmup_task is not None and warmup_task.done():
-                            warmup_task.result()
+                        try:
+                            if warmup_task is not None and warmup_task.done():
+                                warmup_task.result()
 
-                        if consecutive_zero_progress > 0:
-                            request_runtime_refresh()
+                            if consecutive_zero_progress > 0:
+                                request_runtime_refresh()
 
-                        loop = asyncio.get_running_loop()
-                        global_wait = max(0.0, _icp_cooldowns.get(loop, 0.0) - loop.time())
-                        sched_wait = (
-                            proxy_pool_scheduler.next_cooling_wait()
-                            if isinstance(
-                                proxy_pool_scheduler, _ICP_PROXY_POOL_SCHEDULER_CLS
-                            )
-                            else 0.0
-                        )
-                        cooling_wait = max(global_wait, sched_wait)
-                        if consecutive_zero_progress > 0:
-                            backoff_base = min(
-                                20.0,
-                                ICP_COMPANY_RETRY_BACKOFF_SECONDS
-                                * 4.0
-                                * consecutive_zero_progress,
-                            )
-                            wait_seconds = max(backoff_base, min(cooling_wait, 20.0))
-                        else:
-                            wait_seconds = min(cooling_wait, 20.0)
-                        if wait_seconds > 0:
-                            with _icp_phase(
-                                run_id,
-                                "cooldown_wait",
-                                company=f"_convergence_round_{convergence_rounds + 1}",
-                            ):
-                                await asyncio.sleep(wait_seconds)
-
-                        convergence_rounds += 1
-                        log.info("icp_company_retry_round=%s", json.dumps({
-                            "run_id": str(run_id),
-                            "round": convergence_rounds,
-                            "companies": len(retry_names),
-                            "zero_progress_streak": consecutive_zero_progress,
-                            "active_lanes": proxy_pool_scheduler.active_lanes,
-                            "adaptive_lanes": lane_gate.lanes,
-                        }, ensure_ascii=False))
-                        round_queue: asyncio.Queue[str | None] = asyncio.Queue()
-                        for name in retry_names:
-                            cooldown_requeues[name] = 0
-                            queued_at[name] = _loop_time()
-                            await round_queue.put(name)
-                        await round_queue.put(None)
-
-                        async def round_driver(q: asyncio.Queue[str | None] = round_queue) -> None:
-                            join = asyncio.create_task(q.join())
-                            try:
-                                watched = (
-                                    {join, warmup_task}
-                                    if warmup_task is not None and not warmup_task.done()
-                                    else {join}
+                            loop = asyncio.get_running_loop()
+                            global_wait = max(0.0, _icp_cooldowns.get(loop, 0.0) - loop.time())
+                            sched_wait = (
+                                proxy_pool_scheduler.next_cooling_wait()
+                                if isinstance(
+                                    proxy_pool_scheduler, _ICP_PROXY_POOL_SCHEDULER_CLS
                                 )
-                                done, _ = await asyncio.wait(
-                                    watched, return_when=asyncio.FIRST_COMPLETED
+                                else 0.0
+                            )
+                            cooling_wait = max(global_wait, sched_wait)
+                            if consecutive_zero_progress > 0:
+                                backoff_base = min(
+                                    20.0,
+                                    ICP_COMPANY_RETRY_BACKOFF_SECONDS
+                                    * 4.0
+                                    * consecutive_zero_progress,
                                 )
-                                if warmup_task in done:
-                                    warmup_task.result()
-                                await join
-                            finally:
-                                join.cancel()
-                                await asyncio.gather(join, return_exceptions=True)
+                                wait_seconds = max(backoff_base, min(cooling_wait, 20.0))
+                            else:
+                                wait_seconds = min(cooling_wait, 20.0)
+                            if wait_seconds > 0:
+                                with _icp_phase(
+                                    run_id,
+                                    "cooldown_wait",
+                                    company=f"_convergence_round_{convergence_rounds + 1}",
+                                ):
+                                    await asyncio.sleep(wait_seconds)
 
-                        await run_phase(
-                            round_driver(),
-                            round_queue,
-                            initial_workers=max(
-                                1, min(worker_target[0], len(retry_names))
-                            ),
-                            allow_inline_retry=False,
-                            retry_round=True,
-                        )
+                            convergence_rounds += 1
+                            log.info("icp_company_retry_round=%s", json.dumps({
+                                "run_id": str(run_id),
+                                "round": convergence_rounds,
+                                "companies": len(retry_names),
+                                "zero_progress_streak": consecutive_zero_progress,
+                                "active_lanes": proxy_pool_scheduler.active_lanes,
+                                "adaptive_lanes": lane_gate.lanes,
+                            }, ensure_ascii=False))
+                            round_queue: asyncio.Queue[str | None] = asyncio.Queue()
+                            for name in retry_names:
+                                cooldown_requeues[name] = 0
+                                queued_at[name] = _loop_time()
+                                await round_queue.put(name)
+                            await round_queue.put(None)
+
+                            async def round_driver(q: asyncio.Queue[str | None] = round_queue) -> None:
+                                join = asyncio.create_task(q.join())
+                                try:
+                                    watched = (
+                                        {join, warmup_task}
+                                        if warmup_task is not None and not warmup_task.done()
+                                        else {join}
+                                    )
+                                    done, _ = await asyncio.wait(
+                                        watched, return_when=asyncio.FIRST_COMPLETED
+                                    )
+                                    if warmup_task in done:
+                                        warmup_task.result()
+                                    await join
+                                finally:
+                                    join.cancel()
+                                    await asyncio.gather(join, return_exceptions=True)
+
+                            await run_phase(
+                                round_driver(),
+                                round_queue,
+                                initial_workers=max(
+                                    1, min(worker_target[0], len(retry_names))
+                                ),
+                                allow_inline_retry=False,
+                                retry_round=True,
+                            )
+                        except IcpEgressUnavailable as exc:
+                            breaker_reason = redact_proxy_error(exc) or str(exc)
+                            break
                         progressed = sum(
                             1 for name in retry_names if name not in last_failures
                         )

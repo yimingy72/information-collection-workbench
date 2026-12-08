@@ -467,6 +467,7 @@ async def test_company_avoids_previously_failed_route_and_absorbs_runtime_route(
         monkeypatch, concurrency=2, max_rounds=8, zero_progress_rounds=5
     )
     monkeypatch.setattr(miit, "ICP_RUNTIME_ROUTE_REFRESH_SECONDS", 0.01)
+    monkeypatch.setattr(miit, "ICP_COMPANY_RETRY_BACKOFF_SECONDS", 0.005)
     repo = _DynamicRepo(["http://proxy0.test:8080"])
     seen_routes: list[str] = []
 
@@ -474,12 +475,13 @@ async def test_company_avoids_previously_failed_route_and_absorbs_runtime_route(
         route = kwargs["route_proxy"]
         seen_routes.append(route)
         if "proxy0.test" in route:
-            if len(seen_routes) >= 2:
+            if len(seen_routes) >= 2 and len(repo.dynamic_routes) < 2:
                 # Publish a new healthy route during convergence; runtime refresh picks it up.
                 repo.dynamic_routes = [
                     "http://proxy0.test:8080",
                     "http://proxy1.test:8080",
                 ]
+                await asyncio.sleep(0.02)
             raise miit.IcpPageError("HTTP 521：旧节点瞬态不可用")
         return {"rows": [_row(name)], "pages": 1, "total": 1}
 
