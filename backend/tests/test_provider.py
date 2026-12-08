@@ -125,12 +125,16 @@ def test_holding_filter_and_depth_with_fake_provider(monkeypatch):
     asyncio.run(collect_run(repo, [provider], RunSpec(uuid4(), "root", 2, 51, ["invest"])))
     assert ("partner", "1") not in provider.calls
     assert {item[5] for item in repo.relationships} == {1, 2}
-    assert len(repo.relationships) == 2
+    # Unknown holding_percent is retained and traversed; known-but-below-threshold is filtered.
+    # Both surviving level-1 parents point at the same grandchild, so the relationship
+    # count grows from 2 to 4 while the entity set stays deduplicated.
+    assert len(repo.relationships) == 4
     invest_payloads = [item[3] for item in repo.results if item[2] == "invest"]
     names = {payload["name"] for payload in invest_payloads}
     assert "filtered" not in names
-    assert "unknown" not in names
-    assert "kept" in names
+    assert {"kept", "unknown", "grandchild"} <= names
+    unknown = next(payload for payload in invest_payloads if payload["name"] == "unknown")
+    assert unknown["holding_percent"] is None and unknown["holding_unknown"] is True
 
 
 

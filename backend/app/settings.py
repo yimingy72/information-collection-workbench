@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     icp_global_max_inflight: int = Field(default=0, ge=0, le=256)
     icp_page_timeout_seconds: float = Field(default=30.0, ge=10.0, le=90.0)
     proxy_max_latency_ms: int = Field(default=8000, ge=500, le=30000)
+    # Manual proxy entries are server-side dial targets. Loopback, link-local,
+    # cloud metadata and private ranges are rejected unless an operator has a
+    # legitimate private-network proxy and opts in explicitly.
+    proxy_allow_private_endpoints: bool = False
     hunter_daily_max_points: int = Field(default=500, ge=10, le=5000)
     # proxy requires a verified cn manual proxy. direct is an explicit opt-in
     # for a host whose own public egress is already in China; it never falls

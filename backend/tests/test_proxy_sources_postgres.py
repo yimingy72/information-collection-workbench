@@ -153,6 +153,8 @@ async def test_authorized_inventory_preserves_boundaries_and_history_in_postgres
 
     fixture = InventoryRepo()
     monkeypatch.setattr(service, "probe_candidates", fixture.probe_candidates)
+    from app.settings import settings
+    monkeypatch.setattr(settings, "proxy_allow_private_endpoints", True)
     outside = (await pg_repo.upsert_source_proxy_nodes([value(ip="192.0.2.99")], "legacy-import"))[0]
     original = dict(await pg_repo.get_proxy_pool_node(outside["id"]))
     node = inventory_node("socks5h://operator:fixture-password@192.0.2.11:1080", ["one"])

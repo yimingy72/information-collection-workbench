@@ -30,7 +30,7 @@
 
 `require_proxy_urls()` 接受 `enabled` 且 `status <> 'dead'` 的入口，`error` 排在 `ok` 之后仍参与选路；没有可路由入口时按“全部手动停用 / 全部 dead（带恢复秒数）/ 未配置”给出可诊断错误；全部冷却只在设置页提示“N 秒后恢复”，因为冷却中的入口仍留在池里等待，不会让查询立即失败。API 创建任务前检查，worker / collector 执行时再次读取配置。设置 API 仅返回 `has_password`，错误信息中的认证 URL 脱敏。更改代理地址或认证后需重新检测；探测永远不修改 `enabled`。
 
-`POST /settings/manual-proxies/batch-import` 校验文本 / JSON 并批量插入，数据库唯一键跳过重复而不覆盖原行；响应只含新增 / 重复 / 无效数量及脱敏错误。`batch-delete` 仅按所选 UUID 删除代理，不删除预算历史。两个入口均位于 `/api/v1` 下。
+`POST /settings/manual-proxies/batch-import` 校验文本 / JSON 并批量插入，数据库唯一键跳过重复而不覆盖原行；响应含新增 / 重复 / 无效数量、脱敏错误，以及 `deferred_cooldown` / `notice`。`only_healthy` 只删除明确 `400/404/502` 的新候选；`429` / `409` / `503` 属于暂时无法判断，新节点保留为 `configured` 供冷却后复检，既有条目永不在此流程删除。`batch-delete` 仅按所选 UUID 删除代理，不删除预算历史。两个入口均位于 `/api/v1` 下。PUT 编辑默认 `keep_password=true`，URL 未携带新密码时由 SQL 的 `COALESCE` 保留原密码；URL 未携带 username 且未显式 `clear_password=true` 时也保留原 username，避免只改端口后变成 `:secret@host`。只有提供新密码 / 新 username 或显式 `clear_password=true` 才覆盖；`clear_password=true` 与 URL 新密码同时出现按矛盾输入返回 422，`keep_password=false` 与 `clear_password=true` 可同时使用并执行清空。手动代理 URL 默认拒绝环回、链路本地、云元数据与内网目标；`PROXY_ALLOW_PRIVATE_ENDPOINTS=true` 仅供确有内网代理的部署。
 
 企业数据源按出口隔离客户端：天眼查的 `_clients[route]` 为每条出口持有一个 `AsyncClient`，请求前先选出口、再用该出口的 client 发送，投资预算票与既有冷却以同一出口为键；处于冷却的出口会被新请求跳过。保留既有50/min规划预算及账本。搜索遇到裸302004、明确登录、HTTP401/403 仍抛不可重试异常并停止本次调用。投资页把这四类响应视为本页在该出口的拒绝：`_InvestmentPageState` 记录轮次和逐出口证据，`_send` 在等待 allocation lock 前写本页暂停并冷却出口，`_request_investment` 随即换下一个可用出口；整轮被拒后按60秒起、翻倍到600秒退避重排。页面最多执行8个有请求轮次或30分钟硬截止（先到先算；截止覆盖预算领取、allocation lock 等待和真实发送，截止后不再领取新票或发送新包）；只有每个当前 tyc_ok 出口在本页最近10分钟内都有至少两次明确拒绝才以 `denials_persistent` 结束，否则上限到期以 `retry_budget_exhausted` 结束并明确标记证据不完整。`TianyanchaInvestmentPageExhausted` 携带逐出口拒绝证据、`skipped` 列表和 `in_flight` 列表。`skipped` 逐项含 scope、reason、http_status、delay_seconds、asked_before、sent、observed_at；reason 为 `not_asked` / `paid_but_not_sent` / `sent_without_denial` / `in_flight_before_deadline` / `egress_cooldown` / `investment_cooldown` / `budget_deferred`。被跳过出口不计作拒绝证据；跨截止的在途 302004/401/403 进入 `in_flight` 并标 `in_flight_before_deadline`，只作诊断，不进入拒绝证据。429保留完整Retry-After（含HTTP日期和超过900秒的等待），本次调用停止；拒绝不伪造配额连击或成功。不能把整份路由列表交给 `ProxyPoolTransport`：它在内部轮询所有出口，记账出口与实际出包出口会不一致。
 
@@ -80,7 +80,7 @@ Hunter 发送前拒绝空输入与超过 5 个 OR 的查询（引号内容不算
 
 1. `POST /api/v1/collection-runs` 检查可用代理，创建排队任务并立即返回。
 2. worker 通过租约领取任务，无跨任务企业查询锁。明确以公司类型结尾的完整企业名称先投递根 ICP，与企业搜索并行；简称等输入仍等待来源确认。后续投资主体实时投递并去重。
-3. 投资按层处理，保证共享企业按最浅深度继续穿透。各来源请求共享进程并发上限，分页核对唯一主体数。
+3. 投资按层处理，保证共享企业按最浅深度继续穿透。各来源请求共享进程并发上限，分页核对唯一主体数。持股比例缺失（`holding_percent is None`）按“未知”保留并继续穿透，结果行写 `holding_unknown=true`；阈值 >0 时额外写 `_coverage` 警告与运行提示，不再静默丢弃。
 4. ICP 名单从 `stream_seq` 增量读取，生产者结束后全量核对，避免事务提交顺序导致漏投递。
 5. ICP 先读取完整且未过期的企业缓存，未命中企业进入滚动队列。
 6. 每入口默认 1 个本地调度槽位（可配置 1～8，工作线程数最高 256、实际随健康池收敛）；槽位真正按出口 URL 去重计价，展开车道不会放大 5 页 / 8 秒。完整候选代理列表与线程数分离。优先健康且有成功记录的入口；首选忙或冷却时选择其他就绪入口；入口释放、轮换或延后时唤醒等待协程，重新计算可用入口及最早调度时间。预热未完成的 lane 不参与选路。
@@ -131,12 +131,12 @@ SIGTERM / SIGINT 触发优雅退出：不再领取新任务，已领取的 run �
 ## 子域名与实时结果
 
 - 新模块 `subdomain_engine/base.py, catalog.py, registry.py, collectors.py` 固定注册来源，AsyncIterator 逐页产出；`subdomains.py` 保留旧对外符号。目录标注支持 / 实验 / 退役，退役源不能派发，缺必填 Key 不出网。
-- `pipeline.py` 根并发 5；整根生命周期共用 4096 容量 DNS 队列、128 异步 DNS 并发，DNS 有效结果即时合批写库；数据库结果充当独立 HTTP 队列（容量 128）的持久待办。HTTP 工人数按 `min(160, max(1, distinct_healthy_tunnels * 4))` 计算，进程共享 160 上限；兼容 facade 也走相同动态路径。`ProxyPoolTransport` 按入口摘要跨客户端共享 8 连接许可，响应正文关闭才释放；同一目标 host 串行、完成后至少 0.4 秒，429 的 Retry-After 冷却不换出口绕过。来源只等待 DNS 队列反压，不等待 HTTP；完成屏障等待所有来源、DNS、正在刷写的批次与 HTTP enrichment。
+- `pipeline.py` 根并发 5；整根生命周期共用 4096 容量 DNS 队列、128 异步 DNS 并发，DNS 有效结果即时合批写库；数据库结果充当独立 HTTP 队列（容量 128）的持久待办。HTTP 工人数按 `min(160, max(1, distinct_healthy_tunnels * 4))` 计算，进程共享 160 上限；兼容 facade 也走相同动态路径。`ProxyPoolTransport` 按入口摘要跨客户端共享 8 连接许可，响应正文关闭才释放；同一目标 host 串行、完成后至少 0.4 秒，429 的 Retry-After 冷却不换出口绕过。来源只等待 DNS 队列反压，不等待 HTTP；完成屏障等待所有来源、DNS、正在刷写的批次与 HTTP enrichment。`select()` 复用任务已加载的 runtime config，单源 `load_safe()` 的凭证故障降级为该源 `skipped` / `failed`，不会拖垮其它来源或整个 root。
 - `dns.py` 使用 dnspython 原生异步系统 resolver，读取系统配置，A / AAAA 并行、CNAME / TTL 缓存、短负缓存、singleflight、临时错误重试一次；无 getaddrinfo 线程或 Alidns HTTP。根级与实际嵌套父级按三个随机探针检测泛解析；CDN 采用版本化 CNAME 后缀证据。
 - `transport.proxy_routes` 对 pool / overseas_pool 调用 `require_proxy_urls(capability="global_ok")`，使用健康手动入口及已批准通用池，overseas_pool 加地域过滤。cn_pool 使用明确国内、已验证的手动入口与已批准 `icp_ok` 非 SOCKS4 节点；公开通用能力不提升为 ICP / 天眼查授权。地域先取已知 `region`，再取已知 `region_hint`，否则 unknown；049 保留池的 region，050 只给手动表增加 hint，不产生 SQL 列冲突。每来源 / 每页 / 测试通过 PostgreSQL `subdomain_source_state` 共享最小间隔与 429 冷却；Hunter 采集复用 `app.hunter.hunter_search` 的 URL-safe base64、无时间范围，并与代理池使用同一 `hunter:<SHA256(key)>` 发送槽。
 - HTTP 存活 / 元数据逐跳限制授权域与 80/443，先解析公共 IP，再通过代理访问该固定 IP 并保留 Host / TLS SNI，防止代理端二次 DNS 重绑定；正文有限读取，只提取范围内名字，不保存正文。
 - 来源缓存按版本与 auth_scope 区分，匿名 Netlas 不复用 Key 权限缓存；只有分页读完且无截断才缓存。来源统计在 `subdomain_run_sources` 记录结构化状态与安全错误；worker 由结构化完整性决定 partial，不依赖中文警告内容。
-- `subdomain_sources.py` Fernet 加密源级秘密，envelope 绑定 source_id；公开字段独立保存。PATCH / DELETE 原子 revision CAS，If-Match 过期 412；临时凭证测试不保存，过时测试不能覆盖新配置。旧设置与 Hunter 池统一读加密入口。
+- `subdomain_sources.py` Fernet 加密源级秘密，envelope 绑定 source_id；公开字段独立保存。PATCH / DELETE 原子 revision CAS，If-Match 过期 412；临时凭证测试不保存，过时测试不能覆盖新配置。旧设置与 Hunter 池统一读加密入口。`Repository.get_runtime_config()` 通过 `legacy_settings()` 的降级只读取 FOFA/Hunter；主密钥缺失或密文损坏只返回空凭证 + `credential_error`，绝不阻断企业采集、ICP、代理池、设置页或 worker 循环。源目录逐源捕获解密错误，只把该源标为 `configured=false` / `blocked_reason=credentials_*`，清空凭证后仍可自助恢复。`/api/health` 只读返回 `credentials_key_ok`；`/api/v1/proxy-pool/settings` 对凭证故障保留具体错误码。
 - worker 同时核验引擎 `CollectionWarnings.incomplete` 与 `subdomain_run_sources` 的持久完整性；旧无类型警告保守判为不完整。总览就绪聚合同时核验 approved、能力、地域、停用与预算冷却，不将未批准候选计入可路由。
 - 关系、ICP、子域名结果与状态变更触发 PostgreSQL NOTIFY；SSE 按 stream_seq 合并 DNS / HTTP 更新。页面首开只读一页，完成后分页，导出再拉全量；保持列表与详情互斥。
 

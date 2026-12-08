@@ -249,7 +249,7 @@ class StreamingPipeline:
 async def collect_subdomains(repo, run_id, domains, options, *, lease_id):
     from app import subdomains as api
     from app.proxy_pool import ProxyPoolTransport
-    from app.subdomain_sources import SubdomainSourceService
+    from app.subdomain_sources import SubdomainSourceService, credential_failure_reason
     warnings = CollectionWarnings()
     config = await repo.get_runtime_config()
     # All HTTP uses the same healthy general pool, including the legacy facade.
@@ -257,7 +257,7 @@ async def collect_subdomains(repo, run_id, domains, options, *, lease_id):
     legacy = not hasattr(repo, "get_subdomain_source_settings")
     if not urls:
         raise SourceFailure("PROXY_UNAVAILABLE", "没有检测成功的通用代理，已阻止新查询")
-    selected, skipped = ([], []) if legacy else await SubdomainSourceService(repo).select(options)
+    selected, skipped = ([], []) if legacy else await SubdomainSourceService(repo).select(options, config)
     if hasattr(repo, "set_subdomain_source_selection"):
         await repo.set_subdomain_source_selection(run_id, selected, skipped, lease_id=lease_id)
     root_sem = shared_semaphore("subdomain:root", api.ROOT_CONCURRENCY)
@@ -304,7 +304,19 @@ async def collect_subdomains(repo, run_id, domains, options, *, lease_id):
                 elif not legacy:
                     for sid in selected:
                         async def source(sid=sid):
-                            spec, row, creds = await SubdomainSourceService(repo).load(sid)
+                            spec, row, creds, credential_error = await SubdomainSourceService(repo).load_safe(sid)
+                            if credential_error is not None:
+                                # One unreadable credential envelope must not
+                                # fail the whole root/run: record this source
+                                # and keep every other source streaming.
+                                failure = credential_error
+                                await repo.record_subdomain_source(run_id, root, sid, {
+                                    "status": "failed", "error": failure.as_dict(),
+                                    "coverage_note": credential_failure_reason(failure),
+                                }, lease_id=lease_id)
+                                pipeline.warnings.incomplete = True
+                                pipeline.warnings.append(f"{root} · {sid}：{failure.message}")
+                                return
                             if (options.get("source_selection") or {}).get("mode") == "free_only":
                                 creds = {}
                             stats = dict(status="running", candidate_count=0, pages=0, requests=0,

@@ -23,6 +23,13 @@ from app.settings import settings
 from proxy_inventory_fixture import InventoryRepo, inventory_node
 
 
+@pytest.fixture(autouse=True)
+def _allow_trusted_private_inventory_targets(monkeypatch):
+    # The read-only ops inventory may intentionally point at private/internal
+    # proxies; the public manual-proxy endpoint has its own default-denied rule.
+    monkeypatch.setattr(settings, "proxy_allow_private_endpoints", True)
+
+
 @pytest.fixture
 def fixture(monkeypatch, tmp_path):
     repo = InventoryRepo()

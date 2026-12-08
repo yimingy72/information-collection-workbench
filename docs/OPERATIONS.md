@@ -219,6 +219,7 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `TIANYANCHA_INVEST_QUOTA_RETRIES` | 3（1～10） | 仅保留给旧显式配额信号 / 地域封禁分支；投资页的 302004、明确登录、401/403 走页级换出口与跨轮退避，不受该值截断 |
 | 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 `enabled` 且 `status <> 'dead'` 的行数；每个独立出口增加容量 |
 | `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败达到该值才置 `dead` 并退出选路；1～4 次失败只置 `error`，仍参与选路但排到队尾。探测不修改 `enabled` |
+| `PROXY_ALLOW_PRIVATE_ENDPOINTS` | false | 手动代理及运维授权清单默认拒绝环回、链路本地、云元数据与内网地址，防止配置入口变成 SSRF；仅有合法内网代理时才设为 true，并保持 API 不暴露公网 |
 | `HUNTER_EGRESS_MODE` | proxy | Hunter 出口：默认 `proxy` 必须使用检测成功且标注 cn 的手动代理，缺少时拒绝请求；仅显式 `direct` 时由本机直连 `hunter.qianxin.com`，不读取代理池，要求本机公网出口在国内（国内机器建议 direct）。未设置不会静默直连 |
 
 裸 `302004` 表示“未取得业务数据，具体原因未确认”，不能单凭业务码或接口名断言配额、登录或官方API权限。明确 `state/special=mustlogin` 或登录原文才称登录。搜索遇到这些响应结束本次调用，不进入自动重试、分页或换出口。投资页把它们当作本页在该出口被拒：先在 allocation lock 之前写暂停并冷却出口，再换下一个 verified 出口；整轮拒绝后按 60 秒起、翻倍到 600 秒退避重排。页面有硬截止：8 个有请求轮次或 30 分钟墙钟，先到先算，覆盖预算领取、allocation lock 等待和真实发送；截止后不再领取新票、不再发送新包。只有每个当前 tyc_ok 出口在本页最近 10 分钟内都至少两次拒绝才以“拒绝已证明”结束，否则上限到期以“重试预算耗尽、证据不完整”结束，并列出被 419 / 冷却 / 预算跳过而未询问的出口原因。`skipped` 字段为 scope / reason / http_status / delay_seconds / asked_before / sent / observed_at，reason 区分 not_asked、paid_but_not_sent、sent_without_denial、in_flight_before_deadline、egress_cooldown、investment_cooldown、budget_deferred；跨截止的在途拒绝单独写入 in_flight 并标 in_flight_before_deadline，不计入 evidence。原50/min规划、数据库预算和已存在冷却保持；429完整遵守Retry-After，不把拒绝改写成成功或额度耗尽。
@@ -286,7 +287,7 @@ sudo systemctl daemon-reload
 
 在“基础配置 → 代理池配置”添加 `http://[用户:密码@]主机:端口`、`https://...` 或 `socks5://...` / `socks5h://...`。支持省略 HTTP 协议与 IPv6 主机。特殊字符请百分号编码，例如密码中的 `@` 用 `%40`。
 
-批量导入支持每行一个 URL 的 TXT，或代理 URL 数组 / 含 proxies 数组的 JSON（支持 socks5 / proxy_url 等地址字段）。最多 1000 个，重复不改密码或状态，无效行单独报告；新增入口需检测。表格勾选后可批量删除，删除不清空历史限流额度。检测通过代理访问备案官网，正常 521 Cookie 验证页属于连通；不测出口 IP，不跳过 TLS 校验。真实 429 只写共享冷却和提示，**不把入口判为 `error`，也不改 `enabled`**，保留配置供冷却后复测；共享冷却拒绝不误停用其他入口。
+批量导入支持每行一个 URL 的 TXT，或代理 URL 数组 / 含 proxies 数组的 JSON（支持 socks5 / proxy_url 等地址字段）。最多 1000 个，重复不改密码或状态，无效行单独报告；新增入口需检测。`only_healthy` 只删除明确 `400/404/502` 的新候选；共享冷却 `429`、入口冷却 `409`、限流服务 `503` 保留为 `configured`，响应 `deferred_cooldown` / `notice` 提示待复检，不会把冷却中的正常代理误删。PUT 编辑默认 `keep_password=true`，URL 未带新密码时保留原密码；URL 未带 username 且未显式 `clear_password=true` 时一并保留原 username，避免只改端口后形成 `:secret@host`。显式 `clear_password=true` 才清空；它与 URL 新密码同时提供按矛盾输入拒绝，`keep_password=false` 与 `clear_password=true` 可同时使用。表格勾选后可批量删除，删除不清空历史限流额度。检测通过代理访问备案官网，正常 521 Cookie 验证页属于连通；不测出口 IP，不跳过 TLS 校验。真实 429 只写共享冷却和提示，**不把入口判为 `error`，也不改 `enabled`**，保留配置供冷却后复测；共享冷却通知本身不延长全局冷却，只有新发生的上游 429 才推进冷却。
 
 ### 代理健康语义（迁移 046）
 
@@ -630,7 +631,7 @@ docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.server
 curl -fsS http://127.0.0.1:8000/api/health
 ```
 
-检查服务健康、静态资源、只读结果接口、端口绑定和迁移数量即可，不需要为了部署验证再发起完整第三方查询。`.env` 和备份保持 600 权限；不要把后台没有账号保护的接口直接暴露到公网。
+检查服务健康、静态资源、只读结果接口、端口绑定和迁移数量即可，不需要为了部署验证再发起完整第三方查询。`/api/health` 的 `status` 应保持 `ok`，同时查看只读 `credentials_key_ok` 是否与部署注入的 `SUBDOMAIN_CREDENTIALS_KEY` / 文件一致；它为 false 只影响 FOFA/Hunter 等加密凭证，不应导致企业 / ICP / 代理池不可用。`.env` 和备份保持 600 权限；不要把后台没有账号保护的接口直接暴露到公网。
 
 ## 子域名凭证迁移 050 与恢复
 
@@ -638,7 +639,7 @@ curl -fsS http://127.0.0.1:8000/api/health
 
 050 只建表，旧 FOFA / Hunter 明文由应用首次读取时在同一事务中加密迁入、清空旧列。新表存在后，旧表不再参与密钥读写；DELETE 不会复活旧密钥。迁移失败回滚整个事务，不把明文复制到新表。不允许仍运行旧应用向旧列继续写入。
 
-生产默认不自动生成密钥。开发 / 单机测试须明确 `SUBDOMAIN_CREDENTIALS_ENV=development` 或 `test`，稳定密钥写入 0600 本地文件；路径可用 `SUBDOMAIN_CREDENTIALS_DEV_KEY_FILE` 指定。API / worker 共用文件；文件丢失、主密钥不同或密文损坏返回 503 `CREDENTIALS_CORRUPTED` / `CREDENTIALS_KEY_UNAVAILABLE`，停止写入并恢复匹配的备份密钥。不能靠重启生成新密钥解开旧密文。密钥必须随数据库备份单独保管。
+生产默认不自动生成密钥。开发 / 单机测试须明确 `SUBDOMAIN_CREDENTIALS_ENV=development` 或 `test`，稳定密钥写入 0600 本地文件；路径可用 `SUBDOMAIN_CREDENTIALS_DEV_KEY_FILE` 指定。API / worker 共用文件。文件丢失、主密钥不同或密文损坏不再阻断企业采集 / ICP / 代理池 / 设置页 / worker 循环：对应来源在目录中显示 `configured=false` 与 `credential_error`（`CREDENTIALS_KEY_UNAVAILABLE` / `CREDENTIALS_CORRUPTED`），清空该源凭证后可自助恢复；`/api/health` 只读暴露 `credentials_key_ok`。恢复匹配的备份密钥才能解开旧密文，不能靠重启生成新密钥。密钥必须随数据库备份单独保管。
 
 后端改动本地重建：
 
