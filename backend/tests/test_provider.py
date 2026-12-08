@@ -909,10 +909,6 @@ async def test_icp_single_manual_proxy_reuses_session_across_pages(monkeypatch):
         async def get_runtime_config(self):
             return {
                 "proxy_pool": "manual",
-                "serverless_proxy": {
-                    "enabled": True,
-                    "endpoint": "https://cloud.example",
-                },
                 "manual_proxies": [{
                     "scheme": "http",
                     "host": "manual.example",
@@ -1402,7 +1398,7 @@ async def test_icp_pool_timeout_reacquires_lane_with_new_session(monkeypatch):
             acquire_calls.append(preferred_index)
             self.active += 1
             self.used[0] += 1
-            return "http://seamoon-gateway:19080", 0, self.generations[0]
+            return "http://proxy.test:8080", 0, self.generations[0]
 
         async def release(self, index=None):
             self.active = max(0, self.active - 1)

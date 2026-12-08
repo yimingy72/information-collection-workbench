@@ -341,47 +341,6 @@ class IcpDomainRunListResponse(BaseModel):
     items: list[IcpDomainRun]
 
 
-CloudProvider = Literal["aliyun", "tencent", "custom"]
-
-
-class ServerlessProxyNodeView(BaseModel):
-    id: str
-    enabled: bool
-    provider: CloudProvider
-    endpoint: str
-    region: str
-    function_name: str
-    image_uri: str
-    access_key_id: str
-    has_access_key_secret: bool
-    insecure_skip_verify: bool
-    deployment_id: str
-    status: str
-    last_error: str
-    latency_ms: int | None = None
-    failure_count: int = 0
-    auto_managed: bool = False
-    updated_at: datetime | None = None
-
-
-class ServerlessProxyView(BaseModel):
-    enabled: bool
-    provider: CloudProvider
-    endpoint: str
-    region: str
-    function_name: str
-    image_uri: str
-    access_key_id: str
-    has_access_key_secret: bool
-    insecure_skip_verify: bool
-    deployment_id: str
-    status: str
-    last_error: str
-    local_proxy_url: str
-    updated_at: datetime | None = None
-    nodes: list[ServerlessProxyNodeView] = Field(default_factory=list)
-
-
 class ManualProxyView(BaseModel):
     id: UUID
     scheme: Literal["http", "https", "socks5", "socks5h"]
@@ -483,52 +442,6 @@ class ManualProxyTestResponse(BaseModel):
     proxy_id: UUID
     latency_ms: int
     target: str
-
-
-class ServerlessProxyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    enabled: bool = False
-    provider: CloudProvider = "aliyun"
-    endpoint: str = Field(default="", max_length=2000)
-    region: str = Field(default="cn-hangzhou", max_length=100)
-    function_name: str = Field(default="asset-workbench-seamoon", min_length=1, max_length=128)
-    image_uri: str = Field(default="", max_length=2000)
-    access_key_id: str = Field(default="", max_length=512)
-    access_key_secret: str | None = Field(default=None, max_length=2000)
-    insecure_skip_verify: bool = False
-    node_id: str | None = Field(default=None, max_length=300)
-
-    @field_validator("endpoint", "region", "function_name", "image_uri", "access_key_id")
-    @classmethod
-    def strip_cloud_value(cls, value: str) -> str:
-        return str(value or "").strip()
-
-    @field_validator("access_key_secret")
-    @classmethod
-    def strip_cloud_secret(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return str(value).strip() or None
-
-
-class ServerlessProxyTestResponse(BaseModel):
-    status: Literal["ok"] = "ok"
-    latency_ms: int
-    endpoint: str
-    target: str
-    tested_nodes: int = 1
-    successful_nodes: int = 1
-
-
-class ServerlessProxyEnableResponse(BaseModel):
-    settings: SettingsResponse
-    test: ServerlessProxyTestResponse
-
-
-class ServerlessProxyDeployResponse(BaseModel):
-    settings: SettingsResponse
-    test: ServerlessProxyTestResponse
 
 
 class ProxyPoolNodeView(BaseModel):

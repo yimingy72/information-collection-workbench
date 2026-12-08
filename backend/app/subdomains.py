@@ -927,7 +927,7 @@ async def _call_source(
 
             # The worker container may not have a usable direct IPv6/TLS path
             # to public passive APIs even while the host can reach them. If a
-            # tested SeaMoon/manual route exists, try it immediately instead
+            # tested manual route exists, try it immediately instead
             # of waiting for another direct retry. This is fallback-only: it
             # does not proxy DNS resolution or HTTP probing of discovered hosts.
             fallback_allowed = fallback_client is not None and (

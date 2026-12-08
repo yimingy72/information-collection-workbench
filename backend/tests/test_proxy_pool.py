@@ -40,10 +40,8 @@ def test_invalid_proxy_urls_fail_without_exposing_credentials(value):
         parse_proxy_url(value)
 
 
-def test_pool_ignores_cloud_and_direct_settings_and_only_drops_dead_nodes():
+def test_pool_only_drops_dead_nodes():
     config = proxy_config(1)
-    config['proxy_pool'] = 'cloud'
-    config['serverless_proxy'] = {'enabled': True, 'endpoint': 'https://cloud.test'}
     assert require_proxy_urls(config) == ['http://proxy0.test:8080']
     config['manual_proxies'][0]['enabled'] = False
     assert manual_proxy_urls(config) == []
