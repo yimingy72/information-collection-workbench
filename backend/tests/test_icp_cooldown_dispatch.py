@@ -213,6 +213,28 @@ async def test_ineligible_managed_duplicate_cannot_delay_manual_route(monkeypatc
     assert dispatched[0][1] - start < 1.0
 
 
+@pytest.mark.asyncio
+async def test_remaining_snapshot_only_conservatively_extends_deadline(virtual_time):
+    """Accepted F4 boundary: an older remaining-seconds snapshot may extend.
+
+    The application deliberately does not add a repository clock field or a
+    migration.  A snapshot taken earlier must never shorten a cooldown; a later
+    dynamic cooldown is still enforced by PostgreSQL/the adapter.
+    """
+    virtual_time.now = 100.0
+    snapshot_remaining = 30.0
+    virtual_time.now = 105.0
+    scheduler = miit._IcpProxyPoolScheduler(
+        ["http://a.test:8080"], 5, pause_seconds=0, min_interval_seconds=0,
+        wait_for_activation=False,
+        route_cooldowns={"http://a.test:8080": snapshot_remaining},
+        probe=lambda route: asyncio.sleep(0),
+    )
+    assert scheduler.cooldown_until[0] == 135.0
+    assert not scheduler._ready(0, 130.0)
+    assert scheduler._ready(0, 135.0)
+
+
 # --- real isolated PostgreSQL: real runtime config rows -> dispatch gate ---
 
 URL = os.getenv("WORKBENCH_TEST_DATABASE_URL", "")

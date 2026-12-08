@@ -643,10 +643,10 @@ class _IcpProxyPoolScheduler:
         cooldowns = route_cooldowns or {}
         # Per-egress request window + health. Indexed by ``budget_indices[lane]``.
         self.used = [0 for _ in self.egresses]
-        self.cooldown_until = [
-            (loop_now + remaining if (remaining := max(0.0, float(cooldowns.get(egress, 0.0)))) > 0 else 0.0)
-            for egress in self.egresses
-        ]
+        self.cooldown_until = []
+        for egress in self.egresses:
+            remaining = max(0.0, float(cooldowns.get(egress, 0.0)))
+            self.cooldown_until.append(loop_now + remaining if remaining > 0 else 0.0)
         self.burst_started = [0.0 for _ in self.egresses]
         self.next_request_at = [0.0 for _ in self.egresses]
         self.successful = [False for _ in self.egresses]
