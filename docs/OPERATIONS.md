@@ -216,11 +216,11 @@ API / worker 侧（Compose `.env` 或它们的 systemd 环境；改完重建 / �
 | `PROVIDER_REQUEST_CONCURRENCY` / `PROVIDER_PAGE_CONCURRENCY` | 80 / 12 | 企业数据源请求 / 分页并发，不是 ICP 预算 |
 | `TIANYANCHA_MAX_PAGES` | 50（1～500） | 单次投资穿透的绝对分页上限；到顶按“结果不完整”报错，不静默截断 |
 | `TIANYANCHA_INVEST_MAX_PER_MINUTE` / `TIANYANCHA_INVEST_BUDGET_PER_MINUTE` | 60 / 50 | 投资接口实测每 IP 每分钟 60 次；按 50 次预留余量，超预算主动等待 |
-| `TIANYANCHA_INVEST_QUOTA_RETRIES` | 3（1～10） | 保留既有显式配额 / 地域失败分支的有界尝试上限；裸302004、明确登录、访问拒绝及429均不会进入该重试分支 |
+| `TIANYANCHA_INVEST_QUOTA_RETRIES` | 3（1～10） | 仅保留给旧显式配额信号 / 地域封禁分支；投资页的 302004、明确登录、401/403 走页级换出口与跨轮退避，不受该值截断 |
 | 代理池大小 | 无固定值 | `manual_proxy_nodes` 中 `enabled` 且 `status <> 'dead'` 的行数；每个独立出口增加容量 |
 | `PROXY_DISABLE_AFTER_FAILURES` | 5（1～20） | 手动代理连续检测失败达到该值才置 `dead` 并退出选路；1～4 次失败只置 `error`，仍参与选路但排到队尾。探测不修改 `enabled` |
 
-裸 `302004` 在搜索和投资中都表示“未取得业务数据，具体原因未确认”，不能单凭业务码或接口名断言配额、登录或官方API权限。明确 `state/special=mustlogin` 或登录原文才称登录；这些响应均结束本次调用，不进入自动重试、分页或换出口。原50/min规划、数据库预算和已存在冷却保持；429完整遵守Retry-After。历史Item23只证明当时investListV2存在出口差异，不能作为当前恢复轮换或扩大验证的依据。
+裸 `302004` 表示“未取得业务数据，具体原因未确认”，不能单凭业务码或接口名断言配额、登录或官方API权限。明确 `state/special=mustlogin` 或登录原文才称登录。搜索遇到这些响应结束本次调用，不进入自动重试、分页或换出口。投资页把它们当作本页在该出口被拒：先在 allocation lock 之前写暂停并冷却出口，再换下一个 verified 出口；整轮拒绝后按 60 秒起、翻倍到 600 秒退避重排。页面有硬上限：8 个有请求轮次或 30 分钟墙钟，先到先算；只有每个当前 tyc_ok 出口在本页最近 10 分钟内都至少两次拒绝才以“拒绝已证明”结束，否则上限到期以“重试预算耗尽、证据不完整”结束，并列出被 419 / 冷却 / 预算跳过而未询问的出口原因。原50/min规划、数据库预算和已存在冷却保持；429完整遵守Retry-After，不把拒绝改写成成功或额度耗尽。
 
 `ICP_PROXY_REQUEST_LIMIT`、`ICP_PROXY_REQUEST_GAP_SECONDS`、`ICP_BATCH_PAUSE_SECONDS` 是 API / worker 进程内的 lane 节流，不是数据库预算。把间隔或冷却调得比默认更小会更快发请求，但 PostgreSQL 仍按每入口 5 页 / 8 秒和完成后 0.4 秒放行，所以通常不会真正提速，反而更快撞协议层 429 / 创宇盾；调大则更保守。共享预算本身（`backend/app/icp_budget.py` + 迁移 034～041）不是环境变量：每入口 5 页 / 8 秒、完成后至少 0.4 秒、单入口一个页面租约、全局在途默认随健康入口数扩容（最高 256，可配置更小上限）、租约 120 秒且每 20 秒续租，429 按 8 / 16 / 24 秒递增冷却。改这些会同时影响 API、worker、YMICP 和所有副本，属于业务/迁移变更，需单独评审。
 
@@ -676,6 +676,6 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 
 此变更含 YMICP 预算包装日志，后续授权部署需同时重建 worker/API（Dockerfile.local）和 YMICP 镜像；只更新 worker 会缺少预算分解。本地无 Docker 的验证环境可用隔离 PostgreSQL 与 MockTransport，不代表验证了真实镜像和网络吞吐。
 
-若任务提示所有投资连接因明确访问拒绝暂停，这是本任务局部的停止派发，不是额度耗尽或永久节点失效。用 tyc_investment_attempt 的 scope/gid/page 核对拒绝与已在途收尾；未发请求不应有物理日志或预算票。不要通过刷新资格、复制会话、预热或自动重建任务重试拒绝页；此措施不能证明上游原因或恢复完整召回。
+若投资页持续失败，先看 `tyc_investment_attempt` 的 scope/gid/page、http_status、error_code、denial、message_hash，以及 `tyc_investment_page_terminal` 的 reason / complete / evidence / skipped。`denials_persistent` 表示每个当前 tyc_ok 出口在最近 10 分钟内至少两次拒绝；`retry_budget_exhausted` 表示 8 个有请求轮次或 30 分钟硬上限先到，证据不完整，`skipped` 会列出被 419 / 冷却 / 预算挡住而未询问的出口及原因，这些出口不算拒绝证据。终态不是额度或账号结论。未发请求不应有物理日志或预算票。不要用刷新资格、复制会话或代理轮换硬绕过限流；如需新增出口，只能走正常 tyc_ok 检测并继续受每出口 50/min 与冷却约束。
 
 ICP 失败后的备用入口探测/预热由现有激活任务统一管理；失败页先释放本地入口并允许重试已就绪入口，不再同步等待备用认证完成。共享页面租约、物理预算、认证及退避规则保持，任务结束或取消时回收备用激活。

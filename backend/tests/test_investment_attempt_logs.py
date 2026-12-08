@@ -72,10 +72,8 @@ def provider(handler, sent):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind,status,payload,error", [
     ("rows", 200, OK, None), ("empty", 200, EMPTY, None),
-    ("login_required", 200, {"errorCode": 302004, "message": "请登录以使用完整功能"}, tyc.TianyanchaLoginRequired),
-    ("access_unconfirmed", 200, {"errorCode": "302004"}, tyc.TianyanchaAccessUnconfirmed),
-    ("http_error", 401, {}, tyc.TianyanchaAccessDenied),
-    ("http_error", 403, {}, tyc.TianyanchaAccessDenied),
+    # Denial shapes are covered by test_investment_page_retry.py: they no
+    # longer end the page on the first exit.
     ("http_error", 429, {}, pagination.ProviderRateLimited),
     ("http_error", 418, {}, tyc.WafBlocked),
     ("http_error", 419, {}, tyc.EgressBanned),
@@ -231,16 +229,26 @@ async def test_parser_exception_is_not_swallowed(setup, caplog):
 @pytest.mark.asyncio
 async def test_logging_failure_preserves_result_and_denial(setup, monkeypatch):
     sent = []
+    clock = [1000.0]
+
+    async def fake_sleep(seconds):
+        clock[0] += seconds
+        await asyncio.sleep(0)
+
     def broken(*args, **kwargs):
         raise RuntimeError("broken logging handler")
     monkeypatch.setattr(tyc.logger, "info", broken)
+    monkeypatch.setattr(tyc, "_invest_clock", lambda: clock[0])
+    monkeypatch.setattr(tyc, "_invest_sleep", fake_sleep)
+
     async def handler(request):
         return httpx.Response(200, json=EMPTY if len(sent) == 1 else {"errorCode": 302004})
     source = provider(handler, sent)
     try:
         assert await source.investments("328567551") == ([], 0)
-        with pytest.raises(tyc.TianyanchaAccessUnconfirmed):
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted):
             await source.investments("328567551", page=2)
-        assert len(sent) == len(setup.claims) == 2
+        # One success plus two full denial rounds on two exits.
+        assert len(sent) == len(setup.claims) == 1 + 2 * 2
     finally:
         await source.close()

@@ -9,7 +9,7 @@ import re
 import time
 from asyncio import CancelledError
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
@@ -48,7 +48,7 @@ def _log_investment_attempt(route, body, started, response, outcome):
             "http_status": None, "error_code": None, "state": None, "special": None,
             "data_type": None, "result_rows": None, "total": None,
             "trace_hash": None, "retry_after_seconds": None,
-            "request_cookie": None,
+            "request_cookie": None, "denial": None, "message_hash": None,
         }
         if response is not None:
             event["http_status"] = response.status_code
@@ -75,6 +75,9 @@ def _log_investment_attempt(route, body, started, response, outcome):
                 for key in ("state", "special"):
                     value = envelope.get(key)
                     event[key] = value if value in (None, "", "ok", "mustlogin") else "unknown"
+                raw_message = envelope.get("message") or envelope.get("msg")
+                if isinstance(raw_message, str) and raw_message:
+                    event["message_hash"] = _message_digest(raw_message)
                 data = envelope.get("data")
                 event["data_type"] = (
                     "object" if isinstance(data, dict) else "array" if isinstance(data, list)
@@ -92,8 +95,10 @@ def _log_investment_attempt(route, body, started, response, outcome):
                 if 200 <= response.status_code < 300:
                     if _login_required(envelope):
                         event["response_kind"] = "login_required"
+                        event["denial"] = "login"
                     elif event["error_code"] == 302004:
                         event["response_kind"] = "access_unconfirmed"
+                        event["denial"] = "302004"
                     elif envelope.get("errorCode") not in (None, "", 0, "0", False):
                         event["response_kind"] = "business_error"
                     elif event["state"] in (None, "", "ok") and event["result_rows"] is not None:
@@ -101,6 +106,8 @@ def _log_investment_attempt(route, body, started, response, outcome):
                         event["response_kind"] = "rows" if event["result_rows"] else "empty"
             else:
                 event["data_type"] = "unknown"
+            if response.status_code in {401, 403}:
+                event["denial"] = f"http_{response.status_code}"
         logger.info("tyc_investment_attempt %s", json.dumps(event, separators=(",", ":")))
     except Exception:
         # Even a broken logging handler must not hide cancellation or denial.
@@ -131,8 +138,33 @@ INVEST_QUOTA_RECOVERY_SECONDS = 51.0
 # An exit that keeps answering 302004 after a recovery window is not merely
 # bursting: double its cooldown on every consecutive strike, up to this cap.
 INVEST_QUOTA_STRIKE_MAX_SECONDS = 600.0
+# An explicit investment denial (302004, login wall, HTTP 401/403) blocks only
+# this page for the rest of its round and cools the exit briefly. The retry
+# loop then tries another verified exit. The fixed window is intentionally
+# shorter than the per-page backoff so a full round can start on time.
+INVEST_DENIAL_COOLDOWN_SECONDS = 60.0
+# A page that every asked verified exit refused is retried after this backoff,
+# doubling up to the cap.
+INVEST_PAGE_RETRY_BASE_SECONDS = 60.0
+INVEST_PAGE_RETRY_MAX_SECONDS = 600.0
+# Hard per-page termination budget. A page may not keep a run alive forever:
+# first of these two limits wins, even when some exits were never asked because
+# of budget starvation, a 419 quarantine, or a growing verified exit set.
+INVEST_PAGE_RETRY_MAX_ROUNDS = 8
+INVEST_PAGE_RETRY_MAX_WALL_SECONDS = 1800.0
+# A denial only proves the page impossible when every current tyc_ok exit has
+# at least two denials whose timestamps are inside this absolute window. The
+# window is checked by time, not by "same round", so it is a real observation
+# window rather than dead code.
+INVEST_PAGE_DENIAL_RECENT_SECONDS = 600.0
+INVEST_PAGE_DENIAL_MIN_ROUNDS = 2
 # A banned (419) or WAF-marked (418) exit is skipped for this long.
 EGRESS_BLOCK_COOLDOWN_SECONDS = 60.0
+
+
+def _message_digest(message: str) -> str:
+    """Bounded, credential-free digest used by attempt and terminal logs."""
+    return hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def clean_text(value: str) -> str:
@@ -196,8 +228,156 @@ class TianyanchaAccessDenied(ProviderError):
     retryable = False
 
 
+class TianyanchaInvestmentPageDenied(ProviderError):
+    """One verified exit explicitly refused one investment page.
+
+    This is page-local evidence, not a task-wide pause: the retry loop cools
+    the exit briefly and asks another verified exit for the same page.
+    """
+
+    retryable = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        http_status: int | None = None,
+        error_code: str | None = None,
+        message_hash: str | None = None,
+        route: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.http_status = http_status
+        self.error_code = error_code
+        self.message_hash = message_hash
+        self.route = route
+
+
+@dataclass
+class _InvestmentPageDenial:
+    route: str
+    kind: str
+    http_status: int | None
+    error_code: str | None
+    message_hash: str | None
+    at: float
+    round: int
+    count: int
+    history: list[float]
+    finished_at: float
+
+
+@dataclass
+class _InvestmentPageState:
+    """Page-local denial evidence and bounded retry bookkeeping.
+
+    ``paused`` is written before the allocation lock on a denial, so a budget
+    reservation already queued for this page cannot buy a ticket afterwards.
+    It is cleared only when a deliberate retry round starts.
+    """
+
+    gid: str
+    page: int
+    rounds: int = 0
+    cycles: int = 0
+    attempts: int = 0
+    paused: set[str] = field(default_factory=set)
+    denials: dict[str, _InvestmentPageDenial] = field(default_factory=dict)
+    asked: set[str] = field(default_factory=set)
+    egress_status: dict[str, int] = field(default_factory=dict)
+    skipped: dict[str, dict[str, Any]] = field(default_factory=dict)
+    round_start_attempts: int = 0
+
+    def begin_cycle(self) -> int:
+        self.cycles += 1
+        self.paused.clear()
+        self.skipped.clear()
+        self.round_start_attempts = self.attempts
+        return self.cycles
+
+    def finish_cycle(self) -> bool:
+        """Count a round only when at least one ticket was actually spent."""
+        if self.attempts > self.round_start_attempts:
+            self.rounds += 1
+            return True
+        return False
+
+    def record_skip(
+        self, route: str, reason: str, *, delay: float = 0.0,
+        http_status: int | None = None,
+    ) -> None:
+        self.skipped[route] = {
+            "reason": reason,
+            "delay_seconds": round(max(0.0, delay), 3),
+            "http_status": http_status,
+            "observed_at": round(time.time(), 6),
+        }
+
+    def record_denial(self, route: str, denial: "TianyanchaInvestmentPageDenied") -> None:
+        previous = self.denials.get(route)
+        now = _invest_clock()
+        history = [
+            stamp for stamp in (previous.history if previous else [])
+            if now - stamp <= INVEST_PAGE_DENIAL_RECENT_SECONDS
+        ]
+        history.append(now)
+        self.denials[route] = _InvestmentPageDenial(
+            route=route,
+            kind=denial.kind,
+            http_status=denial.http_status,
+            error_code=denial.error_code,
+            message_hash=denial.message_hash,
+            at=now,
+            round=self.cycles,
+            count=(previous.count if previous else 0) + 1,
+            history=history,
+            finished_at=time.time(),
+        )
+
+
+class TianyanchaInvestmentPageExhausted(ProviderError):
+    """A page reached a proven refusal or the bounded retry budget.
+
+    ``reason`` is ``denials_persistent`` when every current tyc_ok exit has at
+    least two denials inside the recent window. It is
+    ``retry_budget_exhausted`` when the hard round/time budget ended the page
+    before that proof; ``complete`` is false and ``skipped`` lists every
+    current exit that was not actually asked, with its reason.
+    """
+
+    retryable = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        complete: bool,
+        evidence: list[dict[str, Any]] | None = None,
+        skipped: list[dict[str, Any]] | None = None,
+        attempts: int = 0,
+        rounds: int = 0,
+        elapsed_seconds: float = 0.0,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.complete = complete
+        self.evidence = evidence or []
+        self.skipped = skipped or []
+        actual_codes = [
+            str(item["error_code"]) for item in self.evidence
+            if item.get("error_code") not in (None, "")
+        ]
+        self.error_code = actual_codes[-1] if actual_codes else ""
+        self.attempts = attempts
+        self.rounds = rounds
+        self.elapsed_seconds = elapsed_seconds
+
+
 class TianyanchaInvestmentRoutesPaused(ProviderError):
-    """This task has received explicit access denials on every investment route."""
+    """Legacy task-wide pause. Page-local denial rounds replace it."""
 
     retryable = False
 
@@ -205,8 +385,8 @@ class TianyanchaInvestmentRoutesPaused(ProviderError):
 class TianyanchaInvestQuotaLimited(ProviderError):
     """Legacy explicit quota signal handled by the investment request loop.
 
-    A bare upstream 302004 is not promoted to this signal: it terminates as
-    TianyanchaAccessUnconfirmed without retrying another exit.
+    A bare upstream 302004 is not promoted to this signal: it enters the
+    page-local denial retry loop and never invents a quota strike.
     """
 
     retryable = False
@@ -401,6 +581,17 @@ def cool_down_investment_quota(
     )
 
 
+def cool_down_investment_denial(route: str) -> None:
+    """Keep a denied exit away from every page for one short recovery window.
+
+    The page-local barrier in ``_InvestmentPageState.paused`` is what prevents
+    a queued reservation from buying a ticket for the denied page. Cooling the
+    exit also stops unrelated pages from immediately re-hitting it, while the
+    fixed window keeps the denial retry rounds bounded.
+    """
+    cool_down_investment_quota(route, INVEST_DENIAL_COOLDOWN_SECONDS)
+
+
 def investment_quota_strikes(route: str) -> int:
     """Consecutive 302004 answers from one exit; cleared by a clean response."""
     return _invest_quota_strikes.get(_invest_key(route), 0)
@@ -507,21 +698,34 @@ def _validate_envelope(data: dict[str, Any], *, investment: bool = False) -> Non
     message = _provider_message(data, "provider error")
     if _login_required(data):
         detail = f"errorCode={error_code}" if error_code else f"state={data.get('state')}"
-        raise TianyanchaLoginRequired(
-            f"天眼查明确要求登录（{detail}）：{message}", error_code=error_code)
+        message_text = f"天眼查明确要求登录（{detail}）：{message}"
+        if investment:
+            raise TianyanchaInvestmentPageDenied(
+                message_text, kind="login", error_code=error_code or None,
+                message_hash=_message_digest(message))
+        raise TianyanchaLoginRequired(message_text, error_code=error_code)
     if error_code:
         if error_code == "302004":
             # Neither the endpoint nor this code proves a quota or login wall.
-            # Keep it terminal: no retries, pagination or alternative exit.
-            raise TianyanchaAccessUnconfirmed(
-                f"天眼查未取得业务数据（业务码 302004），具体原因未确认：{message}")
+            # For investments it is one exit's refusal of this page: the retry
+            # loop asks another verified exit and only terminates after every
+            # exit denied the page again in a recent round.
+            message_text = f"天眼查未取得业务数据（业务码 302004），具体原因未确认：{message}"
+            if investment:
+                raise TianyanchaInvestmentPageDenied(
+                    message_text, kind="302004", error_code=error_code,
+                    message_hash=_message_digest(message))
+            raise TianyanchaAccessUnconfirmed(message_text)
         raise ProviderError(f"天眼查业务错误（errorCode={error_code}）：{message}")
     state = data.get("state")
     if state is not None and state not in ("", "ok"):
         if _login_required(data):
-            raise TianyanchaLoginRequired(
-                f"天眼查需要登录（state={state}）：{message}"
-            )
+            message_text = f"天眼查需要登录（state={state}）：{message}"
+            if investment:
+                raise TianyanchaInvestmentPageDenied(
+                    message_text, kind="login",
+                    message_hash=_message_digest(message))
+            raise TianyanchaLoginRequired(message_text)
         raise ProviderError(f"天眼查返回异常状态（state={state}）：{message}")
 
 
@@ -604,9 +808,8 @@ class AnonymousTianyancha:
         }
         self._client_lock = asyncio.Lock()
         self._allocation_lock = asyncio.Lock()
-        # Task-local investment refusals survive client replacement/config refresh.
-        # They do not revoke search/ICP capability or affect another instance.
-        self._investment_denied_routes: set[str] = set()
+        # Investment denials are page-local. The retry loop keeps its evidence
+        # on one request; only the short exit cooldown is shared by pages.
         self._retired_clients: list[httpx.AsyncClient] = []
         self._client_users: dict[httpx.AsyncClient, int] = {}
         self.retries = max(0, retries)
@@ -709,8 +912,6 @@ class AnonymousTianyancha:
 
     def _route_is_usable(self, index: int, *, investment: bool = False) -> bool:
         route = self._proxy_routes[index]
-        if investment and route in self._investment_denied_routes:
-            return False
         if egress_cooldown_remaining(route) > 0:
             return False
         return not (investment and investment_cooldown_remaining(route) > 0)
@@ -765,7 +966,7 @@ class AnonymousTianyancha:
 
     def _usable_invest_routes(self) -> list[str]:
         if not self._proxy_routes:
-            return [] if self._config_loader or "" in self._investment_denied_routes else [""]
+            return [] if self._config_loader else [""]
         return [
             route for index, route in enumerate(self._proxy_routes)
             if self._route_is_usable(index, investment=True)
@@ -781,7 +982,16 @@ class AnonymousTianyancha:
     def page_concurrency(self) -> int:
         return min(settings.provider_page_concurrency, max(4, len(self._usable_invest_routes()) // 3))
 
-    async def _reserve_invest_route(self, *, wait: bool = True) -> str:
+    async def _reserve_invest_route(
+        self, *, wait: bool = True, page: _InvestmentPageState | None = None,
+    ) -> str:
+        """Buy one budget ticket on the next fair exit.
+
+        The page retry loop uses this selector: it picks the next fair exit
+        under the allocation lock, skips this page's denied routes and records
+        why other exits were unavailable. Budget denial keeps the existing
+        ``InvestmentBudgetDeferred`` contract.
+        """
         while True:
             await self.refresh_routes()
             waits: list[float] = []
@@ -790,22 +1000,43 @@ class AnonymousTianyancha:
                 routes = self._proxy_routes or [""]
                 for offset in range(len(routes)):
                     index = (self._proxy_index + offset) % len(routes)
-                    route = routes[index]
-                    if route in self._investment_denied_routes:
+                    candidate = routes[index]
+                    if page is not None and candidate in page.paused:
                         continue
-                    remaining = max(egress_cooldown_remaining(route), investment_cooldown_remaining(route))
+                    egress = egress_cooldown_remaining(candidate)
+                    if egress > 0:
+                        # A 419/WAF ban is not denial evidence for this page.
+                        # Skip it instead of making the page wait for an hour,
+                        # but keep its reason for the terminal record.
+                        if page is not None:
+                            page.record_skip(
+                                candidate, "egress_cooldown", delay=egress,
+                                http_status=page.egress_status.get(candidate),
+                            )
+                            continue
+                        cooling.append(egress)
+                        continue
+                    remaining = investment_cooldown_remaining(candidate)
                     if remaining:
+                        if page is not None:
+                            page.record_skip(
+                                candidate, "investment_cooldown", delay=remaining
+                            )
                         cooling.append(remaining)
                         continue
                     try:
-                        await reserve_investment_slot(route, wait=False)
+                        await reserve_investment_slot(candidate, wait=False)
                     except InvestmentBudgetDeferred as exc:
+                        if page is not None:
+                            page.record_skip(
+                                candidate, "budget_deferred", delay=exc.delay
+                            )
                         waits.append(exc.delay)
                         continue
                     # Advance on every paid physical attempt, including success.
                     self._proxy_index = (index + 1) % len(routes)
-                    return route
-                if not waits:
+                    return candidate
+                if not waits and not cooling:
                     raise self._invest_quota_exhausted()
             # No connection, allocation lock or HTTP semaphore while waiting.
             delay = min([*waits, *cooling])
@@ -815,19 +1046,19 @@ class AnonymousTianyancha:
 
     def _investment_wait_seconds(self) -> float:
         routes = self._proxy_routes or [""]
-        waits = [investment_cooldown_remaining(route) for route in routes]
+        waits = [
+            max(egress_cooldown_remaining(route), investment_cooldown_remaining(route))
+            for route in routes
+        ]
         positive = [wait for wait in waits if wait > 0]
         return min(positive) if positive else 0.0
 
     def _invest_quota_exhausted(self) -> ProviderError:
-        if all(route in self._investment_denied_routes for route in (self._proxy_routes or [""])):
-            return TianyanchaInvestmentRoutesPaused(
-                "本任务所有投资连接均因明确访问拒绝暂停，后续投资页面已停止派发")
         wait = self._investment_wait_seconds()
         usable = self._usable_invest_routes()
         if not usable:
             message = (
-                "所有出口投资配额均已用尽，"
+                "所有出口投资配额或冷却尚未恢复，"
                 f"{max(1, math.ceil(wait))} 秒后重试"
             )
         else:
@@ -892,34 +1123,301 @@ class AnonymousTianyancha:
     async def _request_investment(
         self, method: str, path: str, **kwargs: Any
     ) -> dict[str, Any]:
-        """Send one investment page, rotating exits when one quota runs out.
+        """Send one investment page until success, proof, or a hard budget cap.
 
-        Preserve the existing budget and explicit quota handling. A bare
-        302004 is terminal and does not enter the quota/exit retry branch.
+        Each round asks every currently available verified exit at most once.
+        A refusal only pauses this page on that exit, then the next exit is
+        tried. If the whole round refuses, the page is retried after a real
+        backoff. The page can end in exactly four ways: success, every current
+        tyc_ok exit has two denials inside the recent window, the per-page
+        round/time cap expires, or the task is cancelled. The cap path is
+        explicitly incomplete and lists every skipped exit with its reason.
         """
-        configured = max(1, min(10, int(settings.tianyancha_invest_quota_retries)))
-        available = self._usable_invest_routes()
-        attempts = min(len(available), configured + 1)
-        last_block = None
-        for _ in range(attempts):
-            # Pin the route once and hand it to _send, which fetches the client
-            # pinned to that same route. The ticket and the request therefore
-            # always belong to the exit that really pays.
+        body = kwargs.get("json") or {}
+        gid = str(body.get("gid") or "")
+        try:
+            page_number = int(str(body.get("pageNum") or "1"))
+        except ValueError:
+            page_number = 0
+        state = _InvestmentPageState(gid=gid, page=page_number)
+        started = _invest_clock()
+        last_block: ProviderError | None = None
+
+        while True:
+            await self.refresh_routes()
+            routes = list(self._proxy_routes or [""])
+            if self._page_retry_budget_exhausted(state, started):
+                raise self._page_budget_exhausted(state, routes, started)
+            state.begin_cycle()
+            waits: list[float] = []
+
+            while True:
+                try:
+                    # The generic reservation picks the next fair exit under
+                    # the allocation lock, skips this page's denied routes and
+                    # buys exactly one ticket. Retries of one page therefore
+                    # never switch to a second packet in flight.
+                    return await self._send(
+                        method, path, _page=state,
+                        _defer_budget=True, **kwargs,
+                    )
+                except TianyanchaInvestmentPageDenied as denial:
+                    # _send recorded the page-local pause and cooled the exit
+                    # before acquiring the allocation lock. Only this page's
+                    # next round may use that exit again.
+                    state.record_denial(denial.route or "", denial)
+                    continue
+                except InvestmentBudgetDeferred as deferred:
+                    # Every remaining exit is budget- or cooldown-blocked. The
+                    # round is over; wait for the earliest legal slot.
+                    waits.append(deferred.delay)
+                    break
+                except TianyanchaInvestQuotaExhausted:
+                    # No exit outside this page's denial set is available.
+                    break
+                except EgressBanned as blocked:
+                    # A 419 exit is not a denial of this page. Record its real
+                    # status and reason for the terminal record, then keep the
+                    # remaining exits moving. A 418 WAF answer remains terminal.
+                    last_block = blocked
+                    route = blocked.route or ""
+                    state.egress_status[route] = 419
+                    state.record_skip(
+                        route, "egress_cooldown",
+                        delay=egress_cooldown_remaining(route), http_status=419,
+                    )
+                    continue
+                except TianyanchaInvestQuotaLimited:
+                    # Legacy signal; _send already cooled the exit.
+                    continue
+                except CancelledError:
+                    raise
+                except ProviderRateLimited:
+                    raise
+                except ProviderError:
+                    raise
+
+            state.finish_cycle()
+            if self._page_denials_are_persistent(state, routes):
+                evidence = self._page_denial_evidence(state, routes)
+                skipped = self._page_skipped_evidence(state, routes)
+                elapsed = _invest_clock() - started
+                self._log_investment_page_terminal(
+                    state, started, evidence, skipped,
+                    reason="denials_persistent", complete=True, routes=routes,
+                )
+                raise TianyanchaInvestmentPageExhausted(
+                    f"天眼查投资页在本页最近 {int(INVEST_PAGE_DENIAL_RECENT_SECONDS)} 秒内"
+                    f"被全部 {len(routes)} 个当前 tyc_ok 出口至少 "
+                    f"{INVEST_PAGE_DENIAL_MIN_ROUNDS} 次明确拒绝"
+                    f"（{state.rounds} 个有请求的轮次，{state.attempts} 次物理尝试）；"
+                    "逐次尝试和出口证据已记录",
+                    reason="denials_persistent",
+                    complete=True,
+                    evidence=evidence,
+                    skipped=skipped,
+                    attempts=state.attempts,
+                    rounds=state.rounds,
+                    elapsed_seconds=elapsed,
+                )
+            if self._page_retry_budget_exhausted(state, started):
+                raise self._page_budget_exhausted(state, routes, started)
+
+            # All exits already in a 419/WAF quarantine: waiting for a one-hour
+            # egress cooldown is not a page retry. Keep the old fast failure.
+            if not any(egress_cooldown_remaining(route) <= 0 for route in routes):
+                if last_block is not None:
+                    raise last_block
+                raise self._invest_quota_exhausted()
+
+            denied_this_cycle = any(
+                record.round == state.cycles for record in state.denials.values()
+            )
+            if denied_this_cycle:
+                delay = min(
+                    INVEST_PAGE_RETRY_BASE_SECONDS
+                    * (2 ** min(max(0, state.rounds - 1), 8)),
+                    INVEST_PAGE_RETRY_MAX_SECONDS,
+                )
+                if waits:
+                    delay = max(delay, min(waits))
+            else:
+                # Budget/cooldown wait, not a denial backoff: wake at the
+                # earliest legal slot so a healthy exit is not delayed. With a
+                # live config loader, poll at most once per second so a newly
+                # verified exit can wake this page without resetting budgets.
+                delay = min(waits) if waits else INVEST_PAGE_RETRY_BASE_SECONDS
+                if self._config_loader:
+                    delay = min(delay, 1.0)
+            remaining = INVEST_PAGE_RETRY_MAX_WALL_SECONDS - (_invest_clock() - started)
+            if remaining <= 0:
+                raise self._page_budget_exhausted(state, routes, started)
+            delay = max(0.05, min(delay, remaining))
             try:
-                data = await self._send(method, path, **kwargs)
-            except TianyanchaInvestQuotaLimited:
-                # _send already cooled this exit; try the next uncooled one.
+                logger.info(
+                    "tyc_investment_page_retry %s",
+                    json.dumps({
+                        "gid": state.gid, "page": state.page,
+                        "rounds": state.rounds, "cycles": state.cycles,
+                        "delay_seconds": round(delay, 3),
+                        "routes": len(routes),
+                        "asked_routes": len(state.asked),
+                        "denied_routes": len(state.denials),
+                        "skipped_routes": len(state.skipped),
+                    }, separators=(",", ":")),
+                )
+            except Exception:
+                # Diagnostics never replace the retry itself.
+                pass
+            await _invest_sleep(delay)
+
+    def _mark_investment_denial_sync(
+        self, route: str, page: _InvestmentPageState | None
+    ) -> None:
+        """Write the barrier before the lock, exactly once per denial."""
+        if page is not None:
+            page.paused.add(route)
+        cool_down_investment_denial(route)
+
+    async def _record_investment_denial(
+        self, route: str, page: _InvestmentPageState | None
+    ) -> None:
+        self._mark_investment_denial_sync(route, page)
+        async with self._allocation_lock:
+            # A reservation queued on this lock has not paid yet; it must see
+            # the pause/cooldown after acquiring it. A claim already inside the
+            # lock is admitted and still finishes normally.
+            self._mark_investment_denial_sync(route, page)
+
+    def _page_retry_budget_exhausted(
+        self, state: _InvestmentPageState, started: float
+    ) -> bool:
+        return (
+            state.rounds >= INVEST_PAGE_RETRY_MAX_ROUNDS
+            or _invest_clock() - started >= INVEST_PAGE_RETRY_MAX_WALL_SECONDS
+        )
+
+    def _page_denials_are_persistent(
+        self, state: _InvestmentPageState, routes: list[str]
+    ) -> bool:
+        """Every current exit has two denials inside the absolute recent window."""
+        if not routes:
+            return False
+        now = _invest_clock()
+        for route in routes:
+            record = state.denials.get(route)
+            if record is None:
+                return False
+            if len(record.history) < INVEST_PAGE_DENIAL_MIN_ROUNDS:
+                return False
+            if now - record.history[-1] > INVEST_PAGE_DENIAL_RECENT_SECONDS:
+                return False
+        return True
+
+    def _page_denial_evidence(
+        self, state: _InvestmentPageState, routes: list[str]
+    ) -> list[dict[str, Any]]:
+        evidence = []
+        for route in routes:
+            record = state.denials.get(route)
+            if record is None:
                 continue
-            except EgressBanned as exc:
-                last_block = exc
-                continue
-            return data
-        if last_block is not None:
-            raise last_block
-        raise self._invest_quota_exhausted()
+            evidence.append({
+                "scope": investment_scope(route),
+                "kind": record.kind,
+                "http_status": record.http_status,
+                "error_code": record.error_code,
+                "message_hash": record.message_hash,
+                "denied_at": round(record.finished_at, 6),
+                "round": record.round,
+                "denials_in_window": len(record.history),
+                "total_denials": record.count,
+            })
+        return evidence
+
+    def _page_skipped_evidence(
+        self, state: _InvestmentPageState, routes: list[str]
+    ) -> list[dict[str, Any]]:
+        """Current exits that were not asked in the latest cycle, with reasons."""
+        skipped = []
+        for route in routes:
+            info = state.skipped.get(route)
+            if info is None:
+                if route in state.asked:
+                    continue
+                info = {
+                    "reason": "not_asked",
+                    "delay_seconds": 0.0,
+                    "http_status": None,
+                    "observed_at": None,
+                }
+            skipped.append({
+                "scope": investment_scope(route),
+                "reason": info["reason"],
+                "http_status": info.get("http_status"),
+                "delay_seconds": info.get("delay_seconds", 0.0),
+                "asked_before": route in state.asked,
+                "observed_at": info.get("observed_at"),
+            })
+        return skipped
+
+    def _page_budget_exhausted(
+        self, state: _InvestmentPageState, routes: list[str], started: float
+    ) -> TianyanchaInvestmentPageExhausted:
+        evidence = self._page_denial_evidence(state, routes)
+        skipped = self._page_skipped_evidence(state, routes)
+        elapsed = _invest_clock() - started
+        self._log_investment_page_terminal(
+            state, started, evidence, skipped,
+            reason="retry_budget_exhausted", complete=False, routes=routes,
+        )
+        return TianyanchaInvestmentPageExhausted(
+            "天眼查投资页面重试预算耗尽"
+            f"（{state.rounds} 轮 / {max(1, math.ceil(elapsed))} 秒，"
+            f"{state.attempts} 次物理尝试），拒绝完整性未证明；"
+            f"{len(skipped)} 个当前 tyc_ok 出口未被询问或仍被跳过，原因已记录",
+            reason="retry_budget_exhausted",
+            complete=False,
+            evidence=evidence,
+            skipped=skipped,
+            attempts=state.attempts,
+            rounds=state.rounds,
+            elapsed_seconds=elapsed,
+        )
+
+    def _log_investment_page_terminal(
+        self, state: _InvestmentPageState, started: float,
+        evidence: list[dict[str, Any]], skipped: list[dict[str, Any]],
+        *, reason: str, complete: bool, routes: list[str],
+    ) -> None:
+        event = {
+            "gid": state.gid[:64],
+            "page": state.page,
+            "reason": reason,
+            "complete": complete,
+            "rounds": state.rounds,
+            "cycles": state.cycles,
+            "physical_attempts": state.attempts,
+            "elapsed_ms": round((_invest_clock() - started) * 1000, 3),
+            "current_routes": len(routes),
+            "evidence_count": len(evidence),
+            "skipped_count": len(skipped),
+            "evidence": evidence,
+            "skipped": skipped,
+        }
+        try:
+            logger.warning(
+                "tyc_investment_page_terminal %s",
+                json.dumps(event, separators=(",", ":")),
+            )
+        except Exception:
+            # The terminal exception and its evidence remain authoritative.
+            pass
 
     async def _send(
-        self, method: str, path: str, *, route: str | None = None, **kwargs: Any
+        self, method: str, path: str, *, route: str | None = None,
+        _page: _InvestmentPageState | None = None,
+        _defer_budget: bool = False, **kwargs: Any,
     ) -> dict[str, Any]:
         attempts = max(1, self.retries + 1)
         last_error: Exception | None = None
@@ -928,13 +1426,17 @@ class AnonymousTianyancha:
         # mutable current_proxy.
         explicit_route = route
         for attempt in range(attempts):
+            response = None
             try:
                 if path == INVEST_URL:
                     while True:
                         try:
-                            response, route = await self._investment_packet(method, path, **kwargs)
+                            response, route = await self._investment_packet(
+                                method, path, page=_page, **kwargs)
                             break
                         except InvestmentBudgetDeferred as exc:
+                            if _defer_budget:
+                                raise
                             # The decorated packet call has released its HTTP
                             # semaphore before this wait. No early-paid ticket
                             # can sit in a connection queue past its window.
@@ -956,6 +1458,14 @@ class AnonymousTianyancha:
                         route=route,
                     )
                 if response.status_code in {401, 403}:
+                    if path == INVEST_URL:
+                        raise TianyanchaInvestmentPageDenied(
+                            f"天眼查投资页访问被拒绝（HTTP {response.status_code}）",
+                            kind=f"http_{response.status_code}",
+                            http_status=response.status_code,
+                            message_hash=_message_digest(_response_detail(response)),
+                            route=route,
+                        )
                     raise TianyanchaAccessDenied(f"天眼查访问被拒绝（HTTP {response.status_code}），本次请求已停止")
                 if response.status_code in {433, 500, 501, 502, 503, 504, 521}:
                     raise ProviderError(f"Tianyancha request rejected (HTTP {response.status_code})")
@@ -970,6 +1480,15 @@ class AnonymousTianyancha:
                 if path == INVEST_URL:
                     clear_investment_quota_strikes(route)
                 return data
+            except TianyanchaInvestmentPageDenied as denial:
+                if path == INVEST_URL:
+                    denial.route = route
+                    # Envelope-level refusals are HTTP 200; record the real
+                    # status instead of leaving terminal evidence blank.
+                    if denial.http_status is None and response is not None:
+                        denial.http_status = response.status_code
+                    await self._record_investment_denial(route, _page)
+                raise
             except (EgressBanned, WafBlocked) as exc:
                 # Do not retry and do not pause: repeat the same request
                 # elsewhere right away, but remember the bad exit.
@@ -985,19 +1504,14 @@ class AnonymousTianyancha:
                 raise
             except (TianyanchaLoginRequired, TianyanchaAccessDenied):
                 if path == INVEST_URL:
-                    # Record the refusal before waiting for the allocation lock.
-                    # A reservation still queued on that lock has not paid a
-                    # ticket yet, so it must see this pause instead of buying
-                    # one after the denial response. A claim already inside the
-                    # lock is admitted and still finishes normally.
-                    self._investment_denied_routes.add(route)
-                    async with self._allocation_lock:
-                        # Keep the original ordering barrier for an already
-                        # started claim; the set write is idempotent.
-                        self._investment_denied_routes.add(route)
+                    # Fallback for any caller still raising the legacy denial
+                    # types: record the refusal before waiting for the
+                    # allocation lock, exactly like the page-denied path.
+                    await self._record_investment_denial(route, _page)
                 raise
             except (TianyanchaInvestQuotaExhausted, TianyanchaRequestError,
-                    TianyanchaAccessUnconfirmed, TianyanchaInvestmentRoutesPaused):
+                    TianyanchaAccessUnconfirmed, TianyanchaInvestmentRoutesPaused,
+                    TianyanchaInvestmentPageExhausted):
                 raise
             except ProviderRateLimited:
                 raise
@@ -1005,6 +1519,12 @@ class AnonymousTianyancha:
                 last_error = exc if isinstance(exc, ProviderError) else ProviderError(str(exc))
                 if attempt >= attempts - 1:
                     break
+                # A transport/business retry of an investment page asks the
+                # next verified exit, as before. Only an explicit route for a
+                # non-investment request stays pinned. The first attempt of a
+                # page still uses the page-selected exit.
+                if path == INVEST_URL:
+                    explicit_route = None
                 if path != INVEST_URL or len(self._proxy_routes) <= 1:
                     await self._rotate_proxy()
                 await asyncio.sleep(min(3.0, 0.25 * (2 ** min(attempt, 3))))
@@ -1020,8 +1540,13 @@ class AnonymousTianyancha:
         return await self._raw_request(self._client_for(route), method, path, **kwargs), route
 
     @bounded_request
-    async def _investment_packet(self, method, path, **kwargs):
-        route = await self._reserve_invest_route(wait=False)
+    async def _investment_packet(
+        self, method, path, *, page: _InvestmentPageState | None = None, **kwargs,
+    ):
+        route = await self._reserve_invest_route(wait=False, page=page)
+        if page is not None:
+            page.attempts += 1
+            page.asked.add(route)
         response = await self._raw_request(
             self._client_for(route), method, path, _investment_route=route, **kwargs)
         return response, route
