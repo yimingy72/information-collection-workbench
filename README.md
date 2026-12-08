@@ -61,7 +61,7 @@ http://[2001:db8::1]:8080
 
 检测只通过代理访问 `https://beian.miit.gov.cn/`，不认证、不查企业、不探测出口 IP。官网正常的 HTTP 521 JavaScript Cookie 验证页视为连通；**官网连通不等于备案业务查询已经解限**。
 
-所有业务 HTTP 请求，包括企业数据源、ICP、子域名被动来源、已配置的 FOFA / Hunter 和站点 HTTP 探测，均使用已启用且未被隔离的入口。没有可用入口时阻止新查询，运行中故障也不会静默转为直连。DNS 验证使用系统解析器。
+所有业务 HTTP 请求，包括企业数据源、ICP、子域名被动来源、已配置的 FOFA / Hunter 和站点 HTTP 探测，均使用已启用且未被隔离的入口。没有可用入口时阻止新查询，运行中故障也不会静默转为直连。Hunter 是唯一例外：仅当显式设置 `HUNTER_EGRESS_MODE=direct` 且部署方确认本机公网出口在国内时才直连，不要求也不读取国内手动代理；默认 `proxy` 或未设置时仍严格走代理。DNS 验证使用系统解析器。
 
 代理有两套互不覆盖的状态：`enabled` 只表达用户意图，只有手动启停和删除会改变它；`status` 只表达健康，只有检测会改变它。单次超时 / 连接重置把 `status` 置为 `error`，入口仍参与选路但排到队尾；连续失败达到 `PROXY_DISABLE_AFTER_FAILURES`（默认 5）才置为 `dead`，此时不参与选路，但 `enabled` 不变；任意一次检测成功恢复 `ok` 并清零失败计数。共享 429 / 入口冷却只记录冷却与提示，不把入口判为 `error`，也不改 `enabled`。全部入口被手动停用或全部 `dead` 时，查询错误会给出对应原因和恢复时间；全部冷却时界面提示“N 秒后恢复”，查询在调度器里等待冷却而不会把整池判空。
 
@@ -151,7 +151,7 @@ docker compose -p asset-workbench -f docker-compose.yml -f docker-compose.proxy-
 
 HTTP 语法必须用 `HTTP/1.1 200 Connection established`（CONNECT 隧道响应）识别开放代理；只用 `protocol=="http"` 会匹配数千万台普通网站，不是代理。单条语法 `total` 超过 5000 会直接拒绝拉取并报“语法过宽，疑似未过滤代理特征”，防止把库打爆。
 
-Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用至少 8 秒间隔及原子积分预留。最新免费 / 权益余额可校准错误的本地零值，同时扣除余额观测期间的在途 / 新预留，且受 `HUNTER_DAILY_MAX_POINTS`（默认 500）扣除当日累计预留后的上限约束；余额刷新和重启不清累计账本，未知余额与预算不足均停止。40204 不再写入假余额 0。先前已返回的候选仍测活保存。
+Hunter 发送槽按 Key 摘要写入 PostgreSQL，代理与子域名采集共用至少 8 秒间隔及原子积分预留。Hunter 出口默认 `proxy`，必须使用检测成功且标注 cn 的手动代理；本机公网出口已在国内时建议显式设置 `HUNTER_EGRESS_MODE=direct`，直连不读取代理池，403 按出口 / 配置排查而不是 API Key。最新免费 / 权益余额可校准错误的本地零值，同时扣除余额观测期间的在途 / 新预留，且受 `HUNTER_DAILY_MAX_POINTS`（默认 500）扣除当日累计预留后的上限约束；余额刷新和重启不清累计账本，未知余额与预算不足均停止。40204 不再写入假余额 0。先前已返回的候选仍测活保存。
 
 ### 精选来源管理 API
 
@@ -317,6 +317,7 @@ npm run build
 | `ICP_LANE_ADAPTIVE` / `ICP_LANE_COLD_RATIO_HIGH` / `ICP_LANE_COLD_RATIO_LOW` / `ICP_LANE_ADJUST_INTERVAL_SECONDS` / `ICP_LANE_WINDOW` | true / 0.30 / 0.10 / 30 / 50 | 按可避免 TTL 过期比例伸缩，排除 initial / uses / 未知慢页 |
 | `ICP_PAGE_TIMEOUT_SECONDS` / `YMICP_QUERY_HARD_TIMEOUT_SECONDS` / `YMICP_WARMUP_HARD_TIMEOUT_SECONDS` | 30 / 28 / 28 | YMICP 硬超时必须低于后端页面超时；旧较大覆盖值自动钳制到后端上限减 2 秒 |
 | `ICP_RATE_LIMIT_MAX_PAUSES` / `PROXY_MAX_LATENCY_MS` / `HUNTER_DAILY_MAX_POINTS` | 6 / 8000 / 500 | 共享冷却恢复次数 / 主池候选延迟准入 / Hunter 每日累计预留上限 |
+| `HUNTER_EGRESS_MODE` | proxy | Hunter 出口：默认 `proxy` 必须使用检测成功且标注 cn 的手动代理；仅显式 `direct` 时本机直连，不读取代理池，要求本机公网出口在国内（国内机器建议 direct） |
 | `ICP_COMPANY_MAX_ATTEMPTS` / `ICP_COMPANY_RETRY_BACKOFF_SECONDS` | 2 / 0.5 | 企业尝试次数 / 重试退避秒数 |
 | `ICP_COMPANY_RETRY_ROUNDS` | 1（0～3） | 主队列结束后对仍失败主体的整轮补查次数；0 关闭 |
 | `ICP_COOLDOWN_MAX_REQUEUES` | 3（0～10） | 本轮内被全局冷却挡住的企业最多重新入队几次；超限才以“全局冷却重试 N 次后仍失败”记失败 |

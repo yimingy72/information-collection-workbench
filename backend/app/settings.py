@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -67,6 +69,10 @@ class Settings(BaseSettings):
     icp_page_timeout_seconds: float = Field(default=30.0, ge=10.0, le=90.0)
     proxy_max_latency_ms: int = Field(default=8000, ge=500, le=30000)
     hunter_daily_max_points: int = Field(default=500, ge=10, le=5000)
+    # proxy requires a verified cn manual proxy. direct is an explicit opt-in
+    # for a host whose own public egress is already in China; it never falls
+    # back to direct implicitly.
+    hunter_egress_mode: Literal["proxy", "direct"] = "proxy"
     # Source refresh requires explicit opt-in in addition to source/query switches.
     hunter_source_daily_max_points: int = Field(default=0, ge=0, le=500)
     icp_cache_enabled: bool = True

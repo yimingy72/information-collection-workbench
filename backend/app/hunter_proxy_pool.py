@@ -36,6 +36,7 @@ from app.proxy_pool import (
     requires_generic_probe,
 )
 from app.repository import Repository
+from app.settings import settings
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +47,8 @@ MAX_PROBE_BATCH = 500
 # A syntax that matches millions of ordinary web servers cannot be a proxy
 # source. Refuse it before storing any row; one page has already been billed.
 HUNTER_MAX_TOTAL = 5000
+
+_direct_egress_logged = False
 
 _background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -102,6 +105,32 @@ class HunterProxyPoolService:
 
     @asynccontextmanager
     async def _hunter_client(self) -> AsyncIterator[httpx.AsyncClient]:
+        # direct is an explicit deployment opt-in: this host is the domestic
+        # egress, so no manual cn proxy is required or consulted. Never fall
+        # back to it when the setting is absent.
+        if settings.hunter_egress_mode == "direct":
+            global _direct_egress_logged
+            if not _direct_egress_logged:
+                log.warning(
+                    "Hunter 直连出口模式（HUNTER_EGRESS_MODE=direct）："
+                    "已跳过国内代理池，由部署方保证本机公网出口位于国内"
+                )
+                _direct_egress_logged = True
+            async with httpx.AsyncClient(
+                timeout=HUNTER_TIMEOUT,
+                trust_env=False,
+                follow_redirects=False,
+                limits=httpx.Limits(
+                    max_connections=8, max_keepalive_connections=8, keepalive_expiry=60
+                ),
+                headers={
+                    "User-Agent": "asset-workbench-proxy-pool/1.0",
+                    "Accept": "application/json",
+                },
+            ) as client:
+                client._hunter_egress_mode = "direct"
+                yield client
+            return
         config = await self.repo.get_runtime_config()
         # The manual pool is the operator-confirmed domestic bootstrap. Public
         # generic nodes (even region=cn) are never eligible Hunter entrances.
