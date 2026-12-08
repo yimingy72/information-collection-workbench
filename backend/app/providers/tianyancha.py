@@ -258,6 +258,7 @@ class TianyanchaInvestmentPageDenied(ProviderError):
         self.error_code = error_code
         self.message_hash = message_hash
         self.route = route
+        self.in_flight_before_deadline = False
 
 
 @dataclass
@@ -291,6 +292,7 @@ class _InvestmentPageState:
     attempts: int = 0
     paused: set[str] = field(default_factory=set)
     denials: dict[str, _InvestmentPageDenial] = field(default_factory=dict)
+    in_flight_denials: list[_InvestmentPageDenial] = field(default_factory=list)
     asked: set[str] = field(default_factory=set)
     sent: set[str] = field(default_factory=set)
     egress_status: dict[str, int] = field(default_factory=dict)
@@ -346,6 +348,23 @@ class _InvestmentPageState:
             finished_at=time.time(),
         )
 
+    def record_in_flight_denial(
+        self, route: str, denial: "TianyanchaInvestmentPageDenied"
+    ) -> None:
+        """Keep a response that arrived after the deadline out of denial proof."""
+        self.in_flight_denials.append(_InvestmentPageDenial(
+            route=route,
+            kind=denial.kind,
+            http_status=denial.http_status,
+            error_code=denial.error_code,
+            message_hash=denial.message_hash,
+            at=_invest_clock(),
+            round=self.cycles,
+            count=1,
+            history=[],
+            finished_at=time.time(),
+        ))
+
 
 class TianyanchaInvestmentPageExhausted(ProviderError):
     """A page reached a proven refusal or the bounded retry budget.
@@ -367,6 +386,7 @@ class TianyanchaInvestmentPageExhausted(ProviderError):
         complete: bool,
         evidence: list[dict[str, Any]] | None = None,
         skipped: list[dict[str, Any]] | None = None,
+        in_flight: list[dict[str, Any]] | None = None,
         attempts: int = 0,
         rounds: int = 0,
         elapsed_seconds: float = 0.0,
@@ -376,6 +396,7 @@ class TianyanchaInvestmentPageExhausted(ProviderError):
         self.complete = complete
         self.evidence = evidence or []
         self.skipped = skipped or []
+        self.in_flight = in_flight or []
         actual_codes = [
             str(item["error_code"]) for item in self.evidence
             if item.get("error_code") not in (None, "")
@@ -1218,7 +1239,10 @@ class AnonymousTianyancha:
                     # _send recorded the page-local pause and cooled the exit
                     # before acquiring the allocation lock. Only this page's
                     # next round may use that exit again.
-                    state.record_denial(denial.route or "", denial)
+                    if denial.in_flight_before_deadline:
+                        state.record_in_flight_denial(denial.route or "", denial)
+                    else:
+                        state.record_denial(denial.route or "", denial)
                     continue
                 except _InvestmentPageDeadlineExceeded:
                     # A claim, lock wait or transport preflight crossed the hard
@@ -1258,9 +1282,10 @@ class AnonymousTianyancha:
             if self._page_denials_are_persistent(state, routes):
                 evidence = self._page_denial_evidence(state, routes)
                 skipped = self._page_skipped_evidence(state, routes)
+                in_flight = self._page_in_flight_evidence(state, routes)
                 elapsed = _invest_clock() - started
                 self._log_investment_page_terminal(
-                    state, started, evidence, skipped,
+                    state, started, evidence, skipped, in_flight,
                     reason="denials_persistent", complete=True, routes=routes,
                 )
                 raise TianyanchaInvestmentPageExhausted(
@@ -1273,6 +1298,7 @@ class AnonymousTianyancha:
                     complete=True,
                     evidence=evidence,
                     skipped=skipped,
+                    in_flight=in_flight,
                     attempts=state.attempts,
                     rounds=state.rounds,
                     elapsed_seconds=elapsed,
@@ -1399,6 +1425,24 @@ class AnonymousTianyancha:
             })
         return evidence
 
+    def _page_in_flight_evidence(
+        self, state: _InvestmentPageState, routes: list[str]
+    ) -> list[dict[str, Any]]:
+        current = set(routes)
+        return [
+            {
+                "scope": investment_scope(record.route),
+                "kind": record.kind,
+                "http_status": record.http_status,
+                "error_code": record.error_code,
+                "message_hash": record.message_hash,
+                "finished_at": round(record.finished_at, 6),
+                "in_flight_before_deadline": True,
+            }
+            for record in state.in_flight_denials
+            if record.route in current
+        ]
+
     def _page_skipped_evidence(
         self, state: _InvestmentPageState, routes: list[str]
     ) -> list[dict[str, Any]]:
@@ -1409,7 +1453,12 @@ class AnonymousTianyancha:
             if info is None:
                 if route in state.denials:
                     continue
-                if route in state.asked:
+                in_flight_routes = {
+                    record.route for record in state.in_flight_denials
+                }
+                if route in in_flight_routes:
+                    reason = "in_flight_before_deadline"
+                elif route in state.asked:
                     reason = "sent_without_denial" if route in state.sent else "paid_but_not_sent"
                 else:
                     reason = "not_asked"
@@ -1435,9 +1484,10 @@ class AnonymousTianyancha:
     ) -> TianyanchaInvestmentPageExhausted:
         evidence = self._page_denial_evidence(state, routes)
         skipped = self._page_skipped_evidence(state, routes)
+        in_flight = self._page_in_flight_evidence(state, routes)
         elapsed = _invest_clock() - started
         self._log_investment_page_terminal(
-            state, started, evidence, skipped,
+            state, started, evidence, skipped, in_flight,
             reason="retry_budget_exhausted", complete=False, routes=routes,
         )
         return TianyanchaInvestmentPageExhausted(
@@ -1449,6 +1499,7 @@ class AnonymousTianyancha:
             complete=False,
             evidence=evidence,
             skipped=skipped,
+            in_flight=in_flight,
             attempts=state.attempts,
             rounds=state.rounds,
             elapsed_seconds=elapsed,
@@ -1457,6 +1508,7 @@ class AnonymousTianyancha:
     def _log_investment_page_terminal(
         self, state: _InvestmentPageState, started: float,
         evidence: list[dict[str, Any]], skipped: list[dict[str, Any]],
+        in_flight: list[dict[str, Any]],
         *, reason: str, complete: bool, routes: list[str],
     ) -> None:
         event = {
@@ -1471,8 +1523,10 @@ class AnonymousTianyancha:
             "current_routes": len(routes),
             "evidence_count": len(evidence),
             "skipped_count": len(skipped),
+            "in_flight_count": len(in_flight),
             "evidence": evidence,
             "skipped": skipped,
+            "in_flight": in_flight,
         }
         try:
             logger.warning(
@@ -1556,6 +1610,10 @@ class AnonymousTianyancha:
                     # status instead of leaving terminal evidence blank.
                     if denial.http_status is None and response is not None:
                         denial.http_status = response.status_code
+                    if _page is not None and _page.remaining_seconds() <= 0:
+                        # The packet was already in flight when the page expired.
+                        # Keep it visible for diagnosis but out of denial proof.
+                        denial.in_flight_before_deadline = True
                     await self._record_investment_denial(route, _page)
                 raise
             except (EgressBanned, WafBlocked) as exc:
@@ -1586,6 +1644,14 @@ class AnonymousTianyancha:
                 raise
             except (httpx.HTTPError, ValueError, ProviderError) as exc:
                 last_error = exc if isinstance(exc, ProviderError) else ProviderError(str(exc))
+                if (
+                    path == INVEST_URL
+                    and _page is not None
+                    and _page.remaining_seconds() <= 0
+                ):
+                    # Even the last generic retry must not turn a deadlined
+                    # transport into a retryable collector failure.
+                    raise _InvestmentPageDeadlineExceeded from exc
                 if attempt >= attempts - 1:
                     break
                 # A transport/business retry of an investment page asks the

@@ -486,6 +486,84 @@ async def test_deadline_after_transport_blocks_new_claim_and_packet(
         await source.close()
 
 
+
+@pytest.mark.asyncio
+async def test_last_generic_retry_crossing_deadline_ends_page(
+    setup, monkeypatch, caplog
+):
+    clock, _ = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 5:
+            clock.now = 1000.0 + tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS + 1
+        raise httpx.ConnectError("last attempt crossed the deadline", request=request)
+
+    source = provider(handler, sent)
+    source.retries = 4  # Five generic attempts: the fifth crosses the deadline.
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        error = caught.value
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        # The fifth in-flight attempt still completes and is billed; no sixth
+        # claim or packet may follow after its transport error.
+        assert len(setup.claims) == 5
+        assert len(sent) == 5
+        assert len(events(caplog)) == 5
+        assert not any(event.get("denial") for event in events(caplog))
+        assert error.evidence == []
+        assert error.in_flight == []
+        assert {item["reason"] for item in error.skipped} == {"sent_without_denial"}
+    finally:
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_inflight_302004_after_deadline_is_marked_not_denial_evidence(
+    setup, monkeypatch, caplog
+):
+    clock, _ = install_fake_clock(monkeypatch)
+    sent: list[tuple[str, dict]] = []
+    denied_route = tyc.investment_scope(ROUTES[0])
+
+    async def handler(request):
+        # The response was already in flight when the page expired. It is a
+        # real 302004, but it must not become "persistent denial" evidence.
+        clock.now = 1000.0 + tyc.INVEST_PAGE_RETRY_MAX_WALL_SECONDS + 1
+        return httpx.Response(200, json=DENY)
+
+    source = provider(handler, sent)
+    try:
+        with pytest.raises(tyc.TianyanchaInvestmentPageExhausted) as caught:
+            await source.investments("101")
+        error = caught.value
+        assert error.reason == "retry_budget_exhausted"
+        assert error.complete is False
+        assert error.evidence == []
+        assert len(error.in_flight) == 1
+        item = error.in_flight[0]
+        assert item["scope"] == denied_route
+        assert item["kind"] == "302004"
+        assert item["http_status"] == 200
+        assert item["in_flight_before_deadline"] is True
+        skipped = {entry["scope"]: entry for entry in error.skipped}
+        assert skipped[denied_route]["reason"] == "in_flight_before_deadline"
+        assert skipped[denied_route]["sent"] is True
+        assert skipped[denied_route]["asked_before"] is True
+        [terminal] = terminal_events(caplog)
+        assert terminal["reason"] == "retry_budget_exhausted"
+        assert terminal["in_flight_count"] == 1
+        assert terminal["in_flight"][0]["in_flight_before_deadline"] is True
+        assert terminal["evidence"] == []
+    finally:
+        await source.close()
+
+
 @pytest.mark.asyncio
 async def test_deadline_bounds_allocation_lock_wait(setup, monkeypatch, caplog):
     install_fake_clock(monkeypatch)
