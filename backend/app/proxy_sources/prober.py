@@ -153,7 +153,8 @@ class ProbeResult:
 
     def row(self) -> dict:
         return {**self.candidate.row(), "stage1_ok": self.stage1_ok, "tls_ok": self.tls_ok,
-                "global_ok": self.global_ok, "region": self.region, "latency_ms": self.latency_ms,
+                "global_ok": self.global_ok, "region": self.region,
+                "latency_ms": self.latency_ms if self.latency_ms is not None else self.icp_latency_ms,
                 "error": self.error, "capabilities": self.capabilities,
                 "connection_failure": self.connection_failure, "cn_ok": self.cn_ok,
                 "icp_attempted": self.icp_attempted, "tyc_attempted": self.tyc_attempted,

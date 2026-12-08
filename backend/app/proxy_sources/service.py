@@ -284,6 +284,11 @@ class ProxySourceService:
         if candidate.scheme == "socks4":
             # SOCKS4 has no remote DNS and is excluded from ICP/TYC routing.
             return
+        if result.connection_failure:
+            # The proxy listener itself is unreachable. A second CONNECT to a
+            # mainland target would only repeat the same hard failure; a
+            # timeout stays eligible because it may be an overseas-only block.
+            return
         if not (result.global_ok and result.region == "cn"):
             if not settings.proxy_probe_domestic_fallback:
                 return
@@ -307,6 +312,8 @@ class ProxySourceService:
         try:
             result.icp_latency_ms = await limiter.run(f"proxy:{node_id}", operation)
             result.capabilities["icp_ok"] = True
+            if result.latency_ms is None and result.icp_latency_ms is not None:
+                result.latency_ms = result.icp_latency_ms
         except IcpSharedRateLimited as exc:
             if exc.upstream:
                 await limiter.cooldown(None, exc.delay)

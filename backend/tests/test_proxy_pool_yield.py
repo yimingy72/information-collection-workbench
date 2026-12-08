@@ -138,7 +138,43 @@ async def test_domestic_branch_grants_icp_and_tyc_without_overseas_global(monkey
     assert item.cn_ok and item.icp_attempted and item.tyc_attempted
     assert item.capabilities["icp_ok"] and item.capabilities["tyc_ok"]
     assert not item.global_ok  # overseas capability stays honestly false
+    assert item.latency_ms == 12 and item.row()["latency_ms"] == 12
     assert repo.successes == [repo._id(item.candidate.endpoint_key)]
+
+
+@pytest.mark.asyncio
+async def test_hard_connection_failure_skips_domestic_retry(monkeypatch):
+    monkeypatch.setattr(settings, "proxy_probe_domestic_fallback", True)
+    calls = []
+
+    async def domestic(candidate):
+        calls.append(candidate.url)
+
+    monkeypatch.setattr(service, "domestic_reachable", domestic)
+    repo = IngestRepo()
+    dead = result(global_ok=False, region="overseas")
+    dead.connection_failure = True
+    dead.error = "handshake:protocol_or_connect:ConnectionRefusedError"
+    await service.ProxySourceService(repo).admit_business(dead)
+    assert calls == [] and not dead.icp_attempted and not dead.tyc_attempted
+
+    # A timeout is not a hard listener failure and still gets the mainland
+    # fallback, so a domestic-only proxy blocked from 1.1.1.1 is not lost.
+    timed_out = result(host="4.4.4.4", global_ok=False, region="overseas")
+    timed_out.error = "handshake:timeout:TimeoutError"
+
+    async def reachable(candidate):
+        calls.append(candidate.url)
+
+    monkeypatch.setattr(service, "domestic_reachable", reachable)
+    monkeypatch.setattr(service, "SharedIcpLimiter", IcpStub)
+
+    async def icp(route):
+        return 9
+
+    monkeypatch.setattr(service, "probe_icp_proxy", icp)
+    await service.ProxySourceService(repo).admit_business(timed_out)
+    assert calls == [timed_out.candidate.url]
 
 
 @pytest.mark.asyncio
@@ -317,6 +353,22 @@ async def test_save_verified_persists_tyc_failure_for_a_new_candidate(pg_repo):
     assert "429" in node["last_error"]
     states = await pg_repo.proxy_pool_tyc_states([node["endpoint_key"]])
     assert len(states) == 1 and tianyancha_retry_after(dict(states[0])) > 3500
+
+
+@pytest.mark.asyncio
+async def test_icp_only_insert_clears_overseas_error_and_uses_icp_latency(pg_repo):
+    candidate = Candidate("http", "2.2.2.9", 8080)
+    item = ProbeResult(candidate, stage1_ok=False, global_ok=False, region="unknown",
+                       latency_ms=None, icp_latency_ms=37, icp_attempted=True,
+                       error="handshake:timeout:TimeoutError",
+                       capabilities={"global_ok": False, "icp_ok": True, "tyc_ok": False})
+    assert item.row()["latency_ms"] == 37
+    saved = await pg_repo.save_verified_proxy_candidates([item.row()], "maximilianfeix")
+    assert len(saved) == 1
+    node = await pg_repo.get_proxy_pool_node(saved[0]["id"])
+    assert node["status"] == "active" and node["approved"]
+    assert node["capabilities"] == {"global_ok": False, "icp_ok": True, "tyc_ok": False}
+    assert node["latency_ms"] == 37 and node["last_error"] == ""
 
 
 @pytest.mark.asyncio

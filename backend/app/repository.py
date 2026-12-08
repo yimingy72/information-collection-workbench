@@ -2210,8 +2210,9 @@ class Repository(ScanTelemetryRepository):
                      'tyc_ok',COALESCE((e.capabilities->>'tyc_ok')::boolean,false)),
                    COALESCE(NULLIF(e.region,''),'unknown'),e.latency_ms,e.stage1_ok,e.tls_ok,
                    now(),now(),now()+$6*interval '1 second',1,0,0,
-                   COALESCE(NULLIF(concat_ws('；',NULLIF(e.error,''),
-                     NULLIF(e.tyc_error,'')),''),''),
+                   CASE WHEN e.fresh_ok AND COALESCE(e.tyc_error,'')='' THEN ''
+                     ELSE COALESCE(NULLIF(concat_ws('；',NULLIF(e.error,''),
+                       NULLIF(e.tyc_error,'')),''),'') END,
                    CASE WHEN e.tyc_attempted THEN now() END,
                    CASE WHEN e.tyc_attempted THEN COALESCE(e.tyc_error,'') ELSE '' END
                    FROM evaluated e WHERE e.existing_id IS NULL AND e.fresh_ok
