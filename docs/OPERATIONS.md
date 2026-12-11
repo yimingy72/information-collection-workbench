@@ -6,7 +6,7 @@
 
 投资阶段以页计数，ICP 以企业计数；遇到“5 页失败、239 家失败、249 项不完整”时，不应将 249 当作企业数。进度只读聚合会排除同一来源/企业已由失败页表示的覆盖缺口，独立 total 不齐仍保留；界面按单位显示明细。子域的 3/3 是已处理根域数，每源执行表按根域 × 来源统计，7 complete、1 partial、19 failed 对应 20 次执行不完整，来源阶段应显示部分完成。警告可能重复描述这些失败，不能再相加；历史无明细只表示覆盖待核验，不改写历史状态。
 
-本地回归使用 `python3 -m pytest backend/tests/test_scan_telemetry.py -q`，配置 `WORKBENCH_TEST_DATABASE_URL` 到隔离的本机 `*_test` PostgreSQL 后可执行唯一键、重试去重和来源汇总的数据库夹具，未配置会明确跳过数据库用例。前端执行 `cd frontend && npm test && npx tsc --noEmit -p tsconfig.json && npm run build`。这些验证不需要访问 182、企业数据源、工信部或付费 API，也不需要部署；发布镜像的重建步骤仍见下节。
+本地回归使用 `python3 -m pytest backend/tests/test_scan_telemetry.py -q`，配置 `WORKBENCH_TEST_DATABASE_URL` 到隔离的本机 `*_test` PostgreSQL 后可执行唯一键、重试去重和来源汇总的数据库夹具，未配置会明确跳过数据库用例。前端执行 `cd frontend && npm test && npx tsc --noEmit -p tsconfig.json && npm run build`。这些验证不需要访问线上服务器、企业数据源、工信部或付费 API，也不需要部署；发布镜像的重建步骤仍见下节。
 
 启动失败排查同时核对任务详情与 `/progress`：32ms 内因“没有通过天眼查大陆地域验证的代理”失败且没有工作、主体和结果记录时，四阶段应为 `not_started`，`producer_sealed=false`，不能显示四个完成勾；可用代理总数不代表天眼查能力已验证。界面会原样解释这一启动前提，需先检测相应入口；本统计修复不发检测请求、不改变路由。`fields=["invest"]` 不是仅投资，它仍执行 ICP，当前没有“不含 ICP”的字段选项。用 `python3 -m pytest backend/tests/test_pipeline_stage_states.py backend/tests/test_scan_telemetry.py -q` 可本地重放保存在 `backend/tests/fixtures/pipeline/` 的失败及部分完成 API 快照，并覆盖合法零结果、取消、排队和补查适用阶段；历史 run 状态和数据库均不改写。
 
@@ -667,7 +667,7 @@ PYTHONPATH=backend /tmp/workbench-test-venv/bin/python scripts/benchmark_subdoma
 ### 企业任务只使用启动时入口
 
 检查任务开始后是否有正常 tyc_ok 恢复及相应入口预算增长；节点总数不能证明实际参与。运行期资格按需最多每秒刷新一次，预算等待也会重新检查；数据库读取失败应暴露错误，不以旧资格继续派发。禁用撤销生效有最多一秒缓存延迟，在途请求仍安全收尾。不要通过清预算、重启或批测全部入口来修复吞吐。回归使用 `backend/tests/test_runtime_tyc_routes.py` 与隔离 PostgreSQL；本地同图谱调度对照为 `PYTHONPATH=backend:backend/tests python backend/tests/benchmark_runtime_routes.py`，不代表线上倍数。部署仍按 Dockerfile.local 重建 api/worker，由发布方统一安排，并复测多个健康入口实际参与和总耗时。
-# ICP 耗时归因（Item 74）
+## ICP 耗时归因（Item 74）
 
 统一实测时保留 worker 与 YMICP 的逐条结构化日志及时间戳，不只保留汇总计数：
 
